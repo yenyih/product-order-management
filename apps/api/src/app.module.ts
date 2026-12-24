@@ -1,7 +1,10 @@
 import { Module } from '@nestjs/common';
+import { APP_FILTER } from '@nestjs/core';
 import { DbModule } from './db/db.module.js';
 import { HealthController } from './health.controller.js';
+import { ApiErrorFilter } from './http/api-error.js';
 import { LoggingModule } from './logging/logging.module.js';
+import { WebsiteOrdersModule } from './orders/website-orders.controller.js';
 import { OutboxModule } from './outbox/outbox.module.js';
 import { ValkeyModule } from './valkey/valkey.module.js';
 
@@ -11,7 +14,9 @@ import { ValkeyModule } from './valkey/valkey.module.js';
     DbModule.forRoot({ statementTimeoutMs: 5_000 }),
     ValkeyModule,
     OutboxModule,
+    WebsiteOrdersModule,
   ],
   controllers: [HealthController],
+  providers: [{ provide: APP_FILTER, useClass: ApiErrorFilter }],
 })
 export class AppModule {}

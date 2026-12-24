@@ -53,7 +53,7 @@ describe.each([
     warn.mockRestore();
 
     expect(res.status).toBe(503);
-    expect(res.body).toEqual(body);
+    expect(res.body).toEqual({ code: 'UNHEALTHY', message: expect.any(String), details: body });
     expect(logged).toContain(reason);
     expect(logged).not.toMatch(/nobody|nothing|:\/\//);
   });
@@ -82,7 +82,7 @@ describe('GET /health with a frozen database', () => {
     const res = await get();
     expect(performance.now() - started).toBeLessThan(2500);
     expect(res.status).toBe(503);
-    expect(res.body).toEqual({ database: 'down', queue: 'ok' });
+    expect(res.body.details).toEqual({ database: 'down', queue: 'ok' });
   });
 
   it('gives back the connections of checks that timed out', async () => {

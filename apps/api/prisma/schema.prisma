@@ -298,8 +298,11 @@ model Order {
   usdMyrRate      Decimal     @db.Decimal(12, 6)
   orderedAt       DateTime    @db.Timestamptz(3)
   paidAt          DateTime?   @db.Timestamptz(3)
+  /// When we learnt that the buyer or marketplace cancelled it. Payment that follows buys nothing.
+  cancelledAt     DateTime?   @db.Timestamptz(3)
   /// Hash of the order page token. The token itself is never stored.
   accessTokenHash String?     @unique
+  /// Codes of what staff have to look at, separated by commas.
   attentionReason String?
   createdAt       DateTime    @default(now()) @db.Timestamptz(3)
   updatedAt       DateTime    @default(now()) @updatedAt @db.Timestamptz(3)

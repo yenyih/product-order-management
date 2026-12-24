@@ -1,0 +1,68 @@
+import type { Tx } from '../db/transaction.js';
+import type { OrderStatus, UnitStatus } from '../generated/prisma/client.js';
+
+export type PaymentState = 'UNPAID' | 'PAID' | 'CANCELLED';
+
+/** Why staff have to look at an order. */
+export type AttentionReason =
+  /** An item's SKU isn't sold on the order's channel, so nothing was bought for it. */
+  | 'UNKNOWN_SKU'
+  /** The marketplace now reports other items, quantities or prices than the ones we stored. */
+  | 'ORDER_CHANGED'
+  /** Cancelled after a purchase was sent to the provider. */
+  | 'CANCELLED_AFTER_PURCHASE'
+  /** Reported as paid after it was cancelled. Nothing was bought. */
+  | 'PAID_AFTER_CANCEL';
+
+/** `Order.attentionReason` with `reason` in it, after any earlier ones. */
+export function addReason(reasons: string | null, reason: AttentionReason): string {
+  if (reasons === null) return reason;
+  return reasons.split(',').includes(reason) ? reasons : `${reasons},${reason}`;
+}
+
+/** The first rule that fits decides. Cancelled and refunded units don't hold up the others. */
+export function deriveOrderStatus(
+  units: UnitStatus[],
+  paymentState: PaymentState,
+  attentionReason: string | null,
+): OrderStatus {
+  if (attentionReason !== null || units.includes('FAILED')) return 'NEEDS_ATTENTION';
+  if (paymentState === 'UNPAID') return 'PENDING_PAYMENT';
+  if (paymentState === 'CANCELLED') return 'CANCELLED';
+  // Paid, but there is nothing to deliver.
+  if (units.length === 0) return 'NEEDS_ATTENTION';
+  if (units.every((unit) => unit === 'CANCELLED')) return 'CANCELLED';
+  const open = units.filter((unit) => unit !== 'CANCELLED' && unit !== 'REFUNDED');
+  if (open.length === 0) return 'REFUNDED';
+  if (open.every((unit) => unit === 'DELIVERED')) return 'DELIVERED';
+  return open.includes('DELIVERED') ? 'PARTIALLY_DELIVERED' : 'PROCESSING';
+}
+
+/**
+ * Saves the status that follows from the order's units and payment. Call it after every change to
+ * either, in the same transaction, which must have locked the order before the change: otherwise
+ * two changes at once could each miss the other. `newReasons` join the ones already there.
+ */
+export async function refreshOrderStatus(
+  tx: Tx,
+  orderId: string,
+  newReasons: AttentionReason[] = [],
+): Promise<void> {
+  const order = await tx.order.findUniqueOrThrow({
+    where: { id: orderId },
+    select: { status: true, paidAt: true, cancelledAt: true, attentionReason: true },
+  });
+  const units = await tx.esimUnit.findMany({
+    where: { orderItem: { orderId } },
+    select: { status: true },
+  });
+  const paymentState = order.cancelledAt ? 'CANCELLED' : order.paidAt ? 'PAID' : 'UNPAID';
+  const attentionReason = newReasons.reduce<string | null>(addReason, order.attentionReason);
+  const status = deriveOrderStatus(
+    units.map((unit) => unit.status),
+    paymentState,
+    attentionReason,
+  );
+  if (status === order.status && attentionReason === order.attentionReason) return;
+  await tx.order.update({ where: { id: orderId }, data: { status, attentionReason } });
+}

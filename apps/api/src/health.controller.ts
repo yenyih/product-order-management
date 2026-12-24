@@ -1,5 +1,6 @@
-import { Controller, Get, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { Controller, Get, HttpStatus, Logger } from '@nestjs/common';
 import { PrismaService } from './db/prisma.service.js';
+import { ApiError } from './http/api-error.js';
 import { ValkeyService } from './valkey/valkey.service.js';
 
 type Status = 'ok' | 'down';
@@ -46,7 +47,11 @@ export class HealthController {
       this.status('Queue', this.valkey.ping()),
     ]);
     if (database === 'down' || queue === 'down') {
-      throw new ServiceUnavailableException({ database, queue });
+      throw new ApiError(HttpStatus.SERVICE_UNAVAILABLE, {
+        code: 'UNHEALTHY',
+        message: 'The database or the queue is down',
+        details: { database, queue },
+      });
     }
     return { database, queue };
   }

@@ -60,6 +60,15 @@ export function loadConfig() {
   };
 }
 
+/** What the website's endpoints need. Only the API has to set these. */
+export function websiteConfig() {
+  return {
+    apiKey: required('WEBSITE_API_KEY'),
+    /** Each unit spends real money, so a bug or a stolen key must not buy thousands. */
+    maxUnitsPerOrder: positive('MAX_UNITS_PER_ORDER', '50'),
+  };
+}
+
 /** What the provider client needs. Only processes that use it have to set these. */
 export function providerConfig() {
   return {

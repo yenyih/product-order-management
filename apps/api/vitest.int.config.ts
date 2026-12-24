@@ -12,6 +12,7 @@ export default defineConfig({
       PROVIDER_BASE_URL: 'http://127.0.0.1:1/openapi',
       PROVIDER_ACCOUNT_ID: 'CHANNEL_001',
       PROVIDER_SECRET: 'test-provider-secret',
+      WEBSITE_API_KEY: 'test-website-key',
       TOKEN_ENCRYPTION_KEY: 'dGVzdC1vbmx5LXRva2VuLWVuY3J5cHRpb24ta2V5ISE=',
     },
     maxWorkers: 4,

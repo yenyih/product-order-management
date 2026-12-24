@@ -11,17 +11,18 @@ import {
   splitCatalogue,
 } from '@esim/domain';
 import { CatalogueService } from './catalogue/catalogue.service.js';
+import { CHANNEL_PREFIX } from './channel-prefix.js';
 import type { PrismaService } from './db/prisma.service.js';
 import type { Tx } from './db/transaction.js';
 
 const PRICING = { markup: money('1.5'), usdMyrRate: money('4.00') };
 
 /** In the order their listings are numbered. */
-const CHANNELS: Record<Channel, { prefix: string; estimatedFeePct: string; external: boolean }> = {
-  SHOPEE: { prefix: 'SHP', estimatedFeePct: '10', external: true },
-  LAZADA: { prefix: 'LZD', estimatedFeePct: '10', external: true },
+const CHANNELS: Record<Channel, { estimatedFeePct: string; external: boolean }> = {
+  SHOPEE: { estimatedFeePct: '10', external: true },
+  LAZADA: { estimatedFeePct: '10', external: true },
   // Our own site: nothing to push to, so no external ids.
-  WEBSITE: { prefix: 'WEB', estimatedFeePct: '0', external: false },
+  WEBSITE: { estimatedFeePct: '0', external: false },
 };
 const CHANNEL_NAMES = Object.keys(CHANNELS) as Channel[];
 
@@ -83,7 +84,8 @@ async function seedListings(tx: Tx, catalogue: CatalogueProduct[]) {
   const key = (channel: Channel, title: string) => JSON.stringify([channel, title]);
   const listings = await tx.listing.createManyAndReturn({
     data: drafts.map((draft, index) => {
-      const { prefix, external } = CHANNELS[draft.channel];
+      const { external } = CHANNELS[draft.channel];
+      const prefix = CHANNEL_PREFIX[draft.channel];
       return {
         channel: draft.channel,
         destinationId: destinationIds.get(draft.destination)!,
@@ -127,7 +129,8 @@ async function seedListings(tx: Tx, catalogue: CatalogueProduct[]) {
 
   await tx.listingVariation.createMany({
     data: withIds.flatMap(({ listingId, channel, variations }) => {
-      const { prefix, external } = CHANNELS[channel];
+      const { external } = CHANNELS[channel];
+      const prefix = CHANNEL_PREFIX[channel];
       return variations.map(({ productCode, option1, option2, priceMyr }) => ({
         listingId,
         channel,

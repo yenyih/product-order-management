@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { loadConfig } from './config.js';
+import { loadConfig, websiteConfig } from './config.js';
 
 beforeEach(() => {
   vi.stubEnv('DATABASE_URL', 'postgresql://localhost/none');
@@ -33,4 +33,16 @@ it.each([
 it.each(['', '0', '-1', '2.5', 'abc'])('rejects PROVIDER_CREATE_QPS "%s"', (value) => {
   vi.stubEnv('PROVIDER_CREATE_QPS', value);
   expect(() => loadConfig()).toThrow('Invalid PROVIDER_CREATE_QPS');
+});
+
+it('limits website orders to 50 units unless told otherwise', () => {
+  vi.stubEnv('WEBSITE_API_KEY', 'key');
+  expect(websiteConfig()).toEqual({ apiKey: 'key', maxUnitsPerOrder: 50 });
+  vi.stubEnv('MAX_UNITS_PER_ORDER', '5');
+  expect(websiteConfig().maxUnitsPerOrder).toBe(5);
+});
+
+it('needs the API key of the website', () => {
+  vi.stubEnv('WEBSITE_API_KEY', '');
+  expect(() => websiteConfig()).toThrow('Missing environment variable WEBSITE_API_KEY');
 });

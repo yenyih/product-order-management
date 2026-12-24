@@ -52,11 +52,16 @@ export class OrderIntakeService {
    * From then on the contents are frozen, and a marketplace order that differs is flagged for
    * staff. A website order that differs always throws OrderConflictError.
    */
-  async upsert(order: NormalisedOrder): Promise<{ orderId: string; created: boolean }> {
+  async upsert(received: NormalisedOrder): Promise<{ orderId: string; created: boolean }> {
+    const order = {
+      ...received,
+      buyerName: blankAsNull(received.buyerName),
+      buyerEmail: blankAsNull(received.buyerEmail),
+    };
     checkOrderNumbersFit(order);
     return this.db.runInTransaction(async (tx) => {
       const created = await insertOrder(tx, order);
-      const stored = await lockOrder(tx, order);
+      let stored = await lockOrder(tx, order);
       const orderId = stored.id;
       if (!created && isStale(stored, order)) return { orderId, created };
 
@@ -68,6 +73,11 @@ export class OrderIntakeService {
       let ready: string[] = [];
       // A cancelled version only cancels, whatever else it says.
       if (!created && order.paymentState !== 'CANCELLED') {
+        if (hasNewAddress(stored, order)) {
+          stored = await replaceAddress(tx, stored, order.buyerEmail!);
+          settled.push('DELIVERY_FAILED');
+          ready = await readyUnits(tx, orderId);
+        }
         const compared = await compare(tx, stored, order);
         differs = compared.differs;
         if (differs && order.channel === 'WEBSITE') throw new OrderConflictError();
@@ -103,6 +113,8 @@ export class OrderIntakeService {
         await tx.order.update({ where: { id: orderId }, data: { cancelledAt: new Date() } });
         const { wasSent } = await cancelUnits(tx, orderId);
         if (wasSent) reasons.push('CANCELLED_AFTER_PURCHASE');
+        // Every unit is cancelled or on hold now, so none is left to deliver.
+        settled.push('NO_BUYER_EMAIL', 'DELIVERY_FAILED');
         const now = await this.clock.now(tx);
         if (!(await hasDelay(tx, orderId, now))) settled.push('PURCHASE_DELAYED');
       }
@@ -129,6 +141,8 @@ export class OrderIntakeService {
     });
   }
 }
+
+const blankAsNull = (value: string | null) => (value?.trim() ? value : null);
 
 /** Whether the stored order has already moved past the state that `order` reports. */
 const isStale = (stored: StoredOrder, { paymentState }: NormalisedOrder): boolean =>
@@ -180,12 +194,13 @@ async function insertOrder(tx: Tx, order: NormalisedOrder): Promise<boolean> {
 
 type StoredOrder = Pick<
   Order,
-  'id' | 'buyerName' | 'buyerEmail' | 'orderedAt' | 'paidAt' | 'cancelledAt'
+  'id' | 'buyerName' | 'buyerEmail' | 'orderedAt' | 'paidAt' | 'cancelledAt' | 'attentionReason'
 >;
 
 async function lockOrder(tx: Tx, order: NormalisedOrder): Promise<StoredOrder> {
   const [stored] = await tx.$queryRaw<StoredOrder[]>`
-    SELECT id, "buyerName", "buyerEmail", "orderedAt", "paidAt", "cancelledAt" FROM "Order"
+    SELECT id, "buyerName", "buyerEmail", "orderedAt", "paidAt", "cancelledAt", "attentionReason"
+    FROM "Order"
     WHERE channel = ${order.channel}::"Channel" AND "externalOrderId" = ${order.externalOrderId}
     FOR UPDATE`;
   // The insert takes its rate from the settings, so without any it adds nothing.
@@ -271,7 +286,8 @@ async function holdUnits(tx: Tx, orderId: string): Promise<void> {
 }
 
 /**
- * Cancels what the provider hasn't been asked for, and holds back the rest of what isn't delivered.
+ * Cancels what the provider hasn't been asked for, and holds back the rest, delivered or not, so
+ * that the order page stops showing it.
  * A worker claims a unit before it sends the purchase, so only a unit still PENDING is safe to
  * cancel.
  */
@@ -284,7 +300,9 @@ async function cancelUnits(tx: Tx, orderId: string): Promise<{ wasSent: boolean 
   );
   const cancel = units.filter(({ id, status }) => status === 'PENDING' && !boughtUnits.has(id));
   const cancelIds = cancel.map((unit) => unit.id);
-  const hold = units.filter((unit) => !cancel.includes(unit) && !FINISHED.includes(unit.status));
+  const hold = units.filter(
+    (unit) => !cancel.includes(unit) && unit.status !== 'CANCELLED' && unit.status !== 'REFUNDED',
+  );
 
   await tx.esimUnit.updateMany({
     where: { id: { in: cancelIds } },
@@ -374,6 +392,30 @@ async function addMissingBuyer(
   if (stored.cancelledAt || isComplete) return false;
   await tx.order.update({ where: { id: stored.id }, data: { buyerName, buyerEmail } });
   return buyerEmail !== stored.buyerEmail;
+}
+
+/**
+ * A marketplace gives another address for an order whose email couldn't be sent. Any other new
+ * address is a changed order. The website can't change one: its repeats have to match.
+ */
+function hasNewAddress(stored: StoredOrder, { channel, buyerEmail }: NormalisedOrder): boolean {
+  return (
+    channel !== 'WEBSITE' &&
+    stored.cancelledAt === null &&
+    buyerEmail !== null &&
+    buyerEmail !== stored.buyerEmail &&
+    (stored.attentionReason?.split(',').includes('DELIVERY_FAILED') ?? false)
+  );
+}
+
+/** Saves the new address. The tries at the old one no longer count towards giving up. */
+async function replaceAddress(tx: Tx, stored: StoredOrder, buyerEmail: string): Promise<StoredOrder> {
+  await tx.order.update({ where: { id: stored.id }, data: { buyerEmail } });
+  await tx.deliveryAttempt.updateMany({
+    where: { unit: { orderItem: { orderId: stored.id } }, status: 'FAILED' },
+    data: { error: 'OLD_ADDRESS' },
+  });
+  return { ...stored, buyerEmail };
 }
 
 /** Issued units that may be delivered. The caller has locked the order. */

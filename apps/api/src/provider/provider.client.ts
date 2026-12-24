@@ -282,6 +282,8 @@ export class ProviderClient {
           ...(token && { Authorization: `Bearer ${token}` }),
         },
         body: JSON.stringify(body),
+        // A redirect is not an answer: nothing is sent to where it points.
+        redirect: 'manual',
         signal: AbortSignal.timeout(this.config.timeoutMs),
       });
       // Outside 2xx the body only counts when it refuses the token: nothing else in it is trusted.

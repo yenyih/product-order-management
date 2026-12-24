@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { isLikelyTime } from '../clock.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { EsimPurchase } from '../generated/prisma/client.js';
 import { SUCCESS } from '../provider/provider.types.js';
@@ -12,7 +13,7 @@ export interface IssuedEsim {
   /** Secret: whoever has it can install the eSIM. Never log it. */
   qrCode: string;
   imsi?: string;
-  /** The provider's text, which is left out if it isn't a time. */
+  /** The provider's text, which is left out if it isn't a likely time. */
   latestActivationTime?: string;
 }
 
@@ -100,6 +101,10 @@ export class IssueService {
       where: { id: { not: id }, OR: [{ iccid: esim.iccid }, { providerOrderNo: esim.orderNo }] },
     });
     if (isTaken) return this.refuseConflict(locked);
+    const latestActivationTime = parseTime(esim.latestActivationTime);
+    if (esim.latestActivationTime !== undefined && !latestActivationTime) {
+      this.logger.warn(`Purchase ${id} has an unlikely latest activation time, which is left out`);
+    }
 
     const saveEsim = (state: Partial<EsimPurchase>) =>
       tx.esimPurchase.update({
@@ -109,7 +114,7 @@ export class IssueService {
           iccid: esim.iccid,
           qrCode: esim.qrCode,
           imsi: esim.imsi,
-          latestActivationTime: parseTime(esim.latestActivationTime),
+          latestActivationTime,
           failureCode: null,
           failureReportedAt: null,
           resolvedAt: now,
@@ -186,5 +191,5 @@ const IGNORED: Applied = { outcome: 'IGNORED' };
 
 function parseTime(text: string | undefined): Date | null {
   const time = new Date(text ?? '');
-  return Number.isNaN(time.getTime()) ? null : time;
+  return isLikelyTime(time) ? time : null;
 }

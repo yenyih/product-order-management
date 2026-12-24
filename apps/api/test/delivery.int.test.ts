@@ -2,12 +2,13 @@ import { createHash, createHmac } from 'node:crypto';
 import { money } from '@esim/domain';
 import { Logger } from '@nestjs/common';
 import { Redis } from 'ioredis';
+import { UnrecoverableError } from 'bullmq';
 import request from 'supertest';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Clock } from '../src/clock.js';
 import { PrismaService } from '../src/db/prisma.service.js';
 import { DeliveryService } from '../src/fulfilment/delivery.service.js';
-import { Mailer } from '../src/fulfilment/mailer.js';
+import { MailError, Mailer } from '../src/fulfilment/mailer.js';
 import type { Channel, UnitStatus } from '../src/generated/prisma/client.js';
 import { type NormalisedOrder, OrderIntakeService } from '../src/orders/order-intake.service.js';
 import { RetryLater } from '../src/outbox/handlers.js';
@@ -94,6 +95,31 @@ async function sold({
   const units = [...order.units].sort((a, b) => a.unitIndex - b.unitIndex).map(({ id }) => id);
   await Promise.all(units.slice(0, issued).map(issue));
   return { ...order, units, unitId: units[0]! };
+}
+
+const orderFor = (sku: string, data: Partial<NormalisedOrder> = {}): NormalisedOrder => ({
+  channel: 'SHOPEE',
+  externalOrderId: 'INTAKE-1',
+  paymentState: 'PAID',
+  buyerName: null,
+  buyerEmail: null,
+  orderedAt: new Date(),
+  paidAt: new Date(),
+  items: [{ externalLineId: '1', sku, title: '', unitPriceMyr: money('17.28'), quantity: 3 }],
+  ...data,
+});
+
+/** A paid order of 3 units, 2 of them issued. */
+async function soldThroughIntake(data: Partial<NormalisedOrder>) {
+  const listing = await createListing(db);
+  const intake = testApp.app.get(OrderIntakeService);
+  const order = orderFor(listing.variations[0]!.sku, data);
+  const { orderId } = await intake.upsert(order);
+  const units = (await db.esimUnit.findMany({ orderBy: { unitIndex: 'asc' } })).map((u) => u.id);
+  await db.esimPurchase.deleteMany();
+  await db.outboxEvent.deleteMany();
+  await Promise.all(units.slice(0, 2).map(issue));
+  return { order, orderId, units, intake };
 }
 
 const orderOf = (id: string) => db.order.findUniqueOrThrow({ where: { id } });
@@ -297,6 +323,20 @@ describe('deliver', () => {
     expect((await mocks.mails())[0]!.text).toContain(linkOf(order.id));
   });
 
+  it('counts once when the first worker finishes after being taken over', async () => {
+    const order = await sold();
+    let takeover: unknown;
+    whileSending(async () => {
+      later(3 * MINUTE);
+      takeover = await delivery.deliver(order.unitId);
+    });
+    expect(await delivery.deliver(order.unitId)).toBe('SENT');
+    expect(takeover).toBe('SENT');
+    expect(await events('order.fulfilled')).toEqual([order.id]);
+    expect(await statuses(order.units)).toEqual(['DELIVERED']);
+    expect((await orderOf(order.id)).status).toBe('DELIVERED');
+  });
+
   it('does not let an eSIM that became ready during a send go out twice', async () => {
     const order = await sold({ quantity: 2, issued: 1 });
     const [first, second] = order.units as [string, string];
@@ -332,33 +372,198 @@ describe('deliver', () => {
   });
 });
 
+describe('a send that keeps failing', () => {
+  const HOUR = 60 * MINUTE;
+  const fail = (code: number) =>
+    vi.spyOn(worker.app.get(Mailer), 'send').mockRejectedValue(new MailError(`MAIL_HTTP_${code}`));
+  const sweep = async (unitIds: string[]) => {
+    await db.$executeRaw`
+      UPDATE "EsimUnit" SET "updatedAt" = now() - interval '6 minutes'
+      WHERE id = ANY(${unitIds}::uuid[])`;
+    await db.$executeRaw`UPDATE "DeliveryAttempt" SET "updatedAt" = now() - interval '6 minutes'`;
+    await db.outboxEvent.deleteMany();
+    now = Date.now();
+    await worker.app.get(Sweeper).runOnce();
+    return events('esim.issued');
+  };
+  const flagged = { status: 'NEEDS_ATTENTION', attentionReason: 'DELIVERY_FAILED' };
+
+  it.each([400, 404, 422])('gives up at once on HTTP %d, and tells staff', async (code) => {
+    const order = await sold({ quantity: 2 });
+    const send = fail(code);
+    await expect(delivery.deliver(order.unitId)).rejects.toThrow(UnrecoverableError);
+    expect(await orderOf(order.id)).toMatchObject(flagged);
+    expect(await statuses(order.units)).toEqual(['ISSUED', 'ISSUED']);
+    // The job of another unit of the order doesn't try again.
+    expect(await delivery.deliver(order.units[1]!)).toBe('HELD');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await sweep(order.units)).toEqual([]);
+  });
+
+  it('ends the job without further tries', async () => {
+    const order = await sold();
+    const send = fail(400);
+    await db.outboxEvent.create({ data: { type: 'esim.issued', entityId: order.unitId } });
+    await worker.runAllJobs();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await worker.failedJobs()).toMatchObject([{ reason: 'MAIL_HTTP_400' }]);
+  });
+
+  it.each([408, 429, 500, 302])('goes on trying on HTTP %d for 24 hours', async (code) => {
+    const order = await sold();
+    fail(code);
+    const failOnce = () => delivery.deliver(order.unitId).catch((error: unknown) => error);
+    expect(await failOnce()).toBeInstanceOf(MailError);
+    later(24 * HOUR - 1000);
+    expect(await failOnce()).toBeInstanceOf(MailError);
+    expect((await orderOf(order.id)).attentionReason).toBeNull();
+    expect(await sweep([order.unitId])).toEqual([order.unitId]);
+
+    now = Date.now() + 24 * HOUR;
+    expect(await failOnce()).toBeInstanceOf(UnrecoverableError);
+    expect(await orderOf(order.id)).toMatchObject(flagged);
+    expect(await sweep([order.unitId])).toEqual([]);
+  });
+
+  it('counts the 24 hours from the first try after the last email that was sent', async () => {
+    const order = await sold();
+    fail(500);
+    await expect(delivery.deliver(order.unitId)).rejects.toThrow(MailError);
+    vi.mocked(worker.app.get(Mailer).send).mockRestore();
+    later(MINUTE);
+    // Sent, but the unit stays issued.
+    whileSending(() => setUnit(order.unitId, { deliveryHold: true }));
+    expect(await delivery.deliver(order.unitId)).toBe('SENT');
+    await setUnit(order.unitId, { deliveryHold: false });
+    later(25 * HOUR);
+    fail(500);
+    await expect(delivery.deliver(order.unitId)).rejects.toThrow(MailError);
+    expect((await orderOf(order.id)).attentionReason).toBeNull();
+  });
+
+  it('does not flag a unit that was put on hold during the send', async () => {
+    const order = await sold();
+    vi.spyOn(worker.app.get(Mailer), 'send').mockImplementationOnce(async () => {
+      await setUnit(order.unitId, { deliveryHold: true });
+      throw new MailError('MAIL_HTTP_400');
+    });
+    await expect(delivery.deliver(order.unitId)).rejects.toThrow(MailError);
+    expect((await orderOf(order.id)).attentionReason).toBeNull();
+  });
+
+  it('starts again when the marketplace reports another address', async () => {
+    const { order, orderId, units, intake } = await soldThroughIntake({ buyerEmail: BUYER });
+    const send = fail(400);
+    await expect(delivery.deliver(units[0]!)).rejects.toThrow(UnrecoverableError);
+    send.mockRestore();
+    // The same address again changes nothing.
+    await intake.upsert(order);
+    expect((await orderOf(orderId)).attentionReason).toBe('DELIVERY_FAILED');
+
+    later(25 * HOUR);
+    await intake.upsert({ ...order, buyerEmail: 'new@example.com' });
+    expect(await orderOf(orderId)).toMatchObject({
+      status: 'PROCESSING',
+      attentionReason: null,
+      buyerEmail: 'new@example.com',
+    });
+    expect(await events('esim.issued')).toEqual(units.slice(0, 2).sort());
+    // The new address has its own 24 hours.
+    const again = fail(500);
+    await expect(delivery.deliver(units[0]!)).rejects.toThrow(MailError);
+    expect((await orderOf(orderId)).attentionReason).toBeNull();
+    again.mockRestore();
+    await runJobs();
+    expect(await mocks.mails()).toMatchObject([{ to: 'new@example.com' }]);
+  });
+});
+
+describe('a cancellation', () => {
+  it('hides the QR codes of delivered eSIMs', async () => {
+    const { order, orderId, units, intake } = await soldThroughIntake({ buyerEmail: BUYER });
+    await delivery.deliver(units[0]!);
+    await intake.upsert({ ...order, paymentState: 'CANCELLED' });
+    // The third, which nothing was bought for, is cancelled.
+    expect(await statuses(units)).toEqual(['DELIVERED', 'DELIVERED', 'CANCELLED']);
+    expect(await db.esimUnit.count({ where: { id: { in: units }, deliveryHold: true } })).toBe(2);
+    expect(await orderOf(orderId)).toMatchObject({
+      status: 'NEEDS_ATTENTION',
+      attentionReason: 'CANCELLED_AFTER_PURCHASE',
+    });
+    const response = await page(tokenOf(orderId));
+    expect(response.body.items[0].units.slice(0, 2)).toEqual([
+      { status: 'on_hold', qrCode: null },
+      { status: 'on_hold', qrCode: null },
+    ]);
+  });
+
+  it.each([
+    ['NO_BUYER_EMAIL', null],
+    ['DELIVERY_FAILED', BUYER],
+  ])('removes %s, as nothing is left to deliver', async (reason, buyerEmail) => {
+    const { order, orderId, units, intake } = await soldThroughIntake({ buyerEmail });
+    vi.spyOn(worker.app.get(Mailer), 'send').mockRejectedValue(new MailError('MAIL_HTTP_400'));
+    await delivery.deliver(units[0]!).catch(() => {});
+    expect((await orderOf(orderId)).attentionReason).toBe(reason);
+    await intake.upsert({ ...order, paymentState: 'CANCELLED' });
+    expect((await orderOf(orderId)).attentionReason).toBe('CANCELLED_AFTER_PURCHASE');
+  });
+});
+
+describe('an item whose SKU was unknown', () => {
+  it('is shown as preparing, and keeps the order from being fulfilled until it is delivered', async () => {
+    const order = await sold();
+    const item = await db.orderItem.create({
+      data: {
+        orderId: order.id,
+        externalLineId: '2',
+        sku: 'UNKNOWN',
+        titleSnapshot: 'Unknown item',
+        unitPriceMyr: '10',
+        quantity: 2,
+      },
+    });
+    await delivery.deliver(order.unitId);
+    expect(await events('order.fulfilled')).toEqual([]);
+    const preparing = { status: 'preparing', qrCode: null };
+    expect((await page(tokenOf(order.id))).body.items[1]).toEqual({
+      title: 'Unknown item',
+      units: [preparing, preparing],
+    });
+
+    // Staff add the units one by one.
+    const add = async (unitIndex: number) => {
+      const { id } = await db.esimUnit.create({ data: { orderItemId: item.id, unitIndex } });
+      await issue(id);
+      return id;
+    };
+    const first = await add(1);
+    expect((await page(tokenOf(order.id))).body.items[1].units).toEqual([
+      { status: 'ready', qrCode: qrCodeOf(first) },
+      preparing,
+    ]);
+    await delivery.deliver(first);
+    expect(await events('order.fulfilled')).toEqual([]);
+    await delivery.deliver(await add(2));
+    expect(await events('order.fulfilled')).toEqual([order.id]);
+  });
+});
+
+describe('blank buyer details', () => {
+  it.each(['SHOPEE', 'LAZADA', 'WEBSITE'] as const)('of a %s order are stored as null', async (channel) => {
+    const listing = await createListing(db, { channel });
+    const intake = testApp.app.get(OrderIntakeService);
+    const order = orderFor(listing.variations[0]!.sku, { channel, buyerName: '  ', buyerEmail: '' });
+    const { orderId } = await intake.upsert(order);
+    // A repeat of the same is the same order.
+    await intake.upsert(order);
+    expect(await orderOf(orderId)).toMatchObject({ buyerName: null, buyerEmail: null });
+  });
+});
+
 describe('a buyer email that arrives later', () => {
   it('clears the flag, and delivers the ready eSIMs', async () => {
-    const listing = await createListing(db);
-    const intake = testApp.app.get(OrderIntakeService);
-    const order: NormalisedOrder = {
-      channel: 'SHOPEE',
-      externalOrderId: 'LATE-EMAIL',
-      paymentState: 'PAID',
-      buyerName: null,
-      buyerEmail: null,
-      orderedAt: new Date(),
-      paidAt: new Date(),
-      items: [
-        {
-          externalLineId: '1',
-          sku: listing.variations[0]!.sku,
-          title: '',
-          unitPriceMyr: money('17.28'),
-          quantity: 3,
-        },
-      ],
-    };
-    const { orderId } = await intake.upsert(order);
-    const units = (await db.esimUnit.findMany({ orderBy: { unitIndex: 'asc' } })).map((u) => u.id);
-    await db.esimPurchase.deleteMany();
-    await db.outboxEvent.deleteMany();
-    await Promise.all(units.slice(0, 2).map(issue));
+    const { order, orderId, units, intake } = await soldThroughIntake({ buyerEmail: null });
     expect(await delivery.deliver(units[0]!)).toBe('NO_EMAIL');
 
     await intake.upsert({ ...order, buyerEmail: BUYER });
@@ -410,6 +615,20 @@ describe('GET /v1/order-page/:token', () => {
     await delivery.createPageLink(orderId);
     return page(tokenOf(orderId));
   }
+
+  it('takes a query string that could not be decoded', async () => {
+    const order = await sold();
+    await delivery.createPageLink(order.id);
+    expect((await page(`${tokenOf(order.id)}?x=50%`)).status).toBe(200);
+  });
+
+  it('reads everything in one statement, so that it all fits together', async () => {
+    const order = await sold({ quantity: 2 });
+    await delivery.createPageLink(order.id);
+    const { result, count } = await countQueries(async () => page(tokenOf(order.id)));
+    expect(result.status).toBe(200);
+    expect(count).toBe(1);
+  });
 
   it('gives back the link that the email has', async () => {
     const order = await sold();

@@ -91,16 +91,38 @@ describe('masking of text', () => {
     expect(logged({ url: '/v1/ORDER-PAGE/hide-me/qr' }).url).toBe('/v1/ORDER-PAGE/[redacted]/qr');
     expect(logged('Mapped {/v1/order-page/:token, GET} route').msg).toContain(':token');
   });
+
+  const TOKEN = 'x-_1'.repeat(10) + 'abc';
+
+  it.each(['http://localhost:3001/order', 'https://shop.example/o', 'https://shop.example/en/my-esim'])(
+    'hides the token in a link emailed with %s',
+    (base) => {
+      const link = `${base}/${TOKEN}`;
+      for (const [text, masked] of [
+        [link, `${base}/[redacted]`],
+        [`Sending ${link}.`, `Sending ${base}/[redacted].`],
+        [`Sending ${link}. Done`, `Sending ${base}/[redacted]. Done`],
+        [`Open ${link}\n\nBye`, `Open ${base}/[redacted]\n\nBye`],
+        [`<a href="${link}">`, `<a href="${base}/[redacted]">`],
+        [`${link}?from=mail`, `${base}/[redacted]?from=mail`],
+        [`(${link}), then`, `(${base}/[redacted]), then`],
+      ]) {
+        expect(maskText(text!)).toBe(masked);
+      }
+    },
+  );
+
+  it.each([
+    `/v1/orders/${'a'.repeat(42)}`,
+    `/v1/orders/${'a'.repeat(44)}`,
+    `/app/${TOKEN}/dist/main.js`,
+    `at /app/dist/${TOKEN}.js:1:2`,
+  ])('keeps %s', (path) => {
+    expect(maskText(path)).toBe(path);
+  });
 });
 
 describe('limits', () => {
-  it('hides the token in an emailed link', () => {
-    const token = 'x-_1'.repeat(10) + 'abc';
-    const { msg } = logged(`Sending http://localhost:3001/order/${token}.`);
-    expect(msg).toBe('Sending http://localhost:3001/order/[redacted].');
-    expect(logged('GET /v1/order/WEB-1001').msg).toBe('GET /v1/order/WEB-1001');
-  });
-
   it('copes with circular references', () => {
     const value: Record<string, unknown> = { id: 1 };
     value.self = value;

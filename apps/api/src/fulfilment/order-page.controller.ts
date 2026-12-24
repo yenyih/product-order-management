@@ -48,7 +48,8 @@ function privatePage(request: IncomingMessage, response: ServerResponse, next: (
   response.setHeader('Referrer-Policy', 'no-referrer');
   response.setHeader('X-Robots-Tag', 'noindex');
   try {
-    decodeURIComponent(request.url!);
+    // Not the query string, which the page ignores.
+    decodeURIComponent(request.url!.split('?', 1)[0]!);
   } catch {
     // The router would answer 400. This is no token, so it gets the usual 404 instead.
     request.url = '/unreadable';
@@ -63,45 +64,56 @@ export class OrderPageController {
 
   @Get(':token')
   async find(@Param('token') token: string): Promise<OrderPage> {
-    // Selects only what the buyer may see, and what decides it.
-    const order = TOKEN.test(token)
-      ? await this.db.order.findUnique({
-          where: { accessTokenHash: hashPageToken(token) },
-          select: {
-            items: {
-              orderBy: { externalLineId: 'asc' },
-              select: {
-                titleSnapshot: true,
-                units: {
-                  orderBy: { unitIndex: 'asc' },
-                  select: {
-                    status: true,
-                    deliveryHold: true,
-                    purchases: { where: { status: 'SUCCEEDED' }, select: { qrCode: true } },
-                  },
-                },
-              },
-            },
-          },
-        })
-      : null;
-    if (!order) throw orderNotFound();
-    return {
-      // An item without units, as with an unknown SKU, has nothing to show.
-      items: order.items
-        .filter(({ units }) => units.length > 0)
-        .map(({ titleSnapshot, units }) => ({
-          title: titleSnapshot,
-          units: units.map(({ status, deliveryHold, purchases }) => {
-            const shown = buyerStatus(status, deliveryHold);
-            return {
-              status: shown,
-              qrCode: shown === 'ready' ? (purchases[0]?.qrCode ?? null) : null,
-            };
-          }),
-        })),
-    };
+    const rows = TOKEN.test(token) ? await this.rowsOf(hashPageToken(token)) : [];
+    if (rows.length === 0) throw orderNotFound();
+    const items = new Map<string, Row[]>();
+    for (const row of rows) items.set(row.itemId, [...(items.get(row.itemId) ?? []), row]);
+    return { items: [...items.values()].map(itemOf) };
   }
+
+  /**
+   * One row per unit, or one for an item without units. A single statement, so that a change made
+   * meanwhile is seen whole or not at all. It selects only what the buyer may see, and what decides
+   * that.
+   */
+  private rowsOf(tokenHash: string): Promise<Row[]> {
+    return this.db.$queryRaw<Row[]>`
+      SELECT i.id AS "itemId", i."titleSnapshot" AS title, i.quantity,
+             o."cancelledAt" IS NOT NULL AS "isCancelled", u.status::text AS status,
+             u."deliveryHold" AS "isHeld", p."qrCode"
+      FROM "Order" o
+      JOIN "OrderItem" i ON i."orderId" = o.id
+      LEFT JOIN "EsimUnit" u ON u."orderItemId" = i.id
+      LEFT JOIN "EsimPurchase" p ON p."unitId" = u.id AND p.status = 'SUCCEEDED'
+      WHERE o."accessTokenHash" = ${tokenHash}
+      ORDER BY i."externalLineId", u."unitIndex"`;
+  }
+}
+
+interface Row {
+  itemId: string;
+  title: string;
+  quantity: number;
+  isCancelled: boolean;
+  /** Null, as are the two below, for an item without units. */
+  status: UnitStatus | null;
+  isHeld: boolean | null;
+  qrCode: string | null;
+}
+
+function itemOf(rows: Row[]): OrderPage['items'][number] {
+  const { title, quantity, isCancelled } = rows[0]!;
+  const units = rows.flatMap(({ status, isHeld, qrCode }) => {
+    if (status === null) return [];
+    const shown = buyerStatus(status, isHeld!);
+    return [{ status: shown, qrCode: shown === 'ready' ? qrCode : null }];
+  });
+  // Units that are still to be added, as for an unknown SKU.
+  const missing = Array.from({ length: quantity - units.length }, () => ({
+    status: isCancelled ? ('cancelled' as const) : ('preparing' as const),
+    qrCode: null,
+  }));
+  return { title, units: [...units, ...missing] };
 }
 
 /** For the API. It needs no secret: it only finds orders by the hash of a token. */

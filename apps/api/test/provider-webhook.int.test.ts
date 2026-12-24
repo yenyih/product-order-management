@@ -447,6 +447,24 @@ describe('a success', () => {
     });
   });
 
+  it.each(['0000-01-01T00:00:00Z', '1999-12-31T23:59:59Z', '2101-01-01T00:00:00Z'])(
+    'is saved without a latest activation time of %s, which is logged',
+    async (latestActivationTime) => {
+      const { purchase } = await sell();
+      await submitWithoutWebhook(purchase);
+      await handle(issued(purchase, { latestActivationTime }));
+      expect((await state(purchase.id)).purchase).toMatchObject({
+        status: 'SUCCEEDED',
+        iccid: esimOf(purchase).iccid,
+        latestActivationTime: null,
+      });
+      expect(await eventErrors()).toEqual([null]);
+      expect(logs.warn).toHaveBeenCalledWith(
+        `Purchase ${purchase.id} has an unlikely latest activation time, which is left out`,
+      );
+    },
+  );
+
   it('is stored but not delivered while the unit is on hold', async () => {
     const { purchase, unitId } = await sell();
     await submitWithoutWebhook(purchase);

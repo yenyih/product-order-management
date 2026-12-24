@@ -56,14 +56,18 @@ interface Call {
 async function startStub() {
   const calls: Call[] = [];
   let tokens = 0;
-  let reply: (call: Call) => { status?: number; body?: unknown } | 'hang' | 'drop' = () => ({});
+  let reply: (
+    call: Call,
+  ) => { status?: number; headers?: Record<string, string>; body?: unknown } | 'hang' | 'drop' =
+    () => ({});
   const server: Server = createServer(async (request, response) => {
     let text = '';
     for await (const chunk of request) text += chunk;
     const call = {
       path: request.url!.replace('/openapi/', ''),
       authorization: request.headers.authorization,
-      body: JSON.parse(text) as Call['body'],
+      // A followed redirect can come without one.
+      body: JSON.parse(text || '{}') as Call['body'],
     };
     calls.push(call);
     const answer =
@@ -72,8 +76,8 @@ async function startStub() {
         : reply(call);
     if (answer === 'hang') return;
     if (answer === 'drop') return request.socket.destroy();
-    const { status = 200, body } = answer;
-    response.writeHead(status).end(typeof body === 'string' ? body : JSON.stringify(body));
+    const { status = 200, headers, body } = answer;
+    response.writeHead(status, headers).end(typeof body === 'string' ? body : JSON.stringify(body));
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   vi.stubEnv('PROVIDER_BASE_URL', `http://127.0.0.1:${(server.address() as AddressInfo).port}/openapi`);
@@ -138,6 +142,19 @@ describe('with a stub provider', () => {
     stub.reply(() => answer);
     expect(await create()).toEqual({ kind: 'RETRY', reason: expect.any(String) });
   });
+
+  it.each([301, 302, 303, 307, 308])(
+    'retries on a %d, and sends nothing to where it points',
+    async (status) => {
+      stub.reply((call) =>
+        call.path === 'elsewhere'
+          ? { body: ok({ orderNo: 'PV1' }) }
+          : { status, headers: { Location: '/openapi/elsewhere' } },
+      );
+      expect(await create()).toEqual({ kind: 'RETRY', reason: `HTTP ${status}` });
+      expect(stub.paths()).not.toContain('elsewhere');
+    },
+  );
 
   it('retries after the request timeout', async () => {
     vi.stubEnv('PROVIDER_TIMEOUT_MS', '100');

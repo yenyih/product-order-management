@@ -31,6 +31,8 @@ export class HttpMailer extends Mailer {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ to, subject, text }),
+        // Followed, a redirect can turn into a GET without the mail, and succeed.
+        redirect: 'manual',
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
       await response.body?.cancel();

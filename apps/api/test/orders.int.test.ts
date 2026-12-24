@@ -541,7 +541,7 @@ describe('payment states', () => {
       ['CANCELLED', 'CANCELLED', false],
       ['PURCHASING', 'SUBMITTED', true],
       ['ISSUED', 'SUCCEEDED', true],
-      ['DELIVERED', 'SUCCEEDED', false],
+      ['DELIVERED', 'SUCCEEDED', true],
       ['FAILED', 'FAILED', true],
     ]);
     expect(await onlyOrder()).toMatchObject({

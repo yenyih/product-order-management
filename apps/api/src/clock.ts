@@ -1,6 +1,13 @@
 import { Global, Injectable, Module } from '@nestjs/common';
 import type { Tx } from './db/transaction.js';
 
+/**
+ * For times that come from outside: keeps out typing errors, and years such as 0 that PostgreSQL
+ * can't read.
+ */
+export const isLikelyTime = (date: Date) =>
+  date.getUTCFullYear() >= 2000 && date.getUTCFullYear() <= 2100;
+
 /** Where services take the time from, so that tests can move it instead of waiting. */
 @Injectable()
 export class Clock {

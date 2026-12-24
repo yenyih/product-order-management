@@ -24,7 +24,9 @@ export type AttentionReason =
   /** A paid unit has waited 30 minutes for the outcome of its purchase. */
   | 'PURCHASE_DELAYED'
   /** eSIMs are ready, and we have no address to email the order page link to. */
-  | 'NO_BUYER_EMAIL';
+  | 'NO_BUYER_EMAIL'
+  /** The email with the order page link can't be sent. Nothing is tried until the address changes. */
+  | 'DELIVERY_FAILED';
 
 /** `Order.attentionReason` with `reason` in it, after any earlier ones. */
 export function addReason(reasons: string | null, reason: AttentionReason): string {

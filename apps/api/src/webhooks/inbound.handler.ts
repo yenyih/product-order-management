@@ -1,6 +1,6 @@
 import { Injectable, Logger, Module, type OnModuleInit } from '@nestjs/common';
 import { z } from 'zod';
-import { Clock, ClockModule } from '../clock.js';
+import { Clock, ClockModule, isLikelyTime } from '../clock.js';
 import { PrismaService } from '../db/prisma.service.js';
 import {
   EsimStatusService,
@@ -42,11 +42,11 @@ interface Handled {
 
 /** PostgreSQL can't index much longer values. */
 const id = z.string().min(1).max(200);
-/** The range keeps out years that PostgreSQL can't read, which would fail every entry. */
+/** A time that PostgreSQL can't read would fail every entry. */
 const time = z.iso
   .datetime({ offset: true })
   .transform((value) => new Date(value))
-  .refine((date) => date.getUTCFullYear() >= 2000 && date.getUTCFullYear() <= 2100);
+  .refine(isLikelyTime);
 /** An eSIM must not be lost over a detail. */
 const optionalText = z.string().min(1).max(200).optional().catch(undefined);
 

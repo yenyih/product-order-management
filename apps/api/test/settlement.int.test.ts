@@ -7,6 +7,7 @@ import type { ChannelAdapter, Marketplace } from '../src/channels/channel-adapte
 import { ChannelAdapters } from '../src/channels/channels.module.js';
 import { Clock } from '../src/clock.js';
 import type { PrismaService } from '../src/db/prisma.service.js';
+import { FinanceService } from '../src/finance/finance.service.js';
 import { SettlementService } from '../src/finance/settlement.service.js';
 import { OrderIntakeService } from '../src/orders/order-intake.service.js';
 import { RetryLater } from '../src/outbox/handlers.js';
@@ -291,6 +292,25 @@ describe('reading what a marketplace pays', () => {
     expect((await settlementOf(order)).readAt).toBeTruthy();
   });
 
+  it('is saved together with the profit that follows from it, or not at all', async () => {
+    const order = await sell();
+    await complete(order);
+    const crash = vi
+      .spyOn(worker.app.get(FinanceService), 'recompute')
+      .mockRejectedValue(new Error('crash'));
+    await worker.runAllJobs();
+    expect(crash).toHaveBeenCalled();
+    expect(await reads()).toBeGreaterThan(0);
+    expect(await entriesOf(order)).toEqual([]);
+    expect(await settlementOf(order)).toMatchObject({ readAt: null, isFinal: false });
+    crash.mockRestore();
+    await db.outboxEvent.updateMany({
+      data: { publishedAt: new Date(Date.now() - HOUR), createdAt: new Date(Date.now() - HOUR) },
+    });
+    await wait(0);
+    expect(await profitOf(order)).toMatchObject({ earned: '15.55', state: 'FINAL' });
+  });
+
   it('keeps the newer of two that overlap', async () => {
     const order = await sell();
     const slow = gate();
@@ -443,7 +463,7 @@ describe('a refund', () => {
     await payBack(order);
     reply.open();
     // Nothing for the job to wait for.
-    expect(await running).toBeNull();
+    expect(await running).toEqual({ failure: null });
     expect(await daysLeft(order)).toBeCloseTo(14, 2);
   });
 
@@ -649,12 +669,12 @@ describe('a read that fails', () => {
     expect(delay).toBeGreaterThanOrEqual(30_000);
     expect(delay).toBeLessThanOrEqual(36_000);
     shift = 10 * 60_000;
-    const error = await worker.app.get(SettlementService).readIfDue(order.id);
-    expect(error).toBeInstanceOf(RetryLater);
-    expect((error as RetryLater).delayMs).toBeGreaterThan(9 * 60_000);
+    const failed = await worker.app.get(SettlementService).readIfDue(order.id);
+    expect(failed!.failure).toBeInstanceOf(RetryLater);
+    expect((failed!.failure as RetryLater).delayMs).toBeGreaterThan(9 * 60_000);
     expect(await settlementOf(order)).toMatchObject({ failedReads: 2, failingSince: first.failingSince });
     shift = HOUR;
-    expect(await worker.app.get(SettlementService).readIfDue(order.id)).toBeNull();
+    expect(await worker.app.get(SettlementService).readIfDue(order.id)).toEqual({ failure: null });
     expect(await settlementOf(order)).toMatchObject({
       failedReads: 0,
       failingSince: null,
@@ -665,12 +685,12 @@ describe('a read that fails', () => {
   it('goes on once a day after 24 hours', async () => {
     const order = await sell();
     await mocks.scenario('shopee.finance', 'fail', 3);
-    const read = () => worker.app.get(SettlementService).readIfDue(order.id);
+    const read = async () => (await worker.app.get(SettlementService).readIfDue(order.id))?.failure;
     expect(await read()).toBeInstanceOf(RetryLater);
     shift = DAY;
     expect(await read()).toBeInstanceOf(UnrecoverableError);
     shift += 23 * HOUR;
-    expect(await read()).toBeNull();
+    expect(await read()).toBeUndefined();
     expect(await reads()).toBe(2);
     shift += 2 * HOUR;
     expect(await read()).toBeInstanceOf(UnrecoverableError);

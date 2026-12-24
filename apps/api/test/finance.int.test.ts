@@ -3,6 +3,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { PrismaService } from '../src/db/prisma.service.js';
 import { lockOrders } from '../src/db/bulk.js';
 import { FinanceService } from '../src/finance/finance.service.js';
+import { Sweeper } from '../src/outbox/sweeper.js';
 import { endedUnitFact } from '../src/fulfilment/purchase-attention.js';
 import type { Channel, Prisma, Role } from '../src/generated/prisma/client.js';
 import { startTestApp, type TestApp } from './helpers/containers.js';
@@ -584,6 +585,101 @@ describe('recomputing', () => {
     const ids = (await Promise.all(Array.from({ length: 10 }, () => sell()))).map(({ id }) => id);
     await Promise.all([ids, ids.toReversed(), ids, ids.toReversed()].map((each) => finance().recompute(each)));
     expect(await db.orderItemFinance.count()).toBe(10);
+  });
+});
+
+describe('a calculation that was lost', () => {
+  /** Its job is gone. Like all of these events, it was published `minutes` ago. */
+  const lose = async (order: Sold, minutes = 11) => {
+    await db.outboxEvent.create({ data: { type: 'finance.stale', entityId: order.id } });
+    await age(minutes);
+  };
+  const age = (minutes: number) => db.$executeRaw`
+    UPDATE "OutboxEvent" SET "createdAt" = "createdAt" - ${minutes} * interval '1 minute',
+      "publishedAt" = COALESCE("publishedAt", now()) - ${minutes} * interval '1 minute'`;
+  const sweep = async () => (await worker.app.get(Sweeper).runOnce()).finances;
+  const unhandled = () => db.outboxEvent.count({ where: { type: 'finance.stale', handledAt: null } });
+
+  it('is brought back by the sweep, once', async () => {
+    const order = await sell({ channel: 'WEBSITE' });
+    await lose(order, 9);
+    expect(await sweep()).toBe(0);
+    await age(2);
+    expect(await sweep()).toBe(1);
+    // It is under way.
+    expect(await sweep()).toBe(0);
+    await worker.runAllJobs();
+    expect(await rowsOf(order)).toMatchObject([{ profit: '5.76', state: 'FINAL' }]);
+    expect(await unhandled()).toBe(0);
+    await age(60);
+    expect(await sweep()).toBe(0);
+  });
+
+  it('is tried again every 10 minutes for as long as it fails', async () => {
+    const order = await sell({ channel: 'WEBSITE' });
+    await lose(order);
+    expect(await sweep()).toBe(1);
+    // That job is lost as well.
+    await db.outboxEvent.updateMany({ data: { publishedAt: new Date() } });
+    await age(9);
+    expect(await sweep()).toBe(0);
+    await age(2);
+    expect(await sweep()).toBe(1);
+    expect(await db.outboxEvent.count()).toBe(3);
+  });
+
+  it('is found if its change waited for the order while another calculation ran', async () => {
+    const order = await sell({ channel: 'WEBSITE' });
+    await testApp.db.runInTransaction(async (tx) => {
+      // Its event gets this time, which is before the calculation.
+      await tx.$queryRaw`SELECT now()`;
+      await finance().recompute([order.id]);
+      await lockOrders(tx, [order.id]);
+      await tx.orderItem.update({ where: { id: order.item.id }, data: { unitPriceMyr: '20.00' } });
+      await tx.$executeRaw`
+        INSERT INTO "OutboxEvent" (type, "entityId") VALUES ('finance.stale', ${order.id})`;
+    });
+    const [event] = await db.outboxEvent.findMany();
+    const [row] = await db.orderItemFinance.findMany();
+    expect(event!.createdAt.getTime()).toBeLessThanOrEqual(row!.computedAt.getTime());
+    await age(11);
+    expect(await sweep()).toBe(1);
+    await worker.runAllJobs();
+    expect(await rowsOf(order)).toMatchObject([{ earned: '20.00' }]);
+  });
+
+  it('ends for an order that is not paid', async () => {
+    const order = await sell({ paidAt: null });
+    await lose(order);
+    expect(await sweep()).toBe(1);
+    await worker.runAllJobs();
+    await age(11);
+    expect(await sweep()).toBe(0);
+  });
+
+  it('covers every event of the order that was there, published or not, and no other order', async () => {
+    const [order, other] = [await sell(), await sell()];
+    await db.outboxEvent.createMany({
+      data: [order, order, other].map(({ id }) => ({ type: 'finance.stale', entityId: id })),
+    });
+    await db.outboxEvent.create({ data: { type: 'order.fulfilled', entityId: order.id } });
+    await finance().recompute([order.id]);
+    const left = await db.outboxEvent.findMany({ where: { handledAt: null }, orderBy: { type: 'asc' } });
+    expect(left.map(({ type, entityId }) => [type, entityId])).toEqual([
+      ['finance.stale', other.id],
+      ['order.fulfilled', order.id],
+    ]);
+  });
+
+  it('does not wait for the relay, and leaves its event to the sweep', async () => {
+    const order = await sell({ channel: 'WEBSITE' });
+    await db.outboxEvent.create({ data: { type: 'finance.stale', entityId: order.id } });
+    await testApp.db.runInTransaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "OutboxEvent" FOR UPDATE`;
+      await finance().recompute([order.id]);
+    });
+    expect(await rowsOf(order)).toHaveLength(1);
+    expect(await unhandled()).toBe(1);
   });
 });
 

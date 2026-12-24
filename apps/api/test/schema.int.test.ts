@@ -495,6 +495,7 @@ describe('indexes', () => {
         "Order_id_unconfirmed_idx (id) ((channel <> 'WEBSITE'::"Channel") AND ("channelConfirmedAt" IS NULL) AND ("cancelledAt" IS NULL))",
         "Order_status_orderedAt_id_idx (status, "orderedAt", id) (status <> 'DELIVERED'::"OrderStatus")",
         "OutboxEvent_createdAt_unpublished_idx ("createdAt") ("publishedAt" IS NULL)",
+        "OutboxEvent_entityId_publishedAt_unhandled_idx ("entityId", "publishedAt") ((type = 'finance.stale'::text) AND ("handledAt" IS NULL))",
         "RefundLine_id_credit_pending_idx (id) ("creditStatus" = 'PENDING'::"CreditStatus")",
         "RefundLine_refundId_termination_due_idx ("refundId") ("terminationDueAt" IS NOT NULL)",
         "RefundLine_refundId_usage_due_idx ("refundId") ("usageDueAt" IS NOT NULL)",

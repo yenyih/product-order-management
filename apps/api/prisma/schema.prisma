@@ -716,6 +716,9 @@ model OutboxEvent {
   entityId     String
   claimedUntil DateTime? @db.Timestamptz(3)
   publishedAt  DateTime? @db.Timestamptz(3)
+  /// Only for finance.stale: when a calculation started that has seen the change it is about. Until
+  /// then a sweep brings it back. Partial index: (entityId, publishedAt) while it is null.
+  handledAt    DateTime? @db.Timestamptz(3)
   createdAt    DateTime  @default(now()) @db.Timestamptz(3)
   updatedAt    DateTime  @default(now()) @updatedAt @db.Timestamptz(3)
 

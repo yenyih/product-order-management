@@ -29,11 +29,13 @@ export class FinanceService {
   /**
    * Works out the profit again from what is stored now, in a fixed number of statements. An order
    * that isn't paid has none. Whatever changes an order's money locks it first, and so does this: of
-   * two runs, the later one sees all that the earlier one saw.
+   * two runs, the later one sees all that the earlier one saw. Inside another transaction, it is
+   * saved with that or not at all.
    */
   recompute(orderIds: string[]): Promise<void> {
     return this.db.runInTransaction(async (tx) => {
       await lockOrders(tx, orderIds);
+      await markHandled(tx, orderIds);
       const orders = await readOrders(tx, orderIds);
       const rows = orders.flatMap(financeRowsOf);
       const itemIds = rows.map(({ orderItemId }) => orderItemId);
@@ -43,6 +45,19 @@ export class FinanceService {
       if (rows.length > 0) await saveRows(tx, rows, await this.clock.now(tx));
     });
   }
+}
+
+/**
+ * Marks the events that this run takes care of, before it reads anything else: an event can be seen
+ * only together with its change, so whatever is marked is also read. Doesn't wait for the relay,
+ * which locks events in its own order. One that is left out only causes another run.
+ */
+async function markHandled(tx: Tx, orderIds: string[]): Promise<void> {
+  await tx.$executeRaw`
+    UPDATE "OutboxEvent" SET "handledAt" = now(), "updatedAt" = now() WHERE id IN (
+      SELECT id FROM "OutboxEvent"
+      WHERE type = 'finance.stale' AND "handledAt" IS NULL AND "entityId" = ANY(${orderIds}::text[])
+      ORDER BY id FOR UPDATE SKIP LOCKED)`;
 }
 
 /** Reads the paid ones of these orders, one statement after another. */

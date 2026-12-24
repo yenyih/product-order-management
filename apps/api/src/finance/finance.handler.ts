@@ -9,7 +9,7 @@ import { Sweeper } from '../outbox/sweeper.js';
 import { FinanceModule, FinanceService } from './finance.service.js';
 import { SettlementModule, SettlementService } from './settlement.service.js';
 
-/** The sweep leaves an order alone for this long after its last event. */
+/** The sweeps leave an order alone for this long after its last event. */
 const SWEEP_AFTER_MS = 10 * 60_000;
 
 /**
@@ -33,11 +33,16 @@ export class FinanceHandler implements OnModuleInit {
       type: 'finance.stale',
       due: async () => dueSettlements(await this.clock.now(this.db)),
     });
+    this.sweeper.register('finances', {
+      type: 'finance.stale',
+      due: async () => lostEvents(await this.clock.now(this.db)),
+    });
   }
 
   private async handle(orderId: string, eventId: string): Promise<void> {
-    const failure = await this.settlements.readIfDue(orderId);
-    await this.finance.recompute([orderId]);
+    const read = await this.settlements.readIfDue(orderId);
+    if (!read) await this.finance.recompute([orderId]);
+    const failure = read?.failure;
     if (!failure) return;
     if (
       failure instanceof RetryLater &&
@@ -49,13 +54,29 @@ export class FinanceHandler implements OnModuleInit {
   }
 }
 
+const sweptBefore = (now: Date) => new Date(now.getTime() - SWEEP_AFTER_MS);
+
 /** Orders whose settlement is due, without an event since then. */
 const dueSettlements = (now: Date) => Prisma.sql`
   SELECT s."orderId"::text AS "entityId" FROM "OrderSettlement" s
   WHERE s."nextReadAt" <= ${now}::timestamptz AND NOT EXISTS (
     SELECT 1 FROM "OutboxEvent" recent
     WHERE recent."entityId" = s."orderId"::text AND recent.type = 'finance.stale'
-      AND recent."createdAt" > ${new Date(now.getTime() - SWEEP_AFTER_MS)}::timestamptz)`;
+      AND recent."createdAt" > ${sweptBefore(now)}::timestamptz)`;
+
+/**
+ * Orders with an event that no calculation has taken care of, though its job was sent, and without
+ * another one since then. By the newest event of each: NOT EXISTS would read the whole table.
+ */
+const lostEvents = (now: Date) => Prisma.sql`
+  SELECT lost."entityId" FROM (
+    SELECT DISTINCT "entityId" FROM "OutboxEvent"
+    WHERE type = 'finance.stale' AND "handledAt" IS NULL
+      AND "publishedAt" < ${sweptBefore(now)}::timestamptz) lost
+  WHERE (
+    SELECT max(any_event."createdAt") FROM "OutboxEvent" any_event
+    WHERE any_event."entityId" = lost."entityId" AND any_event.type = 'finance.stale'
+  ) <= ${sweptBefore(now)}::timestamptz`;
 
 /** For the worker only. */
 @Module({

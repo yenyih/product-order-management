@@ -11,6 +11,7 @@ import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
 import type { Channel, OrderSettlement } from '../generated/prisma/client.js';
 import { RetryLater } from '../outbox/handlers.js';
+import { FinanceModule, FinanceService } from './finance.service.js';
 import {
   isFigureFinal,
   isLastRead,
@@ -27,6 +28,11 @@ interface StoredSettlement {
   openItemIds: string[];
 }
 
+/** Of a read that was saved. */
+export interface ReadResult {
+  failure: RetryLater | UnrecoverableError | null;
+}
+
 /** Keeps what the marketplaces pay us for each order. */
 @Injectable()
 export class SettlementService {
@@ -37,14 +43,16 @@ export class SettlementService {
     private readonly db: PrismaService,
     private readonly clock: Clock,
     private readonly adapters: ChannelAdapters,
+    private readonly finance: FinanceService,
   ) {}
 
   /**
    * Asks the marketplace, if that is due. Safe to run any number of times at once: of reads that
-   * overlap, the one that was started last counts. If it fails, that is saved, and this returns what
-   * the job has to throw.
+   * overlap, the one that was started last counts. What it brings, or that it failed, is saved
+   * together with the profit that follows from it. Null if nothing was saved. `failure` is what the
+   * job has to throw.
    */
-  async readIfDue(orderId: string): Promise<RetryLater | UnrecoverableError | null> {
+  async readIfDue(orderId: string): Promise<ReadResult | null> {
     // Before the call: what happens during it may be missing in the answer.
     const startedAt = await this.clock.now(this.db);
     const due = await this.db.orderSettlement.findFirst({
@@ -59,8 +67,7 @@ export class SettlementService {
     }
     try {
       const { final, entries } = await this.adapters.of(channel).fetchSettlement(externalOrderId);
-      await this.save(orderId, startedAt, final, entries);
-      return null;
+      return await this.save(orderId, startedAt, final, entries);
     } catch (error) {
       return this.saveFailure(orderId, startedAt, error);
     }
@@ -71,7 +78,7 @@ export class SettlementService {
     startedAt: Date,
     isFinalThere: boolean,
     entries: SettlementInput[],
-  ): Promise<void> {
+  ): Promise<ReadResult | null> {
     const saved = await this.db.runInTransaction(async (tx) => {
       // As the order is now: a refund or cancellation may have come during the read.
       const { settlement, order, openItemIds } = await lockSettlement(tx, orderId);
@@ -100,9 +107,10 @@ export class SettlementService {
           failingSince: null,
         },
       });
+      await this.finance.recompute([orderId]);
       return { channel: order.channel, skipped, hasGivenUp };
     });
-    if (!saved) return;
+    if (!saved) return null;
     const { channel, skipped, hasGivenUp } = saved;
     if (skipped.length > 0) {
       this.logger.warn(
@@ -111,13 +119,14 @@ export class SettlementService {
       );
     }
     if (hasGivenUp) this.warnGivenUp(orderId, 'the marketplace has no final figure');
+    return { failure: null };
   }
 
   private async saveFailure(
     orderId: string,
     startedAt: Date,
     error: unknown,
-  ): Promise<RetryLater | UnrecoverableError | null> {
+  ): Promise<ReadResult | null> {
     const reason = reasonOf(error);
     const saved = await this.db.runInTransaction(async (tx) => {
       const { settlement, order } = await lockSettlement(tx, orderId);
@@ -137,6 +146,7 @@ export class SettlementService {
           nextReadAt: hasGivenUp ? null : nextReadAt,
         },
       });
+      await this.finance.recompute([orderId]);
       // After a refund or cancellation during the read, there is nothing that the job could wait for.
       const isPutOff = isWaiting && nextReadAt.getTime() > startedAt.getTime() + failure.delayMs;
       return { failure: isPutOff ? null : failure, hasGivenUp };
@@ -144,7 +154,7 @@ export class SettlementService {
     if (!saved) return null;
     if (saved.hasGivenUp) this.warnGivenUp(orderId, reason);
     else this.logger.warn(`The settlement of order ${orderId} has to wait: ${reason}`);
-    return saved.failure;
+    return { failure: saved.failure };
   }
 
   private warnGivenUp(orderId: string, reason: string): void {
@@ -226,7 +236,7 @@ async function saveEntries(
 }
 
 @Module({
-  imports: [ClockModule, ChannelsModule],
+  imports: [ClockModule, ChannelsModule, FinanceModule],
   providers: [SettlementService],
   exports: [SettlementService],
 })

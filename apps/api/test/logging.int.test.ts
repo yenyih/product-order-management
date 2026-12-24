@@ -2,7 +2,10 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
 import request from 'supertest';
+import pg from 'pg';
+import { pino } from 'pino';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { redaction } from '../src/logging/redaction.js';
 import { OutboxService } from '../src/outbox/outbox.service.js';
 import type { OutboxType } from '../src/outbox/events.js';
 import { startTestApp, type TestApp } from './helpers/containers.js';
@@ -225,6 +228,51 @@ describe('the worker log', () => {
       err: { message: 'crashed on [redacted]', password: '[redacted]' },
     });
     expect(worker.output()).not.toContain('hide-me');
+  });
+});
+
+describe('database errors that quote an email', () => {
+  const email = 'buyer@x.io';
+
+  /** What the logger writes for `error`, after checking that the error itself holds the email. */
+  function logged(error: unknown): string {
+    expect(JSON.stringify([(error as Error).message, error])).toContain(email);
+    let line = '';
+    pino(redaction, { write: (written: string) => (line = written) }).error({ err: error });
+    return line;
+  }
+
+  const failure = (query: Promise<unknown>) =>
+    query.then(
+      () => expect.unreachable(),
+      (error: unknown) => error,
+    );
+
+  it('are redacted: a Prisma validation error', async () => {
+    const data = { buyerEmail: email, token: 'hide-me', channel: 'NOWHERE' };
+    const error = await failure(testApp.db.order.create({ data: data as never }));
+    expect((error as Error).name).toBe('PrismaClientValidationError');
+    const line = logged(error);
+    expect(line).not.toMatch(/buyer@|hide-me/);
+    expect(line).toContain('buyerEmail: \\"[redacted]\\"');
+  });
+
+  it('are redacted: a unique constraint error', async () => {
+    const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await client.connect();
+    try {
+      const insert = () =>
+        client.query(
+          `INSERT INTO "User" (email, name, "passwordHash", role) VALUES ($1, 'a', 'b', 'ADMIN')`,
+          [email],
+        );
+      await insert();
+      const line = logged(await failure(insert()));
+      expect(line).not.toContain('buyer@');
+      expect(JSON.parse(line).err.detail).toBe('Key (email)=([redacted]) already exists.');
+    } finally {
+      await client.end();
+    }
   });
 });
 

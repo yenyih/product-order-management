@@ -1,6 +1,6 @@
 import { pino } from 'pino';
 import { describe, expect, it } from 'vitest';
-import { redaction } from './redaction.js';
+import { maskText, redaction } from './redaction.js';
 
 const SENSITIVE = [
   'authorization',
@@ -145,5 +145,171 @@ describe('limits', () => {
       custom: { token: '[redacted]' },
       broken: { boom: '[unreadable]' },
     });
+  });
+});
+
+describe('format arguments', () => {
+  const values = [
+    ['an object', { k: 1 }],
+    ['an Error', new Error('e')],
+    ['null', null],
+    ['undefined', undefined],
+    ['a Date', new Date(0)],
+    // As parsed JSON can have: these shadow what turns an object into text.
+    ['an object with its own toString', { toString: 'x', valueOf: 'y' }],
+    ['an array of them', [{ toString: 1 }]],
+    ['an object with methods of those names', { toString: () => 'x', valueOf: () => 1 }],
+    ['a Symbol', Symbol('s')],
+  ] as const;
+
+  it.each(values)('takes %s in string and number placeholders', (_name, value) => {
+    for (const format of ['a %s', 'a %d', 'a %i']) {
+      expect(logged(format, value).msg).toMatch(/^a /);
+      expect(logged({ context: 'x' }, format, value)).toMatchObject({ context: 'x' });
+    }
+  });
+
+  const throwing = (): never => {
+    throw new Error('no');
+  };
+  const revoked = () => {
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    return proxy;
+  };
+
+  it.each([
+    ['toJSON', { toJSON: throwing }],
+    ['a getter', Object.defineProperty({}, 'boom', { get: throwing, enumerable: true })],
+    ['a revoked proxy', revoked()],
+  ])('writes the line although %s throws', (_name, value) => {
+    for (const format of ['a %s', 'a %d', 'a %i']) {
+      expect(logged(format, value).msg).toMatch(/^a /);
+    }
+    for (const line of [
+      write('a %o', value),
+      write({ context: 'x' }, 'a %j', value),
+      write({ value }, 'a'),
+      write(value, 'a'),
+    ]) {
+      expect(line).toContain('[unreadable]');
+      expect(JSON.parse(line).msg).toMatch(/^a/);
+    }
+  });
+
+  it('keeps a "__proto__" key as an ordinary one', () => {
+    const value: unknown = JSON.parse('{"__proto__": {"password": "hide-me"}}');
+    const line = write({ value }, 'got %j', value);
+    expect(line).toContain('__proto__');
+    expect(line).not.toContain('hide-me');
+  });
+});
+
+describe('secrets in free text', () => {
+  it.each([
+    'buyer@x.io',
+    'Buyer.Name+tag@mail.example.co.uk',
+    'buyer%40x.io',
+    'buyer%2Btag%40x.io',
+    "o'brien@x.io",
+    '13800000000@163.com',
+  ])('hides the email address %s', (email) => {
+    for (const line of [
+      write(`Could not send to ${email}.`),
+      write({ note: [`<${email}>`] }),
+      write({ err: new Error(`bad ${email}`) }),
+      write('to %s', email),
+    ]) {
+      expect(line.toLowerCase()).not.toMatch(/buyer|brien|13800000000/);
+      expect(line).toContain('[redacted]');
+    }
+  });
+
+  it('keeps package paths and versions', () => {
+    const path =
+      'at /app/node_modules/.pnpm/pino@10.4.0/node_modules/pino/x.js ' +
+      'nestjs-pino@5.3.2_pino-http@11.0.0 @prisma+client@7.10.1_typescript@5.9.3';
+    expect(logged(path).msg).toBe(path);
+  });
+
+  it('hides an email address that truncation would cut in two', () => {
+    const line = write({ text: `${'a '.repeat(4093)}buyer@x.io` });
+    expect(line).toContain('[truncated]');
+    expect(line).not.toContain('buyer');
+  });
+
+  it.each(SENSITIVE)('hides the value after the name %s', (name) => {
+    for (const text of [
+      `{ ${name}: "hide-me" }`,
+      `{ ${name}: 'hide-me' }`,
+      `{"${name}":"hide-me"}`,
+      `{"${name.toUpperCase()}": "hide-me \\" hide-me"}`,
+      `?a=1&${name}=hide-me&b=2`,
+      `Key (${name})=(hide-me) already exists.`,
+      `data: {\n  ${name}: "hide-me",\n}`,
+    ]) {
+      for (const line of [write(text), write({ detail: text }), write({ err: new Error(text) })]) {
+        expect(line).not.toContain('hide-me');
+        expect(line).toContain('[redacted]');
+      }
+    }
+  });
+
+  it('hides a whole Authorization value in a query', () => {
+    expect(write('authorization=Bearer hide-me')).not.toContain('hide-me');
+  });
+
+  it('matches whole names only in text', () => {
+    const text = 'designation: "a", signal=b, tokens: \'c\', (emailCount)=(d), x-token=e';
+    expect(logged(text).msg).toBe(text);
+  });
+
+  it('takes linear time on long lines of near-matches', () => {
+    const lines = [
+      'a',
+      'a@',
+      'a@b.',
+      'a.',
+      '%41',
+      'a%40',
+      '@1.1',
+      'token ',
+      'token:',
+      'token:"',
+      '(token)=(',
+      'token=',
+      'sign\t',
+      'LPA:1',
+      'order-page/',
+    ].map((part) => part.repeat(Math.ceil(100_000 / part.length)));
+    lines.push(`token${' '.repeat(100_000)}`, `a@${'b.'.repeat(50_000)}1`);
+    lines.push(`token: "${'\\'.repeat(100_000)}`, `token: "${'a'.repeat(100_000)}`);
+    for (const line of lines) {
+      const started = performance.now();
+      maskText(line);
+      expect(performance.now() - started, line.slice(0, 20)).toBeLessThan(250);
+    }
+  });
+});
+
+describe('bindings', () => {
+  const nested = { a: { b: [{ Password: 'hide-me', token: 123, list: { secret: ['hide-me'] } }] } };
+
+  it.each(['child', 'grandchild', 'setBindings'])('are redacted when added by %s', (how) => {
+    let line = '';
+    const root = pino(redaction, { write: (written: string) => (line = written) });
+    const bindings = { ...nested, email: 'hide-me', note: 'to buyer@x.io' };
+    let logger = root.child(how === 'setBindings' ? {} : bindings);
+    if (how === 'grandchild') logger = logger.child({ id: 1 });
+    if (how === 'setBindings') logger.setBindings(bindings);
+    logger.info('x');
+
+    expect(line).not.toMatch(/hide-me|buyer|123,/);
+    expect(JSON.parse(line)).toMatchObject({
+      email: '[redacted]',
+      a: { b: [{ Password: '[redacted]', token: '[redacted]', list: { secret: '[redacted]' } }] },
+      msg: 'x',
+    });
+    expect(line.endsWith('\n')).toBe(true);
   });
 });

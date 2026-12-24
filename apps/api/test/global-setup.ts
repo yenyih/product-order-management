@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { GenericContainer } from 'testcontainers';
 import type { TestProject } from 'vitest/node';
@@ -5,11 +7,17 @@ import type { TestProject } from 'vitest/node';
 declare module 'vitest' {
   export interface ProvidedContext {
     postgresUrl: string;
+    templateDatabase: string;
     valkeyServerUrl: string;
   }
 }
 
-/** Starts one PostgreSQL and one Valkey container for the whole run. */
+const TEMPLATE_DATABASE = 'template_migrated';
+
+/**
+ * Starts one PostgreSQL and one Valkey container for the whole run, and migrates one database
+ * that each test file then copies.
+ */
 export default async function setup(project: TestProject) {
   const [postgres, valkey] = await Promise.all([
     new PostgreSqlContainer('postgres:17-alpine').start(),
@@ -25,7 +33,15 @@ export default async function setup(project: TestProject) {
       .start(),
   ]);
 
+  // `migrate deploy` creates the database.
+  const templateUrl = new URL(postgres.getConnectionUri());
+  templateUrl.pathname = `/${TEMPLATE_DATABASE}`;
+  await promisify(execFile)('node_modules/.bin/prisma', ['migrate', 'deploy'], {
+    env: { ...process.env, DATABASE_URL: templateUrl.href },
+  });
+
   project.provide('postgresUrl', postgres.getConnectionUri());
+  project.provide('templateDatabase', TEMPLATE_DATABASE);
   project.provide('valkeyServerUrl', `redis://${valkey.getHost()}:${valkey.getMappedPort(6379)}`);
 
   return async () => {

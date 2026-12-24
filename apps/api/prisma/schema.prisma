@@ -1,3 +1,18 @@
+// Rules this file can't show live in migrations/*_init/migration.sql: the partial indexes
+// (named in the comments below), the CHECK constraints and the uuid_v7() function.
+//
+// Don't enable the `partialIndexes` preview feature. Without it Prisma ignores partial
+// indexes; with it, `migrate dev` drops each one whose condition isn't repeated here exactly
+// as PostgreSQL prints it.
+//
+// Conventions
+// - Ids come from the database, so INSERT ... SELECT needs none from the app. They are UUID v7,
+//   which sort by creation time.
+// - `updatedAt` is set by Prisma on updates. Raw SQL updates must set it themselves.
+// - Deletes are refused (Restrict) wherever a row is history. Only parts owned by a listing,
+//   and sessions, go with their parent.
+// - Money is Decimal(12,2). Rates, ratios and percentages are Decimal(12,6).
+
 generator client {
   provider            = "prisma-client"
   output              = "../src/generated/prisma"
@@ -7,4 +22,622 @@ generator client {
 
 datasource db {
   provider = "postgresql"
+}
+
+enum Channel {
+  WEBSITE
+  SHOPEE
+  LAZADA
+}
+
+enum IntegrationSource {
+  PROVIDER
+  SHOPEE
+  LAZADA
+}
+
+// ---------------------------------------------------------------- Catalogue and listings
+
+enum ProductType {
+  DAILY_PACK
+  DATA_PACK
+}
+
+enum ListingStatus {
+  DRAFT
+  PUBLISHING
+  LIVE
+  ARCHIVED
+}
+
+enum PushStatus {
+  PENDING
+  SYNCED
+  FAILED
+}
+
+/// A place products are sold for. Hong Kong and Macau are one, as the provider sells them.
+model Destination {
+  id           String   @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  code         String   @unique
+  name         String
+  countryCodes String[]
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime @default(now()) @updatedAt @db.Timestamptz(3)
+
+  products ProviderProduct[]
+  listings Listing[]
+  finances OrderItemFinance[]
+}
+
+model ProviderProduct {
+  id            String      @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  productCode   String      @unique
+  destinationId String      @db.Uuid
+  type          ProductType
+  netPriceUsd   Decimal     @db.Decimal(12, 2)
+  usageDays     Int
+  validityDays  Int
+  /// Null when unlimited.
+  dataGb        Int?
+  isUnlimited   Boolean
+  cardType      String?
+  /// False once the provider stops listing it. The row stays because orders refer to it.
+  onSale        Boolean     @default(true)
+  raw           Json
+  lastSyncedAt  DateTime    @default(now()) @db.Timestamptz(3)
+  createdAt     DateTime    @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime    @default(now()) @updatedAt @db.Timestamptz(3)
+
+  destination   Destination          @relation(fields: [destinationId], references: [id], onDelete: Restrict)
+  costChanges   ProviderCostChange[]
+  variations    ListingVariation[]
+  channelPrices ChannelPrice[]
+  orderItems    OrderItem[]
+  finances      OrderItemFinance[]
+
+  @@index([destinationId, type, usageDays])
+}
+
+model ProviderCostChange {
+  id         String   @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  productId  String   @db.Uuid
+  oldUsd     Decimal  @db.Decimal(12, 2)
+  newUsd     Decimal  @db.Decimal(12, 2)
+  detectedAt DateTime @default(now()) @db.Timestamptz(3)
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+
+  product ProviderProduct @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@index([productId, detectedAt])
+}
+
+/// Limits are rows, not constants, because platforms change them.
+model ChannelConfig {
+  channel         Channel  @id
+  maxTiers        Int
+  /// Null means no limit.
+  maxVariations   Int?
+  /// Highest price divided by lowest price within a listing. Null means no limit.
+  maxPriceRatio   Decimal? @db.Decimal(12, 6)
+  /// 10 means 10%.
+  estimatedFeePct Decimal  @db.Decimal(12, 6)
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime @default(now()) @updatedAt @db.Timestamptz(3)
+}
+
+model Listing {
+  id             String        @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  channel        Channel
+  destinationId  String        @db.Uuid
+  productType    ProductType
+  title          String
+  tier1Name      String
+  tier2Name      String
+  status         ListingStatus @default(DRAFT)
+  /// Set when a provider cost change breaks a channel limit. New prices are then held back.
+  limitBreach    Boolean       @default(false)
+  externalItemId String?
+  /// Refuses the second of two edits made from the same version.
+  version        Int           @default(1)
+  createdAt      DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime      @default(now()) @updatedAt @db.Timestamptz(3)
+
+  destination Destination        @relation(fields: [destinationId], references: [id], onDelete: Restrict)
+  options     ListingOption[]
+  variations  ListingVariation[]
+
+  @@unique([channel, externalItemId])
+  @@index([channel, status, id])
+}
+
+model ListingOption {
+  id        String   @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  listingId String   @db.Uuid
+  tier      Int      @db.SmallInt
+  label     String
+  position  Int
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @default(now()) @updatedAt @db.Timestamptz(3)
+
+  listing        Listing            @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  asFirstOption  ListingVariation[] @relation("option1")
+  asSecondOption ListingVariation[] @relation("option2")
+
+  @@unique([listingId, tier, label])
+  @@unique([listingId, tier, position])
+}
+
+/// Partial indexes: unique (channel, productId) while active, so a product is sold in one place
+/// per channel; (listingId) while pushStatus isn't SYNCED.
+model ListingVariation {
+  id                 String     @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  listingId          String     @db.Uuid
+  /// Copied from the listing, because an index can't reach into another table.
+  channel            Channel
+  productId          String     @db.Uuid
+  option1Id          String     @db.Uuid
+  option2Id          String     @db.Uuid
+  sku                String     @unique
+  externalSkuId      String?
+  active             Boolean    @default(true)
+  /// The last price the marketplace accepted.
+  lastPushedPriceMyr Decimal?   @db.Decimal(12, 2)
+  pushStatus         PushStatus @default(PENDING)
+  pushError          String?
+  createdAt          DateTime   @default(now()) @db.Timestamptz(3)
+  updatedAt          DateTime   @default(now()) @updatedAt @db.Timestamptz(3)
+
+  // An option in use can't be deleted. NoAction, not Restrict: it is checked at the end of the
+  // statement, so deleting a listing can remove its options and variations together.
+  listing    Listing         @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  product    ProviderProduct @relation(fields: [productId], references: [id], onDelete: Restrict)
+  option1    ListingOption   @relation("option1", fields: [option1Id], references: [id], onDelete: NoAction)
+  option2    ListingOption   @relation("option2", fields: [option2Id], references: [id], onDelete: NoAction)
+  orderItems OrderItem[]
+
+  @@unique([listingId, option1Id, option2Id])
+  @@index([productId])
+  @@index([option1Id])
+  @@index([option2Id])
+}
+
+/// A price override. It belongs to the channel and product, so it survives regrouping listings.
+model ChannelPrice {
+  id          String   @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  channel     Channel
+  productId   String   @db.Uuid
+  overrideMyr Decimal  @db.Decimal(12, 2)
+  setById     String   @db.Uuid
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime @default(now()) @updatedAt @db.Timestamptz(3)
+
+  product ProviderProduct @relation(fields: [productId], references: [id], onDelete: Restrict)
+  setBy   User            @relation(fields: [setById], references: [id], onDelete: Restrict)
+
+  @@unique([channel, productId])
+}
+
+/// Append-only: a change adds a row, and the newest `effectiveFrom` applies.
+model PricingSetting {
+  id            String   @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  markup        Decimal  @db.Decimal(12, 6)
+  usdMyrRate    Decimal  @db.Decimal(12, 6)
+  effectiveFrom DateTime @default(now()) @db.Timestamptz(3)
+  createdById   String   @db.Uuid
+  createdAt     DateTime @default(now()) @db.Timestamptz(3)
+
+  createdBy User @relation(fields: [createdById], references: [id], onDelete: Restrict)
+}
+
+// ---------------------------------------------------------------- Orders and fulfilment
+
+enum OrderStatus {
+  PENDING_PAYMENT
+  PROCESSING
+  PARTIALLY_DELIVERED
+  DELIVERED
+  NEEDS_ATTENTION
+  CANCELLED
+  REFUNDED
+}
+
+enum UnitStatus {
+  PENDING
+  PURCHASING
+  ISSUED
+  DELIVERED
+  FAILED
+  CANCELLED
+  REFUNDED
+}
+
+enum PurchaseStatus {
+  CREATED
+  SUBMITTED
+  SUCCEEDED
+  FAILED
+  /// Succeeded after another attempt had replaced it: paid for, never delivered.
+  SURPLUS
+  /// Never sent to the provider.
+  CANCELLED
+}
+
+enum DeliveryStatus {
+  PENDING
+  SENT
+  FAILED
+}
+
+/// Prices, titles, costs and the exchange rate are copied at order time, so later changes never
+/// rewrite history.
+/// Partial index: (id) while status is NEEDS_ATTENTION.
+model Order {
+  id              String      @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  channel         Channel
+  externalOrderId String
+  /// Derived from the units.
+  status          OrderStatus @default(PENDING_PAYMENT)
+  buyerName       String?
+  buyerEmail      String?
+  grossMyr        Decimal     @db.Decimal(12, 2)
+  usdMyrRate      Decimal     @db.Decimal(12, 6)
+  orderedAt       DateTime    @db.Timestamptz(3)
+  paidAt          DateTime?   @db.Timestamptz(3)
+  /// Hash of the order page token. The token itself is never stored.
+  accessTokenHash String?     @unique
+  attentionReason String?
+  createdAt       DateTime    @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime    @default(now()) @updatedAt @db.Timestamptz(3)
+
+  items       OrderItem[]
+  refunds     Refund[]
+  settlements SettlementEntry[]
+  finances    OrderItemFinance[]
+
+  // Stops a repeated order from being stored, and so bought, twice.
+  @@unique([channel, externalOrderId])
+  @@index([orderedAt, id])
+  @@index([channel, orderedAt, id])
+}
+
+model OrderItem {
+  id             String   @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  orderId        String   @db.Uuid
+  externalLineId String
+  /// Both are null when the SKU is unknown. Staff then sort it out.
+  variationId    String?  @db.Uuid
+  productId      String?  @db.Uuid
+  titleSnapshot  String
+  unitPriceMyr   Decimal  @db.Decimal(12, 2)
+  quantity       Int
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime @default(now()) @updatedAt @db.Timestamptz(3)
+
+  order       Order             @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  variation   ListingVariation? @relation(fields: [variationId], references: [id], onDelete: Restrict)
+  product     ProviderProduct?  @relation(fields: [productId], references: [id], onDelete: Restrict)
+  units       EsimUnit[]
+  refundLines RefundLine[]
+  settlements SettlementEntry[]
+  finance     OrderItemFinance?
+
+  @@unique([orderId, externalLineId])
+  @@index([productId])
+  @@index([variationId])
+}
+
+/// One eSIM the buyer paid for: an item of quantity 3 has three. Buying, delivering and refunding
+/// all happen per unit, so one of three can be refunded without touching the others.
+/// Partial index: (status, updatedAt) while PENDING, PURCHASING or ISSUED.
+model EsimUnit {
+  id           String     @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  orderItemId  String     @db.Uuid
+  /// Counts from 1. Unique per item, so repeating an order can't add units.
+  unitIndex    Int
+  status       UnitStatus @default(PENDING)
+  deliveredAt  DateTime?  @db.Timestamptz(3)
+  /// Set as soon as a refund is requested, before anyone decides.
+  deliveryHold Boolean    @default(false)
+  createdAt    DateTime   @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime   @default(now()) @updatedAt @db.Timestamptz(3)
+
+  orderItem   OrderItem         @relation(fields: [orderItemId], references: [id], onDelete: Restrict)
+  purchases   EsimPurchase[]
+  deliveries  DeliveryAttempt[]
+  refundLines RefundLine[]
+
+  @@unique([orderItemId, unitIndex])
+}
+
+/// One attempt to buy a unit's eSIM. It is separate from the unit because a confirmed failure
+/// needs a new idempotency key, while the failed attempt stays on record.
+/// Partial indexes: unique (unitId) unless FAILED, SURPLUS or CANCELLED, so a unit can't have two
+/// live purchases even with concurrent workers; (status, submittedAt) while CREATED or SUBMITTED.
+model EsimPurchase {
+  id                   String         @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  unitId               String         @db.Uuid
+  attemptNo            Int            @default(1)
+  /// Sent on every retry of this attempt, so the provider never sells it twice. Text, not UUID,
+  /// because webhooks are matched on it and may carry anything.
+  idempotencyKey       String         @unique
+  channelOrderNo       String         @unique
+  status               PurchaseStatus @default(CREATED)
+  costUsd              Decimal        @db.Decimal(12, 2)
+  providerOrderNo      String?        @unique
+  iccid                String?        @unique
+  /// Secret: whoever has it can install the eSIM. Never log it.
+  qrCode               String?
+  imsi                 String?
+  /// Provider values, stored as received.
+  orderStatus          String?
+  profileState         String?
+  activatedAt          DateTime?      @db.Timestamptz(3)
+  latestActivationTime DateTime?      @db.Timestamptz(3)
+  failureCode          String?
+  submittedAt          DateTime?      @db.Timestamptz(3)
+  resolvedAt           DateTime?      @db.Timestamptz(3)
+  createdAt            DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt            DateTime       @default(now()) @updatedAt @db.Timestamptz(3)
+
+  unit EsimUnit @relation(fields: [unitId], references: [id], onDelete: Restrict)
+
+  @@unique([unitId, attemptNo])
+}
+
+model DeliveryAttempt {
+  id        String         @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  unitId    String         @db.Uuid
+  channel   Channel
+  status    DeliveryStatus @default(PENDING)
+  sentAt    DateTime?      @db.Timestamptz(3)
+  error     String?
+  createdAt DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime       @default(now()) @updatedAt @db.Timestamptz(3)
+
+  unit EsimUnit @relation(fields: [unitId], references: [id], onDelete: Restrict)
+
+  @@index([unitId, createdAt])
+}
+
+// ---------------------------------------------------------------- Refunds and money
+
+enum RefundStatus {
+  REQUESTED
+  APPROVED
+  BUYER_REFUNDED
+  CLOSED
+  REJECTED
+  WITHDRAWN
+}
+
+enum UsageAtRequest {
+  NOT_ACTIVATED
+  USED
+  UNKNOWN
+}
+
+enum CreditStatus {
+  NOT_NEEDED
+  PENDING
+  RECORDED
+}
+
+enum FinanceState {
+  ESTIMATED
+  FINAL
+}
+
+model Refund {
+  id               String       @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  orderId          String       @db.Uuid
+  channel          Channel
+  /// Marketplace refunds are recognised by `externalRefundId`, website ones by `requestKey`.
+  externalRefundId String?
+  requestKey       String?      @unique
+  status           RefundStatus @default(REQUESTED)
+  reason           String
+  requestedAt      DateTime     @default(now()) @db.Timestamptz(3)
+  /// Null when the marketplace decided.
+  decidedById      String?      @db.Uuid
+  decidedAt        DateTime?    @db.Timestamptz(3)
+  createdAt        DateTime     @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime     @default(now()) @updatedAt @db.Timestamptz(3)
+
+  order     Order        @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  decidedBy User?        @relation(fields: [decidedById], references: [id], onDelete: Restrict)
+  lines     RefundLine[]
+
+  @@unique([channel, externalRefundId])
+  @@index([orderId])
+  @@index([status, requestedAt, id])
+}
+
+/// Partial indexes: unique (unitId) while active, so a unit is refunded once; (id) while
+/// creditStatus is PENDING.
+model RefundLine {
+  id                 String         @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  refundId           String         @db.Uuid
+  orderItemId        String         @db.Uuid
+  /// Null until staff confirm which unit, as a marketplace may name only the item.
+  unitId             String?        @db.Uuid
+  /// False once rejected or withdrawn, which allows a later request for the same unit.
+  active             Boolean        @default(true)
+  usageAtRequest     UsageAtRequest @default(UNKNOWN)
+  // Two amounts, because what the buyer gets back and what the provider credits us differ.
+  buyerRefundMyr     Decimal?       @db.Decimal(12, 2)
+  /// Null until recorded. A recorded 0 means the provider credited nothing.
+  providerCreditUsd  Decimal?       @db.Decimal(12, 2)
+  creditStatus       CreditStatus
+  creditRecordedById String?        @db.Uuid
+  terminationResult  String?
+  createdAt          DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt          DateTime       @default(now()) @updatedAt @db.Timestamptz(3)
+
+  refund           Refund    @relation(fields: [refundId], references: [id], onDelete: Restrict)
+  orderItem        OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Restrict)
+  unit             EsimUnit? @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  creditRecordedBy User?     @relation(fields: [creditRecordedById], references: [id], onDelete: Restrict)
+
+  @@index([refundId])
+  @@index([orderItemId])
+}
+
+/// What a marketplace says it paid or charged us. Amounts can be negative.
+model SettlementEntry {
+  id          String            @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  orderId     String            @db.Uuid
+  orderItemId String?           @db.Uuid
+  source      IntegrationSource
+  externalId  String
+  type        String
+  amountMyr   Decimal           @db.Decimal(12, 2)
+  occurredAt  DateTime          @db.Timestamptz(3)
+  fetchedAt   DateTime          @default(now()) @db.Timestamptz(3)
+  createdAt   DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime          @default(now()) @updatedAt @db.Timestamptz(3)
+
+  order     Order      @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  orderItem OrderItem? @relation(fields: [orderItemId], references: [id], onDelete: Restrict)
+
+  @@unique([source, externalId])
+  @@index([orderId])
+}
+
+/// Profit per item, calculated from the tables above and safe to rebuild. Reports read only this.
+/// It is per item because one order can cover several countries.
+model OrderItemFinance {
+  id                String       @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  orderItemId       String       @unique @db.Uuid
+  orderId           String       @db.Uuid
+  /// The Malaysian calendar date.
+  orderDate         DateTime     @db.Date
+  channel           Channel
+  destinationId     String?      @db.Uuid
+  productId         String?      @db.Uuid
+  earnedMyr         Decimal      @db.Decimal(12, 2)
+  costMyr           Decimal      @db.Decimal(12, 2)
+  providerCreditMyr Decimal      @db.Decimal(12, 2)
+  buyerRefundMyr    Decimal      @db.Decimal(12, 2)
+  profitMyr         Decimal      @db.Decimal(12, 2)
+  state             FinanceState @default(ESTIMATED)
+  computedAt        DateTime     @default(now()) @db.Timestamptz(3)
+  createdAt         DateTime     @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime     @default(now()) @updatedAt @db.Timestamptz(3)
+
+  orderItem   OrderItem        @relation(fields: [orderItemId], references: [id], onDelete: Restrict)
+  order       Order            @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  destination Destination?     @relation(fields: [destinationId], references: [id], onDelete: Restrict)
+  product     ProviderProduct? @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@index([orderId])
+  @@index([orderDate, channel, destinationId])
+  @@index([productId, orderDate])
+}
+
+// ---------------------------------------------------------------- Infrastructure
+
+/// Every webhook as received. Partial index: (createdAt) until processed.
+model InboundEvent {
+  id          String            @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  source      IntegrationSource
+  dedupeKey   String
+  payload     Json
+  processedAt DateTime?         @db.Timestamptz(3)
+  error       String?
+  createdAt   DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime          @default(now()) @updatedAt @db.Timestamptz(3)
+
+  @@unique([source, dedupeKey])
+  @@index([processedAt])
+}
+
+/// Saved in the same transaction as the change it announces, then sent to the queue.
+/// Partial index: (createdAt) until published.
+model OutboxEvent {
+  id           String    @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  type         String
+  /// Text, not a foreign key: it can name any table, or an order we haven't stored yet.
+  entityId     String
+  claimedUntil DateTime? @db.Timestamptz(3)
+  publishedAt  DateTime? @db.Timestamptz(3)
+  createdAt    DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime  @default(now()) @updatedAt @db.Timestamptz(3)
+
+  @@index([publishedAt])
+}
+
+model IntegrationToken {
+  id                    String            @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  source                IntegrationSource @unique
+  accessTokenEncrypted  String
+  refreshTokenEncrypted String?
+  expiresAt             DateTime          @db.Timestamptz(3)
+  createdAt             DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt             DateTime          @default(now()) @updatedAt @db.Timestamptz(3)
+}
+
+model SyncCursor {
+  id           String   @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  /// Text, so one marketplace can have a cursor each for orders and refunds.
+  source       String   @unique
+  lastPolledAt DateTime @db.Timestamptz(3)
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime @default(now()) @updatedAt @db.Timestamptz(3)
+}
+
+enum Role {
+  ADMIN
+  OPERATIONS
+  FINANCE
+}
+
+/// Never deleted, because prices, refunds and the audit log name who acted. Deactivated instead.
+model User {
+  id           String   @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  email        String   @unique
+  name         String
+  passwordHash String
+  role         Role
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime @default(now()) @updatedAt @db.Timestamptz(3)
+
+  sessions        Session[]
+  channelPrices   ChannelPrice[]
+  pricingSettings PricingSetting[]
+  decidedRefunds  Refund[]
+  recordedCredits RefundLine[]
+  auditLogs       AuditLog[]
+}
+
+model Session {
+  id        String   @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  userId    String   @db.Uuid
+  tokenHash String   @unique
+  expiresAt DateTime @db.Timestamptz(3)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+/// Append-only. Never put QR codes, passwords or tokens in `before` or `after`.
+model AuditLog {
+  id        String   @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  /// Null when the system acted.
+  actorId   String?  @db.Uuid
+  action    String
+  entity    String
+  entityId  String
+  before    Json?
+  after     Json?
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  actor User? @relation(fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@index([entity, entityId, createdAt])
+  @@index([createdAt, id])
 }

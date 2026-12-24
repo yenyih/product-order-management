@@ -14,13 +14,14 @@ export interface TestApp {
   close: () => Promise<void>;
 }
 
+/** Copies the migrated template, which is much faster than migrating each file's database. */
 async function createDatabase(): Promise<string> {
   const url = new URL(inject('postgresUrl'));
   const name = `test_${randomUUID().replaceAll('-', '')}`;
   const admin = new pg.Client({ connectionString: url.href });
   await admin.connect();
   try {
-    await admin.query(`CREATE DATABASE ${name}`);
+    await admin.query(`CREATE DATABASE ${name} TEMPLATE ${inject('templateDatabase')}`);
   } finally {
     await admin.end();
   }
@@ -46,7 +47,6 @@ async function claimValkeyDatabase(): Promise<string> {
  */
 export async function startTestApp(env: NodeJS.ProcessEnv = {}): Promise<TestApp> {
   const [databaseUrl, valkeyUrl] = await Promise.all([createDatabase(), claimValkeyDatabase()]);
-  // Apply migrations to `databaseUrl` here once the schema has them.
   Object.assign(process.env, { DATABASE_URL: databaseUrl, VALKEY_URL: valkeyUrl }, env);
 
   const module = await Test.createTestingModule({ imports: [AppModule] }).compile();

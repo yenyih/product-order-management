@@ -5,5 +5,5 @@
     "emitDecoratorMetadata": true,
     "noEmit": true
   },
-  "include": ["src", "test", "vitest.config.ts", "vitest.int.config.ts"]
+  "include": ["src", "test", "prisma.config.ts", "vitest.config.ts", "vitest.int.config.ts"]
 }

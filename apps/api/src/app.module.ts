@@ -4,7 +4,7 @@ import { HealthController } from './health.controller.js';
 import { ValkeyModule } from './valkey/valkey.module.js';
 
 @Module({
-  imports: [DbModule, ValkeyModule],
+  imports: [DbModule.forRoot({ statementTimeoutMs: 5_000 }), ValkeyModule],
   controllers: [HealthController],
 })
 export class AppModule {}

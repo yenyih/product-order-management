@@ -278,6 +278,14 @@ describe('POST /admin/listings/validate', () => {
     expect(await codes({ ...fits, options2: ['6 Days'] })).toEqual(['LABEL_MISMATCH']);
   });
 
+  it('wants two different names for the tiers', async () => {
+    const draft = grid({ tier1Name: 'Plan', tier2Name: 'plan' });
+    expect(await codes(draft)).toEqual(['EQUAL_TIER_NAMES']);
+    const { id } = await listings.create(draft);
+    const { status, body } = await admin.post(`/admin/listings/${id}/publish`, { version: 1 });
+    expect([status, body.details[0].code]).toEqual([409, 'EQUAL_TIER_NAMES']);
+  });
+
   it('says that the tiers are swapped instead of every label being wrong', async () => {
     const draft = grid();
     const swapped = {

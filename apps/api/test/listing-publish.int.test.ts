@@ -226,11 +226,10 @@ describe('publishing', () => {
     // Takes a token.
     await count(catalogue.body(['1GB'], [30]));
     const one = await count(catalogue.body(['2GB'], [30]));
-    const many = catalogue.body(['1GB', '3GB'], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20]);
+    const days = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20];
+    const many = catalogue.body(['1GB', '2GB', '3GB', 'Unlimited'], days);
+    many.variations.length = 50;
     await db.channelConfig.update({ where: { channel: 'SHOPEE' }, data: { maxPriceRatio: null } });
-    many.variations.push(...catalogue.body(['2GB'], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20]).variations);
-    many.options1.push('2GB');
-    expect(many.variations).toHaveLength(39);
     expect(await count(many)).toEqual(one);
   });
 

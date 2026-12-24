@@ -46,13 +46,21 @@ export class ListingService {
     private readonly outbox: OutboxService,
   ) {}
 
-  /** What stands in the way of publishing `contents`, with the figures. Saves nothing. */
+  /**
+   * What stands in the way of publishing `contents`, or of saving them if `listingId` is live. With
+   * the figures. Saves nothing.
+   */
   async validate(channel: Channel, contents: ListingContents, listingId: string | null = null) {
+    const listing =
+      listingId === null ? null : await this.db.listing.findUnique({ where: { id: listingId } });
+    const sold =
+      listing && isLiveOnWebsite(listing) ? (await readContents(this.db, listing.id)).variations : [];
     const { violations, prices, limits } = await this.examine(
       this.db,
       channel,
       contents,
       listingId,
+      sold,
     );
     const optionCounts = [contents.options1.length, contents.options2.length];
     return { violations, optionCounts, ...figuresOf(prices, limits) };
@@ -100,7 +108,8 @@ export class ListingService {
       const isLive = status === 'LIVE';
       const before = await readContents(tx, id);
       if (isLive) check(refusalToChangeLive(channel, before, contents));
-      const { products, violations } = await this.examine(tx, channel, contents, id);
+      const sold = isLiveOnWebsite(listing) ? before.variations : [];
+      const { products, violations } = await this.examine(tx, channel, contents, id, sold);
       const isTitleOnly = isLive && channel !== 'WEBSITE';
       if (isLive && !isTitleOnly) refuseViolations(violations);
       if (!isTitleOnly) await writeContents(tx, { id, channel, isOnSale: isLive }, contents);
@@ -271,12 +280,16 @@ export class ListingService {
     return listing;
   }
 
-  /** Throws only if a product or the destination doesn't exist. */
+  /**
+   * Throws only if a product or the destination doesn't exist. `sold`: what the listing sells
+   * already, if it is live.
+   */
   private async examine(
     tx: Tx,
     channel: Channel,
     contents: ListingContents,
     listingId: string | null,
+    sold: { productId: string }[] = [],
   ) {
     const setting = await readSetting(tx);
     const limits = (await readLimits(tx))[channel];
@@ -289,11 +302,21 @@ export class ListingService {
     if (products.size < productIds.length) {
       throw notFound({ code: 'PRODUCT_NOT_FOUND', message: 'One of the products does not exist' });
     }
-    const violations: Violation[] = violationsOf(channel, limits, contents, destination, products);
+    const violations: Violation[] = violationsOf(
+      channel,
+      limits,
+      contents,
+      destination,
+      products,
+      new Set(sold.map(({ productId }) => productId)),
+    );
     const prices = productIds.map((id) => products.get(id)!.priceMyr);
     return { violations, prices, limits, products };
   }
 }
+
+/** Only there can what is live change. */
+const isLiveOnWebsite = ({ channel, status }: Listing) => channel === 'WEBSITE' && status === 'LIVE';
 
 /** All of them at once. */
 function refuseViolations(violations: Violation[]): void {

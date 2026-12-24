@@ -228,6 +228,46 @@ describe('editing a live website listing', () => {
     expect(await versionOf(id)).toBe(2);
   });
 
+  it('keeps a product that went off sale, hidden from shoppers', async () => {
+    const id = await live(website());
+    const retire = (name: string) =>
+      db.providerProduct.update({
+        where: { id: catalogue.product(name).id },
+        data: { onSale: false },
+      });
+    await retire('1GB/4d');
+    await retire('3GB/4d');
+    const validate = async (draft: DraftBody, listingId?: string) => {
+      const { body } = await admin.post('/admin/listings/validate', { ...draft, listingId });
+      return body.violations.map(({ code }: { code: string }) => code);
+    };
+    // Something else changes: the title, the order, and a product that is on sale is added.
+    const next = website(['2GB', '1GB'], [4, 5, 6], { title: 'New' });
+    expect(await validate(next, id)).toEqual([]);
+    expect((await listings.put(id, 2, next)).status).toBe(200);
+    const [item] = await shop();
+    expect(item.title).toBe('New');
+    expect(item.variations).toHaveLength(5);
+    const sku = skuOf('1GB/4d', 'WEB');
+    expect(item.variations.map((each: { sku: string }) => each.sku)).not.toContain(sku);
+    const kept = await db.listingVariation.findUniqueOrThrow({ where: { sku } });
+    expect(kept).toMatchObject({ active: true, removedAt: null });
+
+    // One that is added has to be on sale, also if the listing had it before.
+    const added = website(['2GB', '1GB', '3GB'], [4, 5, 6]);
+    expect(await validate(added, id)).toEqual(['PRODUCT_OFF_SALE']);
+    const { body } = await listings.put(id, 3, added);
+    expect(body.details).toMatchObject([
+      { code: 'PRODUCT_OFF_SALE', productCodes: [catalogue.product('3GB/4d').productCode] },
+    ]);
+    expect((await listings.put(id, 3, website(['2GB'], [4, 5, 6]))).status).toBe(200);
+    expect(await validate(next, id)).toEqual(['PRODUCT_OFF_SALE']);
+    expect((await listings.put(id, 4, next)).body.code).toBe('LISTING_INVALID');
+    // A draft gets no such exception.
+    const draft = await listings.create(website(['1GB'], [4]));
+    expect(await validate(website(['1GB'], [4]), draft.id)).toEqual(['PRODUCT_OFF_SALE']);
+  });
+
   it('takes a sold variation away and back with its SKU, and serves its orders', async () => {
     const id = await live(website());
     const sku = skuOf('1GB/4d', 'WEB');
@@ -263,7 +303,9 @@ describe('editing a live website listing', () => {
     };
     const one = await count(website(['2GB'], [1]));
     const days = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20];
-    expect(await count(website(['1GB', '2GB', '3GB', 'Unlimited'], days))).toBe(one);
+    const many = website(['1GB', '2GB', '3GB', 'Unlimited'], days);
+    many.variations.length = 50;
+    expect(await count(many)).toBe(one);
   });
 
   it('and an edit of another at the same moment never share a product', async () => {
@@ -459,15 +501,18 @@ describe('archiving', () => {
     expect((await mocks.orders()).map((each) => each.productCode)).toEqual([productCode, productCode]);
   });
 
-  it('uses the same number of statements for 1 variation and for 40', async () => {
+  it('uses the same number of statements for 1 variation and for 50', async () => {
     const count = async (draft: DraftBody) => {
       const id = await live(draft);
       const asked = await countQueries(() => archive(id, 2));
       return [asked.count, (await countQueries(() => run(id))).count];
     };
     const one = await count(catalogue.body(['1GB'], [4]));
-    const days = [4, 5, 6, 7, 8, 9, 10, 12];
-    expect(await count(catalogue.body(['1GB', '2GB', '3GB'], days))).toEqual(one);
+    await db.channelConfig.update({ where: { channel: 'SHOPEE' }, data: { maxPriceRatio: null } });
+    const days = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20];
+    const many = catalogue.body(['1GB', '2GB', '3GB', 'Unlimited'], days);
+    many.variations.length = 50;
+    expect(await count(many)).toEqual(one);
   });
 
   it('needs listings.edit, as does sending again', async () => {

@@ -752,11 +752,13 @@ const PASSING_ERRORS = new Set([
 
 /**
  * UNCONFIRMED: which errors of v2.product.update_price are not about the prices. Besides those that
- * pass, that is our access to the shop, until someone restores it, and a code that we can't read. Any
+ * pass, internal errors among them, that is our access to the shop, until someone restores it, and a code that we can't read. Any
  * other counts as a refusal.
  */
 const NOT_ABOUT_PRICES = new Set([
   ...PASSING_ERRORS,
+  'error_inner',
+  'error_system_busy',
   'error_auth',
   'error_permission',
   'error_shop',
@@ -769,8 +771,6 @@ const NOT_ABOUT_PRICES = new Set([
  */
 const NOT_ABOUT_LISTINGS = new Set([
   ...NOT_ABOUT_PRICES,
-  'error_inner',
-  'error_system_busy',
   'error_unknown',
   'error_data',
   'error_get_shop_fail',

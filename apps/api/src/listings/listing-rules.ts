@@ -49,18 +49,23 @@ export interface Violation extends Omit<LimitViolation, 'code'> {
     | 'PRODUCT_OFF_SALE'
     | 'WRONG_DESTINATION'
     | 'WRONG_TYPE'
-    | 'SWAPPED_TIERS';
+    | 'SWAPPED_TIERS'
+    | 'EQUAL_TIER_NAMES';
   /** For PRODUCT_TAKEN: the listing that has them. */
   listing?: { id: string; title: string };
 }
 
-/** Everything that keeps the listing from being published. Empty means nothing does. */
+/**
+ * Everything that keeps the listing from being published. Empty means nothing does. `sold`: the
+ * products that it sells already, which may go off sale without blocking other changes.
+ */
 export function violationsOf(
   channel: Channel,
   limits: ChannelLimits,
   contents: ListingContents,
   destination: Destination,
   products: Map<string, OfferedProduct>,
+  sold: ReadonlySet<string>,
 ): Violation[] {
   const { productType: type, title, tier1Name, tier2Name } = contents;
   const offers = contents.variations.map((variation) => ({
@@ -123,6 +128,15 @@ export function violationsOf(
           },
         ]
       : []),
+    ...(tier1Name.toLowerCase() === tier2Name.toLowerCase()
+      ? [
+          {
+            code: 'EQUAL_TIER_NAMES' as const,
+            message: 'The two tiers need different names',
+            productCodes: [],
+          },
+        ]
+      : []),
     ...about(
       'WRONG_DESTINATION',
       'These products are for another destination',
@@ -136,7 +150,7 @@ export function violationsOf(
     ...about(
       'PRODUCT_OFF_SALE',
       'The provider no longer sells these products',
-      ({ product }) => !product.onSale,
+      ({ product }) => !product.onSale && !sold.has(product.id),
     ),
     ...[...others.values()].map((listing): Violation => {
       const productCodes = codesOf(offers.filter(({ product }) => product.takenBy?.id === listing.id));

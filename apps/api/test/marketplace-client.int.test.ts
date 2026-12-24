@@ -320,6 +320,21 @@ describe.each(KITS)('$channel client', (kit) => {
       expect(Object.keys((await mocks.marketplaceState(name)).prices)).toHaveLength(4);
     });
 
+    it.runIf(name === 'shopee').each(['error_inner', 'error_system_busy'])(
+      'does not take %s for a refusal',
+      async (error) => {
+        const { itemId, list } = await prices(2);
+        const adapter = newAdapter();
+        await adapter.fetchOrder(await create());
+        const fetched = vi
+          .spyOn(globalThis, 'fetch')
+          .mockResolvedValueOnce(Response.json({ error, message: 'Try later.' }));
+        const results = await adapter.updatePrices(itemId, list);
+        fetched.mockRestore();
+        expect(results.map(({ outcome }) => outcome)).toEqual(['NO_ANSWER', 'NO_ANSWER']);
+      },
+    );
+
     it.each(['rate_limited', 'fail'])('does not take %s for a refusal', async (behaviour) => {
       const { itemId, list } = await prices(2);
       await newAdapter().fetchOrder(await create());

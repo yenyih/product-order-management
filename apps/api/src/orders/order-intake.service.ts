@@ -4,7 +4,7 @@ import { CHANNEL_PREFIX } from '../channel-prefix.js';
 import { lockOrderPurchases, lockOrderUnits } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
-import type { Order } from '../generated/prisma/client.js';
+import type { Order, UnitStatus } from '../generated/prisma/client.js';
 import type { OutboxEventInput } from '../outbox/events.js';
 import { OutboxService } from '../outbox/outbox.service.js';
 import { type AttentionReason, type PaymentState, refreshOrderStatus } from './order-status.js';
@@ -47,10 +47,10 @@ export class OrderIntakeService {
 
   /**
    * Stores an order, or moves a stored one on to its new payment state. Safe to call with the same
-   * order any number of times, also at once. An order that comes back different replaces the stored
-   * one until it is paid, so what gets bought is what was paid for. From then on its contents are
-   * frozen: a marketplace order that differs is flagged for staff. A website order that differs
-   * always throws OrderConflictError.
+   * order any number of times, also at once, and with versions that arrive out of order. Only what
+   * was paid for is bought: a version that differs replaces the stored one until the order is paid.
+   * From then on the contents are frozen, and a marketplace order that differs is flagged for
+   * staff. A website order that differs always throws OrderConflictError.
    */
   async upsert(order: NormalisedOrder): Promise<{ orderId: string; created: boolean }> {
     checkOrderNumbersFit(order);
@@ -58,14 +58,20 @@ export class OrderIntakeService {
       const created = await insertOrder(tx, order);
       const stored = await lockOrder(tx, order);
       const orderId = stored.id;
+      if (!created && isStale(stored, order)) return { orderId, created };
+
       const reasons: AttentionReason[] = [];
       let replaced = false;
-      if (!created) {
-        const { differs, hasNewlyKnownSku } = await compare(tx, stored, order);
+      let differs = false;
+      // A cancelled version only cancels, whatever else it says.
+      if (!created && order.paymentState !== 'CANCELLED') {
+        const compared = await compare(tx, stored, order);
+        differs = compared.differs;
         if (differs && order.channel === 'WEBSITE') throw new OrderConflictError();
-        replaced = (differs || hasNewlyKnownSku) && (await canReplace(tx, stored));
+        replaced = (differs || compared.hasNewlyKnownSku) && (await canReplace(tx, stored));
         if (replaced) await removeContents(tx, orderId, order);
-        else if (differs) reasons.push('ORDER_CHANGED');
+        else await addMissingBuyer(tx, stored, order);
+        if (differs && !replaced) reasons.push('ORDER_CHANGED');
       }
       if (created || replaced) {
         const { hasUnknownSku } = await insertItems(tx, orderId, order);
@@ -83,7 +89,9 @@ export class OrderIntakeService {
           where: { id: orderId },
           data: { paidAt: order.paidAt ?? new Date() },
         });
-        purchaseIds = await insertPurchases(tx, orderId, order);
+        // The stored contents aren't the ones paid for, and couldn't be replaced. Staff decide.
+        if (differs && !replaced) await holdUnits(tx, orderId);
+        else purchaseIds = await insertPurchases(tx, orderId, order);
       } else if (order.paymentState === 'CANCELLED' && !stored.cancelledAt) {
         moved = true;
         await tx.order.update({ where: { id: orderId }, data: { cancelledAt: new Date() } });
@@ -109,6 +117,11 @@ export class OrderIntakeService {
     });
   }
 }
+
+/** Whether the stored order has already moved past the state that `order` reports. */
+const isStale = (stored: StoredOrder, { paymentState }: NormalisedOrder): boolean =>
+  (paymentState === 'UNPAID' && (stored.paidAt !== null || stored.cancelledAt !== null)) ||
+  (paymentState === 'CANCELLED' && stored.cancelledAt !== null);
 
 /** "SHP-<order>-", which the unit's number and the attempt follow. */
 const orderNoPrefix = ({ channel, externalOrderId }: NormalisedOrder) =>
@@ -230,6 +243,18 @@ async function insertPurchases(
   return rows.map((row) => row.id);
 }
 
+/** Nothing more happens to these units. */
+const FINISHED: UnitStatus[] = ['DELIVERED', 'CANCELLED', 'REFUNDED'];
+
+async function holdUnits(tx: Tx, orderId: string): Promise<void> {
+  const units = await lockOrderUnits(tx, orderId);
+  const open = units.filter((unit) => !FINISHED.includes(unit.status));
+  await tx.esimUnit.updateMany({
+    where: { id: { in: open.map((unit) => unit.id) } },
+    data: { deliveryHold: true },
+  });
+}
+
 /**
  * Cancels what the provider hasn't been asked for, and holds back the rest of what isn't delivered.
  * A worker claims a unit before it sends the purchase, so only a unit still PENDING is safe to
@@ -244,8 +269,7 @@ async function cancelUnits(tx: Tx, orderId: string): Promise<{ wasSent: boolean 
   );
   const cancel = units.filter(({ id, status }) => status === 'PENDING' && !boughtUnits.has(id));
   const cancelIds = cancel.map((unit) => unit.id);
-  const finished = ['DELIVERED', 'CANCELLED', 'REFUNDED'];
-  const hold = units.filter((unit) => !cancel.includes(unit) && !finished.includes(unit.status));
+  const hold = units.filter((unit) => !cancel.includes(unit) && !FINISHED.includes(unit.status));
 
   await tx.esimUnit.updateMany({
     where: { id: { in: cancelIds } },
@@ -304,10 +328,11 @@ async function compare(
 
 function isSameBuyer(stored: StoredOrder, order: NormalisedOrder): boolean {
   if (order.channel !== 'WEBSITE') {
-    // Marketplaces leave out details they hide, which doesn't mean that the buyer changed.
+    // Marketplaces leave out details they hide, and may send them later. Neither is a change.
+    const isSame = (before: string | null, now: string | null) =>
+      before === null || now === null || before === now;
     return (
-      (order.buyerName ?? stored.buyerName) === stored.buyerName &&
-      (order.buyerEmail ?? stored.buyerEmail) === stored.buyerEmail
+      isSame(stored.buyerName, order.buyerName) && isSame(stored.buyerEmail, order.buyerEmail)
     );
   }
   // The website sends the same request again, so all of it has to match.
@@ -317,6 +342,15 @@ function isSameBuyer(stored: StoredOrder, order: NormalisedOrder): boolean {
     order.orderedAt.getTime() === stored.orderedAt.getTime() &&
     order.paidAt?.getTime() === stored.paidAt?.getTime()
   );
+}
+
+/** Fills in buyer details that the stored order doesn't have yet. */
+async function addMissingBuyer(tx: Tx, stored: StoredOrder, order: NormalisedOrder): Promise<void> {
+  const buyerName = stored.buyerName ?? order.buyerName;
+  const buyerEmail = stored.buyerEmail ?? order.buyerEmail;
+  const isComplete = buyerName === stored.buyerName && buyerEmail === stored.buyerEmail;
+  if (stored.cancelledAt || isComplete) return;
+  await tx.order.update({ where: { id: stored.id }, data: { buyerName, buyerEmail } });
 }
 
 /**

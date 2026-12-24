@@ -4,6 +4,7 @@ import { maskText, redaction } from './redaction.js';
 
 const SENSITIVE = [
   'authorization',
+  'x-api-key',
   'cookie',
   'set-cookie',
   'password',

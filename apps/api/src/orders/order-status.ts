@@ -7,7 +7,7 @@ export type PaymentState = 'UNPAID' | 'PAID' | 'CANCELLED';
 export type AttentionReason =
   /** An item's SKU isn't sold on the order's channel, so nothing was bought for it. */
   | 'UNKNOWN_SKU'
-  /** The marketplace now reports other items, quantities or prices than the ones we stored. */
+  /** The marketplace reports other items, quantities, prices or buyer details than we stored. */
   | 'ORDER_CHANGED'
   /** Cancelled after a purchase was sent to the provider. */
   | 'CANCELLED_AFTER_PURCHASE'

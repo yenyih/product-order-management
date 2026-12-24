@@ -3,6 +3,7 @@ import type { LoggerOptions } from 'pino';
 /** Compared with whole key names and whole names in text, ignoring case. */
 const SENSITIVE_NAMES = [
   'authorization',
+  'x-api-key',
   'cookie',
   'set-cookie',
   'password',

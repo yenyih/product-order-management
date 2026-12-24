@@ -168,6 +168,14 @@ describe('POST /v1/orders', () => {
     expect(res.map((r) => r.status).sort()).toEqual([...times(9, () => 200), 201]);
   });
 
+  it('takes null for an optional field as left out', async () => {
+    const body = order({ buyerName: undefined });
+    const res = await post({ ...body, buyerName: null, orderedAt: null });
+    expect(res.status).toBe(201);
+    expect(await onlyOrder()).toMatchObject({ buyerName: null, orderedAt: new Date(PAID_AT) });
+    expect((await post(body)).status).toBe(200);
+  });
+
   it('answers an identical repeat with the same body, and changes nothing', async () => {
     const body = order({ items: [{ quantity: 2 }, { sku: 'NO-SUCH-SKU' }] });
     const first = await post(body);
@@ -542,6 +550,37 @@ describe('payment states', () => {
     });
   });
 
+  it('leaves nothing for a worker to claim when the cancellation comes first', async () => {
+    const items = [{ ...shopee().items[0]!, quantity: 1 }];
+    await intake.upsert(shopee({ items }));
+    const { id, unitId } = await db.esimPurchase.findFirstOrThrow();
+    const waiting = (count: number) =>
+      vi.waitFor(async () => {
+        const [row] = await db.$queryRaw<{ waiting: number }[]>`
+          SELECT count(*)::int AS waiting FROM pg_stat_activity
+          WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+        expect(row!.waiting).toBe(count);
+      });
+    let cancelling: Promise<unknown> | undefined;
+    let claiming: Promise<number> | undefined;
+    await db.$transaction(async (tx) => {
+      // Stops the cancellation once it has the unit.
+      await tx.$executeRaw`SELECT 1 FROM "EsimPurchase" WHERE id = ${id}::uuid FOR UPDATE`;
+      cancelling = intake.upsert(shopee({ ...CANCELLED, items }));
+      await waiting(1);
+      // The claim of spec 7.2.
+      claiming = db.$executeRaw`
+        UPDATE "EsimUnit" SET status = 'PURCHASING', "updatedAt" = now()
+        WHERE id = ${unitId}::uuid AND status = 'PENDING' AND NOT "deliveryHold"`.then((n) => n);
+      await waiting(2);
+    });
+    await cancelling;
+    expect(await claiming).toBe(0);
+    expect(await unitStatuses()).toEqual(['CANCELLED']);
+    expect(await purchaseStatuses()).toEqual(['CANCELLED']);
+    expect(await onlyOrder()).toMatchObject({ status: 'CANCELLED', attentionReason: null });
+  });
+
   it('waits for a worker that is sending a purchase, and then holds it', async () => {
     await intake.upsert(shopee());
     const [unit] = await db.esimUnit.findMany({ orderBy: { unitIndex: 'asc' } });
@@ -656,6 +695,33 @@ describe('marketplace orders', () => {
     expect(await onlyOrder()).toMatchObject({
       buyerName: 'Test Buyer',
       attentionReason: 'ORDER_CHANGED',
+    });
+  });
+
+  it.each([
+    ['UNPAID', UNPAID],
+    ['PAID', {}],
+  ])('fills in buyer details that arrive later, without a flag: %s', async (_, state) => {
+    await intake.upsert(shopee(state));
+    const [[before], ...others] = await everything();
+    await intake.upsert(shopee({ ...state, buyerName: 'Test Buyer' }));
+    await intake.upsert(shopee({ ...state, buyerEmail: 'buyer@example.com' }));
+    const [[after], ...othersAfter] = await everything();
+    expect(after).toEqual({
+      ...before,
+      buyerName: 'Test Buyer',
+      buyerEmail: 'buyer@example.com',
+      updatedAt: expect.any(Date),
+    });
+    expect(othersAfter).toEqual(others);
+  });
+
+  it('fills in no buyer details of a cancelled order', async () => {
+    await intake.upsert(shopee(CANCELLED));
+    await intake.upsert(shopee({ buyerName: 'Test Buyer' }));
+    expect(await onlyOrder()).toMatchObject({
+      buyerName: null,
+      attentionReason: 'PAID_AFTER_CANCEL',
     });
   });
 
@@ -841,7 +907,56 @@ describe('an order that changes before it is bought', () => {
     await intake.upsert(shopee({ items }));
     await intake.upsert(shopee(UNPAID));
     expect(await contents()).toEqual([['1', 'NO-SUCH-SKU', '20.00', 2, []]]);
-    expect((await onlyOrder()).attentionReason).toBe('UNKNOWN_SKU,ORDER_CHANGED');
+    expect((await onlyOrder()).attentionReason).toBe('UNKNOWN_SKU');
+  });
+
+  it.each([
+    ['a late UNPAID after PAID', [{}], UNPAID],
+    ['UNPAID after CANCELLED', [CANCELLED], UNPAID],
+    ['CANCELLED after CANCELLED', [CANCELLED], CANCELLED],
+    ['UNPAID after PAID and CANCELLED', [{}, CANCELLED], UNPAID],
+  ])('ignores a stale version with other contents: %s', async (_, [first, then], stale) => {
+    await intake.upsert(shopee(first));
+    if (then) await intake.upsert(shopee(then));
+    const before = await everything();
+    const items = [line({ quantity: 5, unitPriceMyr: money('1') }), second()];
+    await intake.upsert(shopee({ ...stale, items, buyerName: 'Old', buyerEmail: 'old@example.com' }));
+    expect(await everything()).toEqual(before);
+  });
+
+  it.each([
+    ['unpaid', UNPAID],
+    ['paid', {}],
+  ])('only cancels, order %s, when the cancelled version has other contents', async (_, state) => {
+    await intake.upsert(shopee(state));
+    const items = [line({ quantity: 5 }), second()];
+    await intake.upsert(shopee({ ...CANCELLED, items, buyerName: 'Other' }));
+    expect(await contents()).toEqual([['1', SHOPEE, '20.00', 2, [1, 2]]]);
+    expect(await unitStatuses()).toEqual(['CANCELLED', 'CANCELLED']);
+    const saved = await onlyOrder();
+    expect(saved).toMatchObject({ status: 'CANCELLED', attentionReason: null, buyerName: null });
+    expect(saved.grossMyr.toFixed()).toBe('40');
+  });
+
+  it('never buys contents that were not paid for, even when it cannot replace them', async () => {
+    const { orderId } = await intake.upsert(shopee({ ...UNPAID, items: [line({ quantity: 3 })] }));
+    await db.refund.create({ data: { orderId, channel: 'SHOPEE', reason: 'test' } });
+    const paid = shopee({ items: [line({ quantity: 1 })] });
+    await intake.upsert(paid);
+
+    expect(await contents()).toEqual([['1', SHOPEE, '20.00', 3, [1, 2, 3]]]);
+    expect(await counts()).toMatchObject({ units: 3, purchases: 0, purchaseEvents: 0 });
+    expect((await db.esimUnit.findMany()).map((unit) => unit.deliveryHold)).toEqual([true, true, true]);
+    expect(await onlyOrder()).toMatchObject({
+      status: 'NEEDS_ATTENTION',
+      attentionReason: 'ORDER_CHANGED',
+      paidAt: new Date(PAID_AT),
+    });
+
+    const before = await everything();
+    await intake.upsert(paid);
+    await intake.upsert(shopee({ items: [line({ quantity: 3 })] }));
+    expect(await everything()).toEqual(before);
   });
 
   it('keeps the contents once a refund exists', async () => {
@@ -903,7 +1018,25 @@ describe('an order that changes before it is bought', () => {
       ...times(10, () => ['2', SHOPEE_B, '20.00', 1, [1]]),
     ]);
     expect(await counts()).toEqual({ orders: 10, items: 20, units: 20, purchases: 20, purchaseEvents: 20 });
-    for (const saved of await db.order.findMany()) expect(saved.grossMyr.toFixed()).toBe('40');
+    for (const saved of await db.order.findMany()) {
+      expect(saved.grossMyr.toFixed()).toBe('40');
+      expect(saved.attentionReason).toBeNull();
+    }
+  });
+
+  it.each([
+    ['pay for', UNPAID, {}],
+    ['cancel', {}, CANCELLED],
+  ])('sends as many statements to %s 50 items as 1', async (_, before, after) => {
+    const count = async (size: number) => {
+      const id = { externalOrderId: `S-${size}` };
+      const items = times(size, (index) => line({ externalLineId: String(index), quantity: 1 }));
+      await intake.upsert(shopee({ ...before, ...id, items }));
+      return (await countQueries(() => intake.upsert(shopee({ ...after, ...id, items })))).count;
+    };
+    const one = await count(1);
+    expect(await count(50)).toBe(one);
+    expect(await purchaseStatuses()).toHaveLength(51);
   });
 
   it('sends as many statements to replace 50 items as 1', async () => {

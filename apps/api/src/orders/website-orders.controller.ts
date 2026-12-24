@@ -61,10 +61,10 @@ const MAX_TOTAL_MYR = money('9999999999.99');
 const orderSchema = (maxUnits: number) =>
   z.strictObject({
     orderId: z.string().regex(ORDER_ID, 'Use 1 to 60 letters, digits, "-" and "_"'),
-    buyerName: text(200).optional(),
+    buyerName: text(200).nullish(),
     buyerEmail: z.email().max(254),
     paidAt: time,
-    orderedAt: time.optional(),
+    orderedAt: time.nullish(),
     items: z
       .array(
         z.strictObject({

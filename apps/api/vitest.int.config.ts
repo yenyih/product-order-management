@@ -14,6 +14,7 @@ export default defineConfig({
       PROVIDER_SECRET: 'test-provider-secret',
       // The mock signs its webhooks with PROVIDER_SECRET.
       PROVIDER_WEBHOOK_SECRET: 'test-provider-secret',
+      WEB_ORIGIN: 'http://localhost:3001',
       WEBSITE_API_KEY: 'test-website-key',
       TOKEN_ENCRYPTION_KEY: 'dGVzdC1vbmx5LXRva2VuLWVuY3J5cHRpb24ta2V5ISE=',
       ORDER_PAGE_SECRET: 'test-only-order-page-secret-32-chars',

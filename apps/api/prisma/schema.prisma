@@ -691,6 +691,7 @@ enum Role {
 /// Never deleted, because prices, refunds and the audit log name who acted. Deactivated instead.
 model User {
   id           String   @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  /// In lower case, which a CHECK makes sure of.
   email        String   @unique
   name         String
   passwordHash String
@@ -720,7 +721,22 @@ model Session {
   @@index([expiresAt])
 }
 
-/// Append-only. Never put QR codes, passwords or tokens in `before` or `after`.
+/// A failed login, or one that is being checked. Logins are refused after too many of one email or
+/// address.
+model LoginFailure {
+  id        String   @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  /// Not the email itself, as people also type passwords there. Null once that user got in, which
+  /// starts the email's count again, but not the address's.
+  emailHash String?
+  ip        String
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([emailHash, createdAt])
+  @@index([ip, createdAt])
+  @@index([createdAt])
+}
+
+/// Append-only. Never put QR codes, passwords, tokens or emails in `before` or `after`.
 model AuditLog {
   id        String   @id @default(dbgenerated("uuid_v7()")) @db.Uuid
   /// Null when the system acted.
@@ -736,4 +752,5 @@ model AuditLog {
 
   @@index([entity, entityId, createdAt])
   @@index([createdAt, id])
+  @@index([actorId, createdAt, id])
 }

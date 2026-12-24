@@ -20,6 +20,7 @@ import { websiteConfig } from '../config.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { OrderStatus, UnitStatus } from '../generated/prisma/client.js';
 import { ApiError, parseInput } from '../http/api-error.js';
+import { text, time } from '../http/input.js';
 import { type NormalisedOrder, OrderConflictError, OrderIntakeService } from './order-intake.service.js';
 import { OrdersModule } from './orders.module.js';
 
@@ -40,19 +41,6 @@ export class WebsiteKeyGuard implements CanActivate {
     });
   }
 }
-
-/** Without control characters and broken Unicode, which PostgreSQL refuses or changes. */
-const text = (max: number) =>
-  z
-    .string()
-    .min(1)
-    .max(max)
-    .regex(/^[^\p{Cc}\p{Cs}]*$/u, 'Has characters that are not allowed');
-/** The range keeps out typing errors, and years that PostgreSQL can't read. */
-const time = z.iso
-  .datetime({ offset: true })
-  .transform((value) => new Date(value))
-  .refine((date) => date.getUTCFullYear() >= 2000 && date.getUTCFullYear() < 2100, 'Not a likely time');
 
 const ORDER_ID = /^[\w-]{1,60}$/;
 /** What the database can hold. */

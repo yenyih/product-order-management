@@ -1,3 +1,7 @@
+import { isIP } from 'node:net';
+import { MIN_PASSWORD_LENGTH, newPassword } from './auth/passwords.js';
+import type { Role } from './generated/prisma/client.js';
+
 function required(name: string): string {
   const value = process.env[name];
   if (!value) {
@@ -67,6 +71,59 @@ export function websiteConfig() {
     /** Each unit spends real money, so a bug or a stolen key must not buy thousands. */
     maxUnitsPerOrder: positive('MAX_UNITS_PER_ORDER', '50'),
   };
+}
+
+/** Where the back office runs. Writes by staff are only taken from there. Only the API needs it. */
+export function webOrigin(): string {
+  const value = required('WEB_ORIGIN');
+  if (!URL.canParse(value) || new URL(value).origin !== value) {
+    throw new Error(`Invalid WEB_ORIGIN "${value}": use an address such as https://office.example.com`);
+  }
+  return value;
+}
+
+/**
+ * Whose X-Forwarded-For to believe about a client's address: the number of proxies in front of the
+ * API, or their addresses. By default no one's.
+ */
+export function trustedProxies(): false | number | string[] {
+  const value = process.env.TRUST_PROXY;
+  if (!value) return false;
+  if (/^[1-9]$/.test(value)) return Number(value);
+  const proxies = value.split(',').map((proxy) => proxy.trim());
+  const isAddress = (proxy: string) => {
+    const [address, bits, ...rest] = proxy.split('/');
+    const version = isIP(address!);
+    const isRange = /^\d{1,3}$/.test(bits ?? '0') && Number(bits ?? 0) <= (version === 4 ? 32 : 128);
+    return version !== 0 && isRange && rest.length === 0;
+  };
+  if (!proxies.every(isAddress)) {
+    throw new Error(
+      `Invalid TRUST_PROXY "${value}": use the number of proxies, or addresses such as 10.0.0.0/8`,
+    );
+  }
+  return proxies;
+}
+
+/** For local use only, as in .env.example. */
+const LOCAL_PASSWORDS: Record<Role, string> = {
+  ADMIN: 'local-only-admin',
+  OPERATIONS: 'local-only-operations',
+  FINANCE: 'local-only-finance',
+};
+
+/** The first password of each role's user. Only the seed needs them. */
+export function seedPasswords(): Record<Role, string> {
+  const read = (role: Role) => {
+    const name = `SEED_${role}_PASSWORD`;
+    const isProduction = process.env.NODE_ENV === 'production';
+    const value = isProduction ? required(name) : process.env[name] || LOCAL_PASSWORDS[role];
+    if (!newPassword.safeParse(value).success) {
+      throw new Error(`Invalid ${name}: use at least ${MIN_PASSWORD_LENGTH} characters`);
+    }
+    return value;
+  };
+  return { ADMIN: read('ADMIN'), OPERATIONS: read('OPERATIONS'), FINANCE: read('FINANCE') };
 }
 
 /** What links to the order page are made of. Only processes that send them have to set these. */

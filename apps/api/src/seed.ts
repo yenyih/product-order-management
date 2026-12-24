@@ -1,5 +1,5 @@
 // What an empty database starts with. Each step only adds what is missing, so running the seed
-// again keeps every later change. Add users and sample orders as further steps.
+// again keeps every later change. Add sample orders as a further step.
 import {
   type CatalogueProduct,
   type Channel,
@@ -10,10 +10,13 @@ import {
   parseCatalogue,
   splitCatalogue,
 } from '@esim/domain';
+import { hashPassword } from './auth/passwords.js';
 import { CatalogueService } from './catalogue/catalogue.service.js';
 import { CHANNEL_PREFIX } from './channel-prefix.js';
+import { seedPasswords } from './config.js';
 import type { PrismaService } from './db/prisma.service.js';
 import type { Tx } from './db/transaction.js';
+import type { Role } from './generated/prisma/client.js';
 
 const PRICING = { markup: money('1.5'), usdMyrRate: money('4.00') };
 
@@ -36,6 +39,7 @@ export async function seed(db: PrismaService, catalogue: unknown): Promise<void>
     await seedProducts(db, tx, products);
     await seedSettings(tx);
     await seedListings(tx, parseCatalogue(catalogue));
+    await seedUsers(tx);
   });
 }
 
@@ -144,4 +148,24 @@ async function seedListings(tx: Tx, catalogue: CatalogueProduct[]) {
       }));
     }),
   });
+}
+
+const STAFF: Record<Role, { email: string; name: string }> = {
+  ADMIN: { email: 'admin@example.com', name: 'Admin' },
+  OPERATIONS: { email: 'operations@example.com', name: 'Operations' },
+  FINANCE: { email: 'finance@example.com', name: 'Finance' },
+};
+
+/** One user per role, only when there is no user at all. */
+async function seedUsers(tx: Tx) {
+  if (await tx.user.findFirst({ select: { id: true } })) return;
+  const passwords = seedPasswords();
+  const users = await Promise.all(
+    (Object.keys(STAFF) as Role[]).map(async (role) => ({
+      ...STAFF[role],
+      role,
+      passwordHash: await hashPassword(passwords[role]),
+    })),
+  );
+  await tx.user.createMany({ data: users });
 }

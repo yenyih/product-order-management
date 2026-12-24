@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { loadConfig, marketplaceGoLiveAt, orderPageConfig, websiteConfig } from './config.js';
+import {
+  loadConfig,
+  marketplaceGoLiveAt,
+  orderPageConfig,
+  trustedProxies,
+  webOrigin,
+  websiteConfig,
+} from './config.js';
 
 beforeEach(() => {
   vi.stubEnv('DATABASE_URL', 'postgresql://localhost/none');
@@ -69,5 +76,37 @@ it.each(['', '2026-12-24', '2026-12-24T09:00:00', 'soon', '2026-13-01T00:00:00Z'
   (value) => {
     vi.stubEnv('MARKETPLACE_GO_LIVE_AT', value);
     expect(() => marketplaceGoLiveAt()).toThrow('MARKETPLACE_GO_LIVE_AT');
+  },
+);
+
+it('reads the address of the back office', () => {
+  vi.stubEnv('WEB_ORIGIN', 'https://office.example.com');
+  expect(webOrigin()).toBe('https://office.example.com');
+});
+
+it.each(['', '*', 'office.example.com', 'https://office.example.com/', 'https://office.example.com/x'])(
+  'rejects WEB_ORIGIN "%s"',
+  (value) => {
+    vi.stubEnv('WEB_ORIGIN', value);
+    expect(() => webOrigin()).toThrow('WEB_ORIGIN');
+  },
+);
+
+it.each([
+  [undefined, false],
+  ['', false],
+  ['2', 2],
+  ['10.0.0.0/8, ::1', ['10.0.0.0/8', '::1']],
+])('reads TRUST_PROXY %j as %j', (value, expected) => {
+  vi.stubEnv('TRUST_PROXY', value);
+  expect(trustedProxies()).toEqual(expected);
+});
+
+// "true" would believe an address that the client made up.
+it.each(['true', '0', '-1', '10.0.0.0/33', '10.0.0.0/8/8', 'proxy', '10.0.0.1,'])(
+  'rejects TRUST_PROXY "%s"',
+  (value) => {
+    vi.stubEnv('TRUST_PROXY', value);
+    expect(() => trustedProxies()).toThrow('Invalid TRUST_PROXY');
   },
 );

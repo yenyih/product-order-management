@@ -472,7 +472,6 @@ describe('indexes', () => {
     // through their refund or item. The rest are reached from the child row only, so the parent's
     // primary key serves the join.
     expect(rows.map((row) => row.name)).toEqual([
-      'AuditLog.actorId',
       'ChannelPrice.productId',
       'ChannelPrice.setById',
       'Listing.destinationId',

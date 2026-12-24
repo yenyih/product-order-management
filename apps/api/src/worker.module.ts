@@ -1,8 +1,23 @@
 import { Module } from '@nestjs/common';
+import { CatalogueModule } from './catalogue/catalogue.module.js';
 import { DbModule } from './db/db.module.js';
+import { Cleanup } from './outbox/cleanup.js';
+import { JobConsumer } from './outbox/consumer.js';
+import { OutboxModule } from './outbox/outbox.module.js';
+import { OutboxWorker } from './outbox/outbox-worker.js';
+import { JobQueues } from './outbox/queues.js';
+import { OutboxRelay } from './outbox/relay.js';
 import { ValkeyModule } from './valkey/valkey.module.js';
 
 @Module({
-  imports: [DbModule.forRoot({ statementTimeoutMs: 30_000 }), ValkeyModule],
+  imports: [
+    DbModule.forRoot({ statementTimeoutMs: 30_000 }),
+    ValkeyModule,
+    OutboxModule,
+    CatalogueModule,
+  ],
+  // Here rather than in OutboxModule, so the API can't end up with queue connections. On
+  // shutdown Nest stops the root module first, so jobs finish before anything they use closes.
+  providers: [JobQueues, OutboxRelay, JobConsumer, Cleanup, OutboxWorker],
 })
 export class WorkerModule {}

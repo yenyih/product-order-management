@@ -20,3 +20,17 @@ it.each(['', '0', '-1', '65536', '3000.5', '3e3', 'abc', ' 3000'])('rejects PORT
   vi.stubEnv('PORT', value);
   expect(() => loadConfig()).toThrow('Invalid PORT');
 });
+
+it.each([
+  [undefined, 10],
+  ['1', 1],
+  ['25', 25],
+])('reads PROVIDER_CREATE_QPS %s as %d', (value, qps) => {
+  vi.stubEnv('PROVIDER_CREATE_QPS', value);
+  expect(loadConfig().providerCreateQps).toBe(qps);
+});
+
+it.each(['', '0', '-1', '2.5', 'abc'])('rejects PROVIDER_CREATE_QPS "%s"', (value) => {
+  vi.stubEnv('PROVIDER_CREATE_QPS', value);
+  expect(() => loadConfig()).toThrow('Invalid PROVIDER_CREATE_QPS');
+});

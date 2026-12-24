@@ -5,6 +5,7 @@ x-api: &api
   environment:
     DATABASE_URL: postgresql://${POSTGRES_USER:-esim}:${POSTGRES_PASSWORD:-esim-local-only}@postgres:5432/${POSTGRES_DB:-esim}
     VALKEY_URL: redis://valkey:6379
+    PROVIDER_CREATE_QPS: ${PROVIDER_CREATE_QPS:-10}
   depends_on:
     postgres:
       condition: service_healthy

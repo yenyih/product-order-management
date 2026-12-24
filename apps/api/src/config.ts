@@ -15,6 +15,15 @@ function port(): number {
   return number;
 }
 
+function providerCreateQps(): number {
+  const value = process.env.PROVIDER_CREATE_QPS ?? '10';
+  const number = Number(value);
+  if (!/^\d+$/.test(value) || number < 1) {
+    throw new Error(`Invalid PROVIDER_CREATE_QPS "${value}": use a whole number from 1`);
+  }
+  return number;
+}
+
 /** Alone, for the seed, which needs nothing else. */
 export function databaseUrl(): string {
   return required('DATABASE_URL');
@@ -25,5 +34,7 @@ export function loadConfig() {
     databaseUrl: databaseUrl(),
     valkeyUrl: required('VALKEY_URL'),
     port: port(),
+    /** Purchases started per second, over all workers together. */
+    providerCreateQps: providerCreateQps(),
   };
 }

@@ -1,0 +1,50 @@
+import { Injectable, Logger, type OnModuleDestroy } from '@nestjs/common';
+import { Cleanup } from './cleanup.js';
+import { JobConsumer } from './consumer.js';
+import { OutboxHandlers } from './handlers.js';
+import type { JobWorker } from './queues.js';
+import { OutboxRelay } from './relay.js';
+import { Sweeper } from './sweeper.js';
+import { startTimer } from './timer.js';
+
+const SECOND_MS = 1000;
+const MINUTE_MS = 60 * SECOND_MS;
+
+/**
+ * Everything a worker process does on its own. The timers live here and not in Valkey, which
+ * would lose them together with the jobs they bring back.
+ */
+@Injectable()
+export class OutboxWorker implements OnModuleDestroy {
+  private readonly logger = new Logger(OutboxWorker.name);
+  private workers: JobWorker[] = [];
+  private stopTimers: (() => Promise<void>)[] = [];
+
+  constructor(
+    private readonly relay: OutboxRelay,
+    private readonly sweeper: Sweeper,
+    private readonly cleanup: Cleanup,
+    private readonly consumer: JobConsumer,
+    private readonly handlers: OutboxHandlers,
+  ) {}
+
+  start(): void {
+    const missing = this.handlers.typesWithoutHandler();
+    if (missing.length > 0) this.logger.warn(`No handler for ${missing.join(', ')}`);
+
+    this.workers = this.consumer.createWorkers({ autorun: true });
+    this.stopTimers = [
+      startTimer('relay', SECOND_MS, () => this.relay.runOnce()),
+      startTimer('sweeper', 5 * MINUTE_MS, () => this.sweeper.runOnce()),
+      startTimer('cleanup', 60 * MINUTE_MS, () => this.cleanup.runOnce()),
+    ];
+  }
+
+  /** Takes no new work and waits for what is running. */
+  async onModuleDestroy(): Promise<void> {
+    await Promise.all([
+      ...this.stopTimers.map((stop) => stop()),
+      this.consumer.closeWorkers(this.workers),
+    ]);
+  }
+}

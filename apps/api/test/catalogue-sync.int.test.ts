@@ -270,6 +270,45 @@ describe('the daily run', () => {
     expect(errors).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('5 minutes'));
   });
 
+  it('says that the lease has to end first if the failure could not be saved', async () => {
+    const errors = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => {});
+    const workerDb = worker.app.get(PrismaService);
+    const client = worker.app.get(ProviderClient);
+    vi.spyOn(client, 'listProducts').mockImplementationOnce(async () => {
+      vi.spyOn(workerDb.syncCursor, 'updateMany').mockRejectedValueOnce(new Error('down'));
+      throw new Error('no catalogue');
+    });
+    await runAt(0);
+    expect(errors).toHaveBeenCalledExactlyOnceWith(
+      expect.stringMatching(/once its lease has ended, within about 15 minutes: no catalogue/),
+    );
+    expect((await cursor())!.leasedUntil).not.toBeNull();
+  });
+
+  it('is recorded without an actor if it changed a cost', async () => {
+    await runAt(0);
+    expect(await db.auditLog.count()).toBe(0);
+    await set({ '1GB/5d': '20.00' }, { channel: 'LAZADA', confirmBelowCost: true });
+    await db.auditLog.deleteMany();
+    setCost('1GB/4d', 2);
+    setCost('1GB/5d', 5.2);
+    await runAt(25 * HOUR);
+    const found = {
+      products: 570,
+      rejected: 0,
+      inserted: 0,
+      costChanged: 2,
+      delisted: 0,
+      belowCost: { WEBSITE: 0, SHOPEE: 0, LAZADA: 1 },
+      breached: 1,
+    };
+    const entry = { actorId: null, action: 'catalogue.sync', entity: 'SyncCursor', entityId: SOURCE };
+    expect(await db.auditLog.findMany()).toMatchObject([{ ...entry, before: null, after: found }]);
+    // Nothing has changed since.
+    await runAt(50 * HOUR);
+    expect(await db.auditLog.count()).toBe(1);
+  });
+
   it('is done by one worker at a time', async () => {
     const calls = runs();
     await Promise.all([sync.runIfDue(), sync.runIfDue(), sync.runIfDue()]);
@@ -278,6 +317,7 @@ describe('the daily run', () => {
 
   it('saves nothing after another run has taken over', async () => {
     setCost('1GB/4d', 3);
+    const errors = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => {});
     const client = worker.app.get(ProviderClient);
     const read = client.listProducts.bind(client);
     vi.spyOn(client, 'listProducts').mockImplementationOnce(async () => {
@@ -291,6 +331,10 @@ describe('the daily run', () => {
     await sync.runIfDue();
     expect(await db.providerCostChange.count()).toBe(0);
     expect((await cursor())!.leasedUntil).not.toBeNull();
+    expect(errors).toHaveBeenCalledExactlyOnceWith(
+      expect.stringMatching(/^The catalogue sync failed, another run has taken over: /),
+    );
+    expect(await db.auditLog.count()).toBe(0);
   });
 });
 

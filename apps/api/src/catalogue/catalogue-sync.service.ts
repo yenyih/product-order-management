@@ -42,7 +42,8 @@ export class CatalogueSync {
 
   /** Once a day, and an hour after a run that failed. Logs what goes wrong instead of throwing it. */
   async runIfDue(): Promise<void> {
-    let nextTry: Date | null = null;
+    // Without a lease, it is due again as soon as someone looks.
+    let outlook = 'next try in 5 minutes';
     try {
       const now = await this.clock.now(this.db);
       const until = await this.lease(now, {
@@ -51,11 +52,9 @@ export class CatalogueSync {
           { OR: [{ failedAt: null }, { failedAt: { lte: new Date(now.getTime() - RETRY_AFTER_MS) } }] },
         ],
       });
-      if (until) await this.run(now, until, null, (at) => (nextTry = at));
+      if (until) await this.run(now, until, null, (text) => (outlook = text));
     } catch (error) {
-      // Without that time, it is due again as soon as someone looks.
-      const when = nextTry ? `from ${(nextTry as Date).toISOString()}` : 'in 5 minutes';
-      this.logger.error(`The catalogue sync failed, next try ${when}: ${reasonOf(error)}`);
+      this.logger.error(`The catalogue sync failed, ${outlook}: ${reasonOf(error)}`);
     }
   }
 
@@ -85,12 +84,12 @@ export class CatalogueSync {
     return count === 1 ? until : null;
   }
 
-  /** Tells `onFailure` when the timer tries again, once that is saved. */
+  /** Tells `onFailure` what comes next, in words for the log. */
   private async run(
     now: Date,
     until: Date,
     actorId: string | null,
-    onFailure: (nextTry: Date) => void = () => {},
+    onFailure: (outlook: string) => void = () => {},
   ): Promise<SyncReport> {
     const lease = { source: SOURCE, leasedUntil: until };
     try {
@@ -117,7 +116,12 @@ export class CatalogueSync {
         const effects = await this.pricing.onCostChange(tx, repriced);
         const read = { products: products.length, rejected: rejected.length };
         const found = { ...read, ...result, ...effects };
-        if (actorId) {
+        // The daily run is recorded only if staff have to know what it did to costs and prices.
+        const hasEffect =
+          repriced.length > 0 ||
+          effects.breached > 0 ||
+          Object.values(effects.belowCost).some((count) => count > 0);
+        if (actorId || hasEffect) {
           await this.audit.record(tx, [
             {
               actorId,
@@ -134,10 +138,15 @@ export class CatalogueSync {
       this.log(report, rejected);
       return report;
     } catch (error) {
-      const { count } = await this.db.syncCursor
+      const nextTry = new Date(now.getTime() + RETRY_AFTER_MS).toISOString();
+      const outlook = await this.db.syncCursor
         .updateMany({ where: lease, data: { leasedUntil: null, failedAt: now } })
-        .catch(() => ({ count: 0 }));
-      if (count === 1) onFailure(new Date(now.getTime() + RETRY_AFTER_MS));
+        .then(
+          ({ count }) => (count === 1 ? `next try from ${nextTry}` : 'another run has taken over'),
+          // The lease is still there: its 10 minutes, and the 5 until someone looks.
+          () => 'next try once its lease has ended, within about 15 minutes',
+        );
+      onFailure(outlook);
       throw error;
     }
   }
@@ -157,6 +166,6 @@ export class CatalogueSync {
 
 class LeaseLostError extends Error {
   constructor() {
-    super('it took longer than its lease, and another run has taken over. Nothing was saved');
+    super('it took longer than its lease, so nothing was saved');
   }
 }

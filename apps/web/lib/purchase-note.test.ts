@@ -1,0 +1,90 @@
+import { describe, expect, it } from 'vitest';
+import type { Order, Purchase, Unit } from './endpoints/orders.ts';
+import { purchaseNote } from './purchase-note.ts';
+
+const attempt = (attemptNo: number, state: Partial<Purchase> = {}) =>
+  ({
+    id: `p${attemptNo}`,
+    attemptNo,
+    status: 'FAILED',
+    failureCode: '5044',
+    boughtLateAt: null,
+    ...state,
+  }) as Purchase;
+
+/** The API gives the latest attempt first. */
+const noteOf = (
+  purchase: Purchase,
+  { others = [], status = 'FAILED', codes = [] }: Setting = {},
+) => {
+  const purchases = [...others, purchase].sort((a, b) => b.attemptNo - a.attemptNo);
+  const unit = { status, purchases } as Unit;
+  const order = { attention: codes.map((code) => ({ code })) } as Order;
+  return purchaseNote(order, unit, purchase);
+};
+interface Setting {
+  others?: Purchase[];
+  status?: Unit['status'];
+  codes?: string[];
+}
+
+const CAUSE = 'the provider has no eSIM card available';
+const ADVICE = /try|refund/i;
+
+describe('what a purchase says about why it failed', () => {
+  it('advises on the latest attempt of a failed unit', () => {
+    expect(noteOf(attempt(1))).toBe(`${CAUSE}. Try again later, or refund the buyer`);
+  });
+
+  it('passes over a later attempt that was never sent', () => {
+    const cancelled = attempt(2, { status: 'CANCELLED', failureCode: null });
+    expect(noteOf(attempt(1), { others: [cancelled] })).toMatch(ADVICE);
+  });
+
+  it.each([
+    ['an earlier attempt', attempt(1), { others: [attempt(2)] }],
+    [
+      'the retry worked',
+      attempt(1),
+      { others: [attempt(2, { status: 'SUCCEEDED' })], status: 'DELIVERED' as const },
+    ],
+    [
+      'the retry is on its way',
+      attempt(1),
+      { others: [attempt(2, { status: 'SUBMITTED' })], status: 'PURCHASING' as const },
+    ],
+    ['the unit was cancelled', attempt(1), { status: 'CANCELLED' as const }],
+    ['the unit was refunded', attempt(1), { status: 'REFUNDED' as const }],
+    [
+      'another attempt was sold after all',
+      attempt(2),
+      { others: [attempt(1, { boughtLateAt: '2026-12-25T00:00:00Z' })] },
+    ],
+    ['the provider contradicts itself', attempt(1), { codes: ['ESIM_CONFLICT'] }],
+  ])('gives only the cause when %s', (_, purchase, setting) => {
+    expect(noteOf(purchase, setting)).toBe(CAUSE);
+  });
+
+  it('says that an attempt was sold after all', () => {
+    const late = attempt(1, { boughtLateAt: '2026-12-25T00:00:00Z' });
+    expect(noteOf(late)).toBe(`${CAUSE}. The provider sold it after all`);
+    const spare = attempt(1, {
+      status: 'SURPLUS',
+      failureCode: null,
+      boughtLateAt: '2026-12-25T00:00:00Z',
+    });
+    expect(noteOf(spare)).toBe('the provider sold it after all');
+  });
+
+  it('asks for nothing while the provider is still asked', () => {
+    const open = attempt(1, { status: 'SUBMITTED', failureCode: '4002' });
+    expect(noteOf(open, { status: 'PURCHASING' })).toBe(
+      'so far, the provider no longer sells this product. ' +
+        'We are still asking the provider, and nothing needs doing yet',
+    );
+  });
+
+  it('says nothing about an attempt without a failure', () => {
+    expect(noteOf(attempt(1, { status: 'SUCCEEDED', failureCode: null }))).toBeUndefined();
+  });
+});

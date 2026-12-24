@@ -21,7 +21,9 @@ test('Operations buys again after a purchase failed', async ({ page }) => {
   await expect(row.getByRole('cell', { name: 'Buy again: a purchase failed' })).toBeVisible();
   await page.getByRole('link', { name: order.orderNumber }).click();
 
-  await expect(page.getByText('our balance at the provider is too low')).toBeVisible();
+  await expect(
+    page.getByText('our balance at the provider is too low. Top it up, then try again'),
+  ).toBeVisible();
   await page.getByRole('button', { name: 'Buy again' }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Buy again' }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
@@ -49,11 +51,9 @@ test('Operations finds the product of an item we do not know', async ({ page }) 
 test('Finance sees where the profit comes from, and cannot change the order', async ({ page }) => {
   const order = await placeOrder();
   await logIn(page, 'finance');
-  // The worker calculates the profit after the delivery, and the page doesn't ask for it again.
-  await expect(async () => {
-    await page.goto(`/orders/${order.id}`);
-    await expect(page.getByTestId('profit-state')).toHaveText('Final', { timeout: 2_000 });
-  }).toPass({ timeout: 30_000 });
+  await page.goto(`/orders/${order.id}`);
+  // The worker calculates it after the delivery, and the page looks again until it has.
+  await expect(page.getByTestId('profit-state')).toHaveText('Final');
   await expect(
     page.getByText('What the buyer paid, less 0% payment fee and refunds'),
   ).toBeVisible();

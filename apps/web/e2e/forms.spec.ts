@@ -137,7 +137,7 @@ test('the focus goes back to where a dialog was opened from', async ({ page }) =
   await reason.fill('   ');
   await reason.press('Enter');
   await expect(reason).toHaveAttribute('aria-invalid', 'true');
-  await expect(reason).toHaveAccessibleDescription(/Too small|>=1|characters/);
+  await expect(reason).toHaveAccessibleDescription(/^Fill this in/);
 
   // After success the button is gone, so the focus goes to what says what was done.
   await reason.fill('The buyer changed their mind');
@@ -170,7 +170,7 @@ test('a refused amount is shown at the line it belongs to', async ({ page }) => 
     return route.continue({ postData: body });
   });
   await page.getByRole('button', { name: 'Approve refund' }).click();
-  await expect(amounts.nth(1)).toHaveAccessibleDescription(/at most 2 decimals/);
+  await expect(amounts.nth(1)).toHaveAccessibleDescription(/^Enter an amount such as 17\.28/);
   await expect(amounts.nth(1)).toHaveAttribute('aria-invalid', 'true');
   await expect(amounts.nth(0)).not.toHaveAttribute('aria-invalid', 'true');
   const alert = page.getByRole('main').getByRole('alert');
@@ -231,4 +231,129 @@ test('a failed purchase says why, and not that it cost anything', async ({ page 
   await expect(purchase).toContainText('the provider has no eSIM card available');
   await expect(purchase).not.toContainText('5044');
   await expect(purchase).not.toContainText('costs');
+});
+
+/** Holds back the app's navigations until the returned function is called, as on a slow line. */
+async function holdNavigations(page: Page): Promise<() => Promise<void>> {
+  let release = () => {};
+  const released = new Promise<void>((resolve) => (release = resolve));
+  const isNavigation = ({ pathname }: URL) => pathname === '/orders';
+  await page.route(isNavigation, async (route) => {
+    if (route.request().headers()['rsc']) await released;
+    // One that was overtaken by a later one is gone.
+    await route.continue().catch(() => {});
+  });
+  return async () => {
+    release();
+    await page.unroute(isNavigation);
+  };
+}
+
+const chosen = async (page: Page) => ({
+  channel: await page.getByLabel('Channel').inputValue(),
+  status: await page.getByLabel('Status').inputValue(),
+  from: await page.getByLabel('From', { exact: true }).inputValue(),
+});
+const inAddress = (page: Page) => Object.fromEntries(new URL(page.url()).searchParams);
+
+test('filters changed before the address has caught up are all kept', async ({ page }) => {
+  await logIn(page, 'admin');
+  const from = page.getByLabel('From', { exact: true });
+  const status = page.getByLabel('Status');
+
+  let release = await holdNavigations(page);
+  await from.focus();
+  await page.keyboard.type('12242026');
+  await page.keyboard.press('Enter');
+  await status.selectOption('DELIVERED');
+  await release();
+  await expect.poll(() => inAddress(page)).toEqual({ from: '2026-12-24', status: 'DELIVERED' });
+  expect(await chosen(page)).toEqual({ channel: '', status: 'DELIVERED', from: '2026-12-24' });
+
+  await page.goto('/orders');
+  release = await holdNavigations(page);
+  await page.getByLabel('Channel').selectOption('SHOPEE');
+  await status.selectOption('PROCESSING');
+  await release();
+  await expect.poll(() => inAddress(page)).toEqual({ channel: 'SHOPEE', status: 'PROCESSING' });
+  expect(await chosen(page)).toEqual({ channel: 'SHOPEE', status: 'PROCESSING', from: '' });
+});
+
+test('"back" wins over a change that has not arrived', async ({ page }) => {
+  await logIn(page, 'admin');
+  await page.getByLabel('Channel').selectOption('SHOPEE');
+  await expect(page).toHaveURL(/channel=SHOPEE$/);
+  const release = await holdNavigations(page);
+  await page.getByLabel('Status').selectOption('DELIVERED');
+  await page.goBack();
+  await release();
+  await expect(page).toHaveURL(/\/orders$/);
+  await expect.poll(() => chosen(page)).toEqual({ channel: '', status: '', from: '' });
+  // And the next change starts from there.
+  await page.getByLabel('Status').selectOption('CANCELLED');
+  await expect.poll(() => inAddress(page)).toEqual({ status: 'CANCELLED' });
+});
+
+test('"Clear filters" empties what was only typed too, and keeps the focus', async ({ page }) => {
+  await logIn(page, 'admin');
+  const search = page.getByLabel('Full order number or email');
+  const from = page.getByLabel('From', { exact: true });
+  const to = page.getByLabel('To', { exact: true });
+  await page.getByLabel('Status').selectOption('DELIVERED');
+  await search.fill('typed, not searched');
+  await from.focus();
+  await page.keyboard.type('12');
+  await to.focus();
+  await page.keyboard.type('12311999');
+  await expect(from).toHaveAccessibleDescription(/whole date/);
+
+  await page.getByRole('button', { name: 'Clear filters' }).click();
+  await expect(page).toHaveURL(/\/orders$/);
+  await expect(search).toHaveValue('');
+  await expect(search).toBeFocused();
+  for (const date of [from, to]) {
+    // One after the other, on one page.
+    // eslint-disable-next-line no-await-in-loop
+    await expect(date).toHaveValue('');
+    // eslint-disable-next-line no-await-in-loop
+    await expect(date).not.toHaveAttribute('aria-invalid', 'true');
+    // Nothing half typed is left in it.
+    // eslint-disable-next-line no-await-in-loop
+    expect(await date.evaluate((input: HTMLInputElement) => input.validity.badInput)).toBe(false);
+  }
+});
+
+const statusMessage = (page: Page) => page.locator('[role="status"][tabindex="-1"]');
+
+test('a browser that does not focus buttons still gets the focus somewhere', async ({ page }) => {
+  const order = await placeOrder();
+  const refundId = await requestRefund(order, order.unitIds);
+  await logIn(page, 'admin');
+  await page.goto(`/refunds/${refundId}`);
+  // As Safari clicks: the button does not get the focus, and the page's body has it.
+  await page.getByRole('button', { name: 'Reject', exact: true }).evaluate((button) => {
+    (document.activeElement as HTMLElement).blur();
+    (button as HTMLButtonElement).click();
+  });
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(statusMessage(page)).toBeFocused();
+});
+
+test('a form that goes away after success leaves the focus at what was done', async ({ page }) => {
+  const order = await placeOrder();
+  const refundId = await requestRefund(order, order.unitIds);
+  await logIn(page, 'admin');
+  await page.goto(`/refunds/${refundId}`);
+  const amount = page.getByLabel('Refund to the buyer (MYR)');
+  await amount.fill('1');
+  await amount.press('Enter');
+  await expect(statusMessage(page)).toContainText('Approved.');
+  await expect(statusMessage(page)).toBeFocused();
+
+  const reference = page.getByLabel('Payment reference');
+  await reference.fill('BANK-0003');
+  await reference.press('Enter');
+  await expect(statusMessage(page)).toContainText('Saved');
+  await expect(statusMessage(page)).toBeFocused();
 });

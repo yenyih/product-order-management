@@ -26,6 +26,10 @@ interface Actions {
   reload: () => Promise<unknown>;
   /** Says what was done. */
   say: (text: string) => void;
+  /** Gives what says it the focus, unless something on the page has it. */
+  keepFocus: () => void;
+  /** Whether a dialog is open. */
+  isDeciding: () => boolean;
 }
 
 const ActionsContext = createContext<Actions | null>(null);
@@ -38,8 +42,9 @@ export function useActions(): Actions {
 
 /**
  * Around everything on a page that can change it: holds the open dialog, and says what was done.
- * When a dialog is closed the focus goes back to what had it when it was opened, or, if that is
- * gone by then, to what says what was done.
+ * When a dialog is closed the focus goes back to what had it when it was opened, or to what says
+ * what was done if that is gone by then, or if nothing had it: Safari does not focus a button that
+ * is clicked, and leaves the focus on the page's body.
  */
 export function ActionArea({
   reload,
@@ -57,22 +62,34 @@ export function ActionArea({
     const from = opener.current;
     if (dialog !== null || from === null) return;
     opener.current = null;
-    if (from instanceof HTMLElement && from.isConnected) from.focus();
+    if (from instanceof HTMLElement && from.isConnected && from !== document.body) from.focus();
     else status.current!.focus();
   }, [dialog]);
-  const close = useCallback(() => setDialog(null), []);
+  // Kept beside the state, to be asked between renders.
+  const deciding = useRef(false);
+  const keepFocus = useCallback(() => {
+    if (document.activeElement === document.body) status.current?.focus();
+  }, []);
+  const isDeciding = useCallback(() => deciding.current, []);
+  const close = useCallback(() => {
+    deciding.current = false;
+    setDialog(null);
+  }, []);
   const actions = useMemo(
     () => ({
       open: (next: ReactNode) => {
         opener.current = document.activeElement;
+        deciding.current = true;
         setDone('');
         setDialog(next);
       },
       close,
       reload,
       say: setDone,
+      keepFocus,
+      isDeciding,
     }),
-    [close, reload],
+    [close, reload, keepFocus, isDeciding],
   );
   return (
     <ActionsContext value={actions}>
@@ -128,10 +145,21 @@ export function ActionForm<T>({
   onDone,
   latest,
 }: FormProps<T>) {
-  const { reload, say } = useActions();
+  const { reload, say, keepFocus } = useActions();
+  const hasSent = useRef(false);
+  // A form can go away with what it did, and take the focus with it. In a dialog, closing that
+  // decides where the focus goes, after this.
+  useEffect(
+    () => () => {
+      if (hasSent.current) keepFocus();
+    },
+    [keepFocus],
+  );
   const { busy, error, run, forget } = useAction(async () => {
+    hasSent.current = false;
     say('');
     const done = await onSubmit();
+    hasSent.current = true;
     await reload();
     say(done);
   });
@@ -211,7 +239,8 @@ export function Dialog({
   const titleId = useId();
   useEffect(() => {
     const element = dialog.current!;
-    // Unlike the attribute `open`, this keeps the focus inside, and closing gives it back.
+    // Unlike the attribute `open`, this keeps the focus inside. Closing here does not give it back,
+    // as the dialog is off the page by then: ActionArea does that.
     element.showModal();
     return () => element.close();
   }, []);

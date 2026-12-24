@@ -147,32 +147,47 @@ const PROFILE_STATE: Record<string, string> = {
 
 /**
  * Why a purchase failed, or what else the provider says when it won't do something: its codes
- * (docs/provider-api.md), and one of ours. Each says what to do.
+ * (docs/provider-api.md), and one of ours. The cause, and what to do about it. They are apart, as
+ * the advice is not always safe to follow: see purchase-note.ts.
  */
-const PROVIDER_FAILURE: Record<string, string> = {
-  NOT_FOUND: 'the provider has no record of this order. Try buying it again',
-  '0429': 'the provider got too many requests from us. Try again in a few minutes',
-  '1003': 'the provider found our request incomplete or wrong. Report this to whoever runs this system',
-  '2000': 'the provider’s service was not available. Try again later',
-  '2001': 'the provider does not allow our account to do this. Ask the provider',
-  '2003': 'the provider did not accept our access. Try again, and ask the provider if it stays',
-  '2004': 'the provider did not accept our access. Try again, and ask the provider if it stays',
-  '4000': 'the provider had an error. Try again, and ask the provider if it stays',
-  '4001': 'the provider does not know this product. Ask the provider, or refund the buyer',
-  '4002': 'the provider no longer sells this product. Refund the buyer',
-  '4009': 'the provider has no price for us for this product. Ask the provider, then try again',
-  '4010': 'our balance at the provider is too low. Top it up, then try again',
-  '4013': 'the provider does not sell this product to us. Ask the provider, or refund the buyer',
-  '4068': 'the provider is still counting the data used. Check again later',
-  '5000': 'the provider could not do it. Try again later, or ask the provider',
-  '5001': 'the provider says that this eSIM and its order do not belong together. Ask the provider',
-  '5002': 'the provider says that it has no such order. Ask the provider',
-  '5003': 'the provider does not allow this in the order’s present state. Ask the provider',
-  '5005': 'the provider cannot report the use of this kind of eSIM. Decide without it',
-  '5013': 'our account at the provider has no currency set. Ask the provider to set it, then try again',
-  '5044': 'the provider has no eSIM card available. Try again later, or refund the buyer',
-  '6001':
-    'the provider cannot end this kind of eSIM. Check with the provider before relying on it being off',
+const PROVIDER_FAILURE: Record<string, [cause: string, advice: string]> = {
+  NOT_FOUND: ['the provider has no record of this order', 'Try buying it again'],
+  '0429': ['the provider got too many requests from us', 'Try again in a few minutes'],
+  '1003': [
+    'the provider found our request incomplete or wrong',
+    'Report this to whoever runs this system',
+  ],
+  '2000': ['the provider’s service was not available', 'Try again later'],
+  '2001': ['the provider does not allow our account to do this', 'Ask the provider'],
+  '2003': ['the provider did not accept our access', 'Try again, and ask the provider if it stays'],
+  '2004': ['the provider did not accept our access', 'Try again, and ask the provider if it stays'],
+  '4000': ['the provider had an error', 'Try again, and ask the provider if it stays'],
+  '4001': ['the provider does not know this product', 'Ask the provider, or refund the buyer'],
+  '4002': ['the provider no longer sells this product', 'Refund the buyer'],
+  '4009': ['the provider has no price for us for this product', 'Ask the provider, then try again'],
+  '4010': ['our balance at the provider is too low', 'Top it up, then try again'],
+  '4013': [
+    'the provider does not sell this product to us',
+    'Ask the provider, or refund the buyer',
+  ],
+  '4068': ['the provider is still counting the data used', 'Check again later'],
+  '5000': ['the provider could not do it', 'Try again later, or ask the provider'],
+  '5001': [
+    'the provider says that this eSIM and its order do not belong together',
+    'Ask the provider',
+  ],
+  '5002': ['the provider says that it has no such order', 'Ask the provider'],
+  '5003': ['the provider does not allow this in the order’s present state', 'Ask the provider'],
+  '5005': ['the provider cannot report the use of this kind of eSIM', 'Decide without it'],
+  '5013': [
+    'our account at the provider has no currency set',
+    'Ask the provider to set it, then try again',
+  ],
+  '5044': ['the provider has no eSIM card available', 'Try again later, or refund the buyer'],
+  '6001': [
+    'the provider cannot end this kind of eSIM',
+    'Check with the provider before relying on it being off',
+  ],
 };
 
 const lookUp = (texts: Record<string, string>, code: string): string =>
@@ -187,10 +202,12 @@ export const attentionTitle = (code: string) => lookUp(ATTENTION, code);
 export const terminationText = (result: string) => lookUp(TERMINATION, result);
 export const profileText = (state: string) => lookUp(PROFILE_STATE, state);
 
-export const purchaseFailure = (code: string): string =>
-  Object.hasOwn(PROVIDER_FAILURE, code)
+export function purchaseFailure(code: string): { cause: string; advice: string } {
+  const [cause, advice] = Object.hasOwn(PROVIDER_FAILURE, code)
     ? PROVIDER_FAILURE[code]!
-    : `the provider could not complete it. Ask the provider what went wrong (${code})`;
+    : [`the provider could not complete it (${code})`, 'Ask the provider what went wrong'];
+  return { cause, advice };
+}
 
 /** The options of a select: `any` first, which leaves the filter off. */
 export const optionsOf = (
@@ -229,11 +246,34 @@ const PASSING = new Set([
   'ApiCallLimit',
 ]);
 
+/** What is wrong with our own access to a shop, and who can put it right. */
+const ACCESS: [reason: RegExp, whatToDo: string][] = [
+  [
+    /refresh token was refused|IllegalRefreshToken/,
+    'an admin has to have the seller authorise the shop again',
+  ],
+  [
+    /stored tokens cannot be read/,
+    'whoever runs this system has to check the key that the access is stored with',
+  ],
+  [
+    /^(error_sign|error_partner_key_expired|error_auth)$/,
+    'whoever runs this system has to check the app’s key at the marketplace',
+  ],
+  // The second is how Shopee spells it.
+  [
+    /^(invalid_access_token|invalid_acceess_token|IllegalAccessToken)$/,
+    'if it stays, an admin has to have the seller authorise the shop again',
+  ],
+];
+
 /**
  * The API stores what was wrong with a chat message in one text: an HTTP status, the name of a
  * failed connection, some words of its own, or else the marketplace's error code.
  */
 function chatFailure(reason: string): string {
+  const access = ACCESS.find(([pattern]) => pattern.test(reason));
+  if (access) return `our access to the shop has a problem: ${access[1]}`;
   if (/timeout|timedout/i.test(reason)) return 'the marketplace’s chat did not answer in time';
   if (/^(E[A-Z_]+|UND_ERR\w*|TypeError|AbortError)$/.test(reason)) {
     return 'the marketplace’s chat could not be reached';
@@ -251,6 +291,20 @@ function chatFailure(reason: string): string {
   return `the marketplace’s chat refused it (${reason})`;
 }
 
+/** The messages of the API's input checks that staff meet, in plain words. */
+const PLAIN: [message: RegExp, plain: string][] = [
+  [/^Too small: expected string to have >=1 characters$/, 'Fill this in'],
+  [/^Invalid input: expected \w+, received undefined$/, 'Fill this in'],
+  [/^Too big: expected string to have <=(\d+) characters$/, 'Use at most $1 characters'],
+  [/^Use text with at most 2 decimals.*/, 'Enter an amount such as 17.28'],
+  [/^Too big: expected \w+ to be <=?([\d.]+)$/, 'Use $1 or less'],
+];
+
+const inPlainWords = (message: string): string => {
+  const known = PLAIN.find(([pattern]) => pattern.test(message));
+  return known ? message.replace(...known) : message;
+};
+
 /** What the API found wrong with each field of the input, by the field's name in the request. */
 export function fieldErrors(error: unknown): Map<string, string> {
   const fields = new Map<string, string>();
@@ -267,7 +321,7 @@ function problemsOf(error: unknown): { path: string; message: string }[] {
   return details.flatMap((detail) => {
     const { path, message } = Object(detail) as { path?: unknown; message?: unknown };
     if (typeof message !== 'string') return [];
-    return [{ path: typeof path === 'string' ? path : '', message }];
+    return [{ path: typeof path === 'string' ? path : '', message: inPlainWords(message) }];
   });
 }
 

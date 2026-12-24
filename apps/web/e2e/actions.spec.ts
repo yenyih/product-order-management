@@ -37,6 +37,7 @@ interface RefundView {
   status: string;
   lines: {
     unit: { id: string } | null;
+    buyerRefundMyr: string | null;
     providerCreditUsd: string | null;
     usage: { atRequest: string; checkedAt: string | null };
   }[];
@@ -318,6 +319,7 @@ test('approving without knowing whether the eSIM was used', async ({ page }) => 
     const { status, lines } = await refundOf(page, refundId);
     expect(status).toBe('APPROVED');
     expect(lines[0]!.usage.atRequest).toBe('UNKNOWN');
+    expect(lines[0]!.buyerRefundMyr).toBe('10.00');
   } finally {
     await mock('_scenario/clear', {});
   }

@@ -10,12 +10,12 @@ import {
   DELIVERY_STATUS,
   deliveryFailure,
   PURCHASE_STATUS,
-  purchaseFailure,
   terminationText,
   UNIT_STATUS,
 } from '@/lib/codes';
 import type { Delivery, Item, Order, Purchase, Unit } from '@/lib/endpoints/orders';
 import { count } from '@/lib/format';
+import { purchaseNote } from '@/lib/purchase-note';
 import { IdentifyDialog } from './identify-dialog';
 import { RetryPurchaseDialog, SpareCreditDialog } from './order-actions';
 
@@ -58,7 +58,7 @@ export function ItemPanel({ order, item }: { order: Order; item: Item }) {
       {item.units.length > 0 && (
         <ul className="mt-3 divide-y divide-line border-t border-line">
           {item.units.map((unit) => (
-            <UnitRow key={unit.id} unit={unit} />
+            <UnitRow key={unit.id} order={order} unit={unit} />
           ))}
         </ul>
       )}
@@ -68,7 +68,7 @@ export function ItemPanel({ order, item }: { order: Order; item: Item }) {
 
 const SHOWN_DELIVERIES = 2;
 
-function UnitRow({ unit }: { unit: Unit }) {
+function UnitRow({ order, unit }: { order: Order; unit: Unit }) {
   const { open } = useActions();
   const { termination } = unit;
   // The newest come first. One that keeps failing is tried many times.
@@ -92,7 +92,11 @@ function UnitRow({ unit }: { unit: Unit }) {
       )}
       <ul className="mt-2 space-y-2">
         {unit.purchases.map((purchase) => (
-          <PurchaseRow key={purchase.id} purchase={purchase} />
+          <PurchaseRow
+            key={purchase.id}
+            purchase={purchase}
+            note={purchaseNote(order, unit, purchase)}
+          />
         ))}
         {unit.deliveries.slice(0, SHOWN_DELIVERIES).map((delivery) => (
           <DeliveryRow key={delivery.id} delivery={delivery} />
@@ -114,9 +118,11 @@ function UnitRow({ unit }: { unit: Unit }) {
   );
 }
 
-function PurchaseRow({ purchase }: { purchase: Purchase }) {
+function PurchaseRow({ purchase, note }: { purchase: Purchase; note: string | undefined }) {
   const { open } = useActions();
-  const { costUsd, providerCreditUsd: credit, failureCode, status } = purchase;
+  const { costUsd, providerCreditUsd: credit, boughtLateAt, status } = purchase;
+  // Nothing was paid for a purchase that bought nothing.
+  const boughtNothing = (status === 'FAILED' || status === 'CANCELLED') && boughtLateAt === null;
   const when = purchase.resolvedAt ?? purchase.lastSentAt;
   return (
     <li className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -125,14 +131,10 @@ function PurchaseRow({ purchase }: { purchase: Purchase }) {
       <span className="text-muted wrap-anywhere">
         {[
           when && <Time key="when" value={when} />,
-          failureCode &&
-            (status === 'FAILED'
-              ? purchaseFailure(failureCode)
-              : `so far, ${purchaseFailure(failureCode)}`),
+          note,
           purchase.sendCount > 1 && `sent ${count(purchase.sendCount, 'time')}`,
           purchase.providerOrderNo && `provider’s order ${purchase.providerOrderNo}`,
-          // Nothing was paid for a purchase that bought nothing.
-          costUsd && status !== 'FAILED' && status !== 'CANCELLED' && (
+          costUsd && !boughtNothing && (
             <span key="cost">
               costs <Money value={costUsd} currency="USD" />
             </span>

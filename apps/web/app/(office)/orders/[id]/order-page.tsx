@@ -3,32 +3,27 @@
 import Link from 'next/link';
 import { ActionArea } from '@/components/actions';
 import { Loaded } from '@/components/loaded';
+import { LookAgain } from '@/components/look-again';
 import { Facts, PageHead, Panel } from '@/components/panel';
 import { Money, StatusBadge, Time } from '@/components/values';
 import { attentionTitle, channelName, ORDER_STATUS, REFUND_STATUS } from '@/lib/codes';
 import { type Order, orderPath } from '@/lib/endpoints/orders';
+import { isOnItsWay } from '@/lib/on-its-way';
 import { useApi } from '@/lib/use-api';
 import { AttentionPanel } from './attention-panel';
 import { ItemPanel } from './item-panel';
 import { ActionButtons, ORDER_ACTIONS } from './order-actions';
 import { ProfitPanel } from './profit-panel';
 
-/** Whether something is on its way that shows up here by itself. */
-const isMoving = ({ status, items }: Order) =>
-  status === 'PROCESSING' ||
-  status === 'PARTIALLY_DELIVERED' ||
-  items.some(({ units }) =>
-    units.some(({ status, termination }) => status === 'PURCHASING' || termination?.isOpen),
-  );
-
 export function OrderPage({ id }: { id: string }) {
-  const order = useApi<Order>(orderPath(id), isMoving);
+  const order = useApi<Order>(orderPath(id));
   return (
     <ActionArea reload={order.reload}>
       <p className="mb-2">
         <Link href="/orders">All orders</Link>
       </p>
       <Loaded request={order}>{(data) => <OrderView order={data} />}</Loaded>
+      <LookAgain isWaiting={!!order.data && isOnItsWay(order.data)} />
     </ActionArea>
   );
 }

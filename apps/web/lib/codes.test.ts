@@ -70,17 +70,19 @@ describe('why a purchase failed', () => {
     expect([...inDocument].sort()).toEqual([...ENDING, ...NOT_ENDING].sort());
   });
 
-  it.each([...ENDING, 'NOT_FOUND'])('says what to do about %s', (code) => {
-    const text = codes.purchaseFailure(code);
-    expect(text).not.toContain(code);
-    expect(text).toMatch(/try|ask|refund|top it up|check|report|decide/i);
+  it.each([...ENDING, 'NOT_FOUND'])('keeps cause and advice apart for %s', (code) => {
+    const { cause, advice } = codes.purchaseFailure(code);
+    expect(cause).not.toContain(code);
+    expect(cause).not.toMatch(/try|refund|top it up|ask the provider|decide/i);
+    expect(advice).toMatch(/try|ask|refund|top it up|check|report|decide/i);
   });
 
   it('puts an unknown code behind a general sentence', () => {
-    expect(codes.purchaseFailure('4999')).toBe(
-      'the provider could not complete it. Ask the provider what went wrong (4999)',
-    );
-    expect(codes.purchaseFailure('constructor')).toContain('(constructor)');
+    expect(codes.purchaseFailure('4999')).toEqual({
+      cause: 'the provider could not complete it (4999)',
+      advice: 'Ask the provider what went wrong',
+    });
+    expect(codes.purchaseFailure('constructor').cause).toContain('(constructor)');
   });
 });
 
@@ -114,6 +116,24 @@ describe('why a message was not sent', () => {
     expect(codes.deliveryFailure('CHAT: HTTP 403')).toBe(
       'the marketplace’s chat refused it (HTTP 403)',
     );
+  });
+
+  it.each([
+    'CHAT: the refresh token was refused: the seller has to authorise the shop again',
+    'CHAT: IllegalRefreshToken',
+    'CHAT: the stored tokens cannot be read: is TOKEN_ENCRYPTION_KEY the one they were saved with?',
+    'CHAT: error_sign',
+    'CHAT: error_partner_key_expired',
+    'CHAT: error_auth',
+    'CHAT: invalid_access_token',
+    'CHAT: invalid_acceess_token',
+    'RESET: CHAT: IllegalAccessToken',
+  ])('blames our access, and says who has to act: %s', (error) => {
+    const text = codes.deliveryFailure(error);
+    expect(text).toContain('our access to the shop has a problem');
+    expect(text).toMatch(/an admin|whoever runs this system/);
+    expect(text).not.toContain('refused it');
+    expect(text).not.toContain('.env');
   });
 
   it('says it for email too', () => {
@@ -166,6 +186,21 @@ describe('errorText', () => {
     );
     expect(codes.errorText(error, ['lines.1.buyerRefundMyr']).lines).toEqual(['Use text']);
     expect(codes.fieldErrors(new ApiError(409, 'X', 'No', details))).toEqual(new Map());
+  });
+
+  it.each([
+    ['Too small: expected string to have >=1 characters', 'Fill this in'],
+    ['Invalid input: expected string, received undefined', 'Fill this in'],
+    ['Too big: expected string to have <=500 characters', 'Use at most 500 characters'],
+    ['Use text with at most 2 decimals, such as "17.28"', 'Enter an amount such as 17.28'],
+    ['Too big: expected number to be <=10000', 'Use 10000 or less'],
+    ['Invalid email address', 'Invalid email address'],
+    ['Each id can be named once', 'Each id can be named once'],
+  ])('says “%s” in plain words', (message, plain) => {
+    const details = [{ path: 'reason', message }];
+    const error = new ApiError(400, 'INVALID_INPUT', 'The request is not valid', details);
+    expect(codes.fieldErrors(error).get('reason')).toBe(plain);
+    expect(codes.errorText(error).lines).toEqual([plain]);
   });
 
   it('does not repeat an error of the page itself', () => {

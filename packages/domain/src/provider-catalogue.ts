@@ -7,6 +7,7 @@ import {
   isText,
   parseProductRow,
 } from './grouping.js';
+import { money } from './money.js';
 
 /** One product as we store it. */
 export type ProviderProductInput = Omit<CatalogueProduct, 'dataLabel'> & {
@@ -25,6 +26,8 @@ export type RejectedProduct = {
 };
 
 const GIGABYTES = /^([1-9]\d*)GB$/;
+/** The most the netPriceUsd column, Decimal(12,2), can hold. */
+const LARGEST_PRICE = money('9999999999.99');
 
 function toInput(item: unknown, index: number): ProviderProductInput {
   const { dataLabel, ...product } = parseProductRow(item, index);
@@ -32,6 +35,11 @@ function toInput(item: unknown, index: number): ProviderProductInput {
   const fail = (problem: string): never => {
     throw new Error(`Product ${product.productCode}: ${problem}`);
   };
+
+  // Storing either would round the price or fail the whole bulk write.
+  const { netPriceUsd } = product;
+  if (netPriceUsd.decimalPlaces() > 2) return fail('netPrice has more than 2 decimals');
+  if (netPriceUsd.greaterThan(LARGEST_PRICE)) return fail('netPrice is too large');
 
   const { validityPeriod, cardType } = row;
   if (!isCount(validityPeriod)) return fail('validityPeriod must be a positive whole number');

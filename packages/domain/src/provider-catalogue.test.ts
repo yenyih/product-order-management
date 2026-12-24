@@ -76,6 +76,29 @@ describe('splitCatalogue', () => {
     ]);
   });
 
+  it.each([10.645, 0.004])('rejects a price of %s instead of rounding it', (netPrice) => {
+    expect(split(raw({ netPrice }))).toEqual({
+      products: [],
+      rejected: [{ productCode: 'P-1', reason: 'Product P-1: netPrice has more than 2 decimals' }],
+    });
+  });
+
+  it('keeps a price with 2 decimals, up to the largest we can store', () => {
+    const { products, rejected } = split(
+      raw({ netPrice: 10.64 }),
+      raw({ productCode: 'P-2', netPrice: 9999999999.99 }),
+    );
+    expect(products.map((p) => p.netPriceUsd)).toEqual([money('10.64'), money('9999999999.99')]);
+    expect(rejected).toEqual([]);
+  });
+
+  it('rejects a price too large to store, so it cannot fail the whole sync', () => {
+    expect(split(raw({ netPrice: 10_000_000_000 }))).toEqual({
+      products: [],
+      rejected: [{ productCode: 'P-1', reason: 'Product P-1: netPrice is too large' }],
+    });
+  });
+
   it('rejects every row of a repeated code, as they may disagree', () => {
     const { products, rejected } = split(raw(), raw({ netPrice: 3 }), raw({ productCode: 'P-2' }));
     expect(products.map((p) => p.productCode)).toEqual(['P-2']);

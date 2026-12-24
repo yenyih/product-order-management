@@ -25,6 +25,14 @@ const target = all.find((product) => toText(product.netPriceUsd) === '10.64')!;
 const withCost = (usd: string): ProviderProductInput[] =>
   all.map((product) => (product === target ? { ...product, netPriceUsd: money(usd) } : product));
 
+/** How many statements in this file's database are waiting for a lock. */
+async function waitingForLocks(db: PrismaService): Promise<number> {
+  const [row] = await db.$queryRaw<{ n: number }[]>`
+    SELECT count(*)::int AS n FROM pg_stat_activity
+    WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+  return row!.n;
+}
+
 describe('CatalogueService.upsertProducts', () => {
   let testApp: TestApp;
   let db: PrismaService;
@@ -114,18 +122,12 @@ describe('CatalogueService.upsertProducts', () => {
 
   it('keeps old and new costs right when two syncs run at once', async () => {
     await db.providerCostChange.deleteMany();
-    const waiting = async () => {
-      const [row] = await db.$queryRaw<{ n: number }[]>`
-        SELECT count(*)::int AS n FROM pg_stat_activity
-        WHERE datname = current_database() AND wait_event_type = 'Lock'`;
-      return row!.n;
-    };
     // Holding the row makes both syncs start before either can write it.
     const both = await db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "ProviderProduct"
                          WHERE "productCode" = ${target.productCode} FOR UPDATE`;
       const syncs = Promise.all([sync(withCost('12.00')), sync(withCost('13.00'))]);
-      await vi.waitFor(async () => expect(await waiting()).toBe(2), { interval: 20 });
+      await vi.waitFor(async () => expect(await waitingForLocks(db)).toBe(2), { interval: 20 });
       return { syncs };
     });
 
@@ -143,6 +145,43 @@ describe('CatalogueService.upsertProducts', () => {
     const full = await countQueries(() => sync(all));
     const one = await countQueries(() => sync(all.slice(0, 1)));
     expect(full.count).toBe(one.count);
+  });
+});
+
+describe('delisting', () => {
+  let testApp: TestApp;
+  let db: PrismaService;
+
+  beforeAll(async () => {
+    testApp = await startTestApp();
+    db = testApp.db;
+  });
+  afterAll(() => testApp?.close());
+
+  it('locks the products it takes off sale in id order', async () => {
+    const catalogue = new CatalogueService(db);
+    await catalogue.upsertProducts(all.slice(0, 3));
+    const [low, high, kept] = await db.providerProduct.findMany({ orderBy: { id: 'asc' } });
+    // Writing the lowest id again moves it behind the others, so a plain UPDATE, which locks
+    // rows as it finds them, would reach the higher id first.
+    await db.providerProduct.update({ where: { id: low!.id }, data: { onSale: true } });
+    const inTableOrder = await db.$queryRaw<{ id: string }[]>`
+      SELECT id FROM "ProviderProduct" WHERE id IN (${low!.id}::uuid, ${high!.id}::uuid)
+      ORDER BY ctid`;
+    expect(inTableOrder.map((row) => row.id)).toEqual([high!.id, low!.id]);
+
+    const keep = all.filter((product) => product.productCode === kept!.productCode);
+    const held = await db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "ProviderProduct" WHERE id = ${low!.id}::uuid FOR UPDATE`;
+      const sync = catalogue.upsertProducts(keep);
+      await vi.waitFor(async () => expect(await waitingForLocks(db)).toBe(1), { interval: 20 });
+      const free = await db.$queryRaw<{ id: string }[]>`
+        SELECT id FROM "ProviderProduct" WHERE id = ${high!.id}::uuid FOR UPDATE SKIP LOCKED`;
+      return { sync, free };
+    });
+
+    expect(await held.sync).toEqual({ inserted: 0, costChanged: 0, delisted: 2 });
+    expect(held.free).toEqual([{ id: high!.id }]);
   });
 });
 

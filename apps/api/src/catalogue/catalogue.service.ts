@@ -33,9 +33,7 @@ export class CatalogueService {
       await addDestinations(tx);
       const { inserted, costChanged } = await writeProducts(tx, products);
       const present = [...products.map((product) => product.productCode), ...rejectedCodes];
-      const delisted = await tx.$executeRaw`
-        UPDATE "ProviderProduct" SET "onSale" = false, "updatedAt" = now()
-        WHERE "onSale" AND "productCode" <> ALL(${present}::text[])`;
+      const delisted = await delist(tx, present);
       return { inserted, costChanged, delisted };
     });
   }
@@ -50,6 +48,18 @@ async function addDestinations(tx: Tx): Promise<void> {
     })),
     skipDuplicates: true,
   });
+}
+
+/** Takes every product not in `present` off sale, locking them in id order first. */
+async function delist(tx: Tx, present: string[]): Promise<number> {
+  const rows = await tx.$queryRaw<{ id: string }[]>`
+    SELECT id FROM "ProviderProduct"
+    WHERE "onSale" AND "productCode" <> ALL(${present}::text[])
+    ORDER BY id FOR UPDATE`;
+  // Runs even with nothing to do, so a sync always sends the same statements.
+  return tx.$executeRaw`
+    UPDATE "ProviderProduct" SET "onSale" = false, "updatedAt" = now()
+    WHERE id = ANY(${rows.map((row) => row.id)}::uuid[])`;
 }
 
 /** Inserts new products, updates changed ones and records their cost changes. */

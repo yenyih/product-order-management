@@ -1,0 +1,19 @@
+{
+  "name": "@esim/mocks",
+  "private": true,
+  "type": "module",
+  "files": ["dist"],
+  "scripts": {
+    "dev": "tsc -p tsconfig.build.json && (tsc -p tsconfig.build.json --watch --preserveWatchOutput & node --env-file-if-exists=../../.env --watch-path=dist dist/main.js & wait)",
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test:unit": "vitest run"
+  },
+  "dependencies": {
+    "@esim/domain": "workspace:*"
+  },
+  "devDependencies": {
+    "vite": "8.4.5",
+    "vitest": "5.1.2"
+  }
+}

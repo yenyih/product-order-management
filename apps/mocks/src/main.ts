@@ -1,0 +1,129 @@
+import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import { createServer, type IncomingMessage } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { type CatalogueRow, ProviderMock, type ProviderOptions } from './provider.js';
+import { type Scenario, Scenarios } from './scenarios.js';
+
+// The fake provider, and later the fake marketplaces, on one port. Keep it free of frameworks.
+
+export interface MockOptions extends ProviderOptions {
+  /** 0 picks a free one. */
+  port: number;
+  host: string;
+}
+
+export interface Mocks {
+  /** The provider's API is under `/openapi`, the controls at the top. */
+  url: string;
+  close: () => Promise<void>;
+}
+
+const CATALOGUE = new URL('../../../data/provider-products.json', import.meta.url);
+
+async function catalogueRows(file: string | URL): Promise<CatalogueRow[]> {
+  const json = JSON.parse(await readFile(file, 'utf8')) as { data: { list: CatalogueRow[] } };
+  return json.data.list;
+}
+
+async function readJson(request: IncomingMessage): Promise<Record<string, unknown> | undefined> {
+  let text = '';
+  try {
+    // Throws too when the caller drops the connection, which must not end the process.
+    for await (const chunk of request) text += chunk;
+    const json: unknown = JSON.parse(text || '{}');
+    return typeof json === 'object' && json !== null ? { ...json } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function startMocks(
+  options: Partial<MockOptions> & Pick<MockOptions, 'accountId' | 'secret'>,
+): Promise<Mocks> {
+  const { port = 0, host = '127.0.0.1' } = options;
+  const scenarios = new Scenarios();
+  const provider = new ProviderMock(
+    {
+      webhookDelayMs: 500,
+      webhookRetryMs: 5000,
+      eventRetryDelaysMs: [30_000, 60_000, 600_000],
+      tokenTtlSeconds: 86_400,
+      balanceUsd: '100000.00',
+      ...options,
+      products: options.products ?? (await catalogueRows(CATALOGUE)),
+    },
+    scenarios,
+  );
+
+  const controls: Record<string, (body: Record<string, unknown>) => string | undefined> = {
+    'POST /_scenario': (body) => scenarios.add(body as unknown as Scenario),
+    'POST /_reset': () => {
+      scenarios.clear();
+      provider.reset();
+      return undefined;
+    },
+    'POST /_orders/status': ({ orderNo, status }) => provider.changeStatus(orderNo, status),
+  };
+
+  const server = createServer(async (request, response) => {
+    const send = (status: number, body: unknown) =>
+      response
+        .writeHead(status, { 'Content-Type': 'application/json;charset=UTF-8' })
+        .end(JSON.stringify(body));
+    const route = `${request.method} ${request.url}`;
+    if (route === 'GET /health') return send(200, { status: 'ok' });
+    if (route === 'GET /_orders') return send(200, provider.list());
+
+    const body = await readJson(request);
+    const control = controls[route];
+    if (control) {
+      const problem = body ? control(body) : 'the body is not a JSON object';
+      return problem ? send(400, { error: problem }) : send(200, {});
+    }
+    if (request.method === 'POST' && request.url?.startsWith('/openapi/')) {
+      const path = request.url.slice('/openapi/'.length);
+      // A body that isn't JSON has every parameter missing.
+      const reply = await provider.call(path, body ?? {}, request.headers.authorization);
+      // Left open: the caller gives up first, and closing the server drops it.
+      if (reply === 'hang') return;
+      if (reply) return send(200, reply);
+    }
+    send(404, { error: 'not found' });
+  }).listen(port, host);
+  await once(server, 'listening');
+
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    close: async () => {
+      provider.reset();
+      const closed = once(server, 'close');
+      server.close();
+      server.closeAllConnections();
+      await closed;
+    },
+  };
+}
+
+if (import.meta.main) {
+  const env = (name: string) => {
+    const value = process.env[name];
+    if (!value) throw new Error(`Missing environment variable ${name}`);
+    return value;
+  };
+  const mocks = await startMocks({
+    accountId: env('PROVIDER_ACCOUNT_ID'),
+    secret: env('PROVIDER_SECRET'),
+    webhookUrl: process.env.PROVIDER_WEBHOOK_URL,
+    webhookDelayMs: Number(process.env.MOCK_WEBHOOK_DELAY_MS ?? '500'),
+    port: Number(process.env.PORT ?? '4000'),
+    host: '0.0.0.0',
+    ...(process.env.MOCK_CATALOGUE_FILE && {
+      products: await catalogueRows(process.env.MOCK_CATALOGUE_FILE),
+    }),
+  });
+  console.log(`Mocks listening on ${mocks.url}`);
+  const stop = () => void mocks.close();
+  process.once('SIGTERM', stop);
+  process.once('SIGINT', stop);
+}

@@ -6,6 +6,10 @@ x-api: &api
     DATABASE_URL: postgresql://${POSTGRES_USER:-esim}:${POSTGRES_PASSWORD:-esim-local-only}@postgres:5432/${POSTGRES_DB:-esim}
     VALKEY_URL: redis://valkey:6379
     PROVIDER_CREATE_QPS: ${PROVIDER_CREATE_QPS:-10}
+    PROVIDER_BASE_URL: http://mocks:4000/openapi
+    PROVIDER_ACCOUNT_ID: ${PROVIDER_ACCOUNT_ID:-CHANNEL_001}
+    PROVIDER_SECRET: ${PROVIDER_SECRET:-local-only-provider-secret}
+    TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:-bG9jYWwtb25seS10b2tlbi1rZXktbm90LXNlY3JldCE=}
   depends_on:
     postgres:
       condition: service_healthy
@@ -64,6 +68,24 @@ services:
     healthcheck:
       # Touched after every relay run, about once a second; unhealthy once it is older than 20 s.
       test: test "$$(($$(date +%s) - $$(stat -c %Y /tmp/worker-heartbeat)))" -lt 20
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mocks:
+    image: esim-mocks
+    build:
+      context: .
+      dockerfile: apps/mocks/Dockerfile
+    environment:
+      PROVIDER_ACCOUNT_ID: ${PROVIDER_ACCOUNT_ID:-CHANNEL_001}
+      PROVIDER_SECRET: ${PROVIDER_SECRET:-local-only-provider-secret}
+      PROVIDER_WEBHOOK_URL: http://api:3000/webhooks/provider
+      MOCK_WEBHOOK_DELAY_MS: ${MOCK_WEBHOOK_DELAY_MS:-500}
+    ports:
+      - 127.0.0.1:${MOCKS_HOST_PORT:-4000}:4000
+    healthcheck:
+      test: wget -q -O /dev/null http://127.0.0.1:4000/health
       interval: 5s
       timeout: 3s
       retries: 10

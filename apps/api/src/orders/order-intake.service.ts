@@ -1,15 +1,24 @@
 import { type Channel, type Decimal, money, toText } from '@esim/domain';
 import { Injectable } from '@nestjs/common';
-import { CHANNEL_PREFIX, MAX_CHANNEL_ORDER_NO } from '../channel-prefix.js';
+import { MAX_CHANNEL_ORDER_NO } from '../channel-prefix.js';
 import { Clock } from '../clock.js';
 import { lockOrderPurchases, lockOrderUnits } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
+import { forgetFailedTries } from '../fulfilment/deliveries.js';
 import { hasDelay } from '../fulfilment/purchase-attention.js';
 import type { Order, UnitStatus } from '../generated/prisma/client.js';
 import type { OutboxEventInput } from '../outbox/events.js';
 import { OutboxService } from '../outbox/outbox.service.js';
-import { type AttentionReason, type PaymentState, refreshOrderStatus } from './order-status.js';
+import {
+  type AttentionReason,
+  type NewReason,
+  type PaymentState,
+  raise,
+  reasonsOf,
+  refreshOrderStatus,
+} from './order-status.js';
+import { insertPurchases, insertUnits, orderNoPrefix } from './order-units.js';
 
 /** An order as any channel reports it. */
 export type NormalisedOrder = {
@@ -84,7 +93,7 @@ export class OrderIntakeService {
       const isOld = !created && isStale(stored, order);
       if (isOld && !cancelled) return { orderId, created };
 
-      const reasons: AttentionReason[] = [];
+      const reasons: NewReason[] = [];
       const settled: AttentionReason[] = [];
       if (cancelled) {
         if (cancelled.wasSent) reasons.push('CANCELLED_AFTER_PURCHASE');
@@ -116,7 +125,7 @@ export class OrderIntakeService {
           settled.push('NO_BUYER_EMAIL');
           ready = await readyUnits(tx, orderId);
         }
-        if (differs && !replaced) reasons.push('ORDER_CHANGED');
+        if (differs && !replaced) reasons.push(raise('ORDER_CHANGED', compared.difference));
       }
       if (created || replaced) {
         const { hasUnknownSku } = await insertItems(tx, orderId, order);
@@ -127,7 +136,7 @@ export class OrderIntakeService {
       let purchaseIds: string[] = [];
       let moved = false;
       if (order.paymentState === 'PAID' && stored.cancelledAt) {
-        reasons.push('PAID_AFTER_CANCEL');
+        reasons.push(raise('PAID_AFTER_CANCEL', order.paidAt));
       } else if (order.paymentState === 'PAID' && !stored.paidAt) {
         moved = true;
         await tx.order.update({
@@ -179,10 +188,6 @@ const blankAsNull = (value: string | null) => (value?.trim() ? value : null);
 const isStale = (stored: StoredOrder, { paymentState }: NormalisedOrder): boolean =>
   (paymentState === 'UNPAID' && (stored.paidAt !== null || stored.cancelledAt !== null)) ||
   (paymentState === 'CANCELLED' && stored.cancelledAt !== null);
-
-/** "SHP-<order>-", which the unit's number and the attempt follow. */
-const orderNoPrefix = ({ channel, externalOrderId }: NormalisedOrder) =>
-  `${CHANNEL_PREFIX[channel]}-${externalOrderId}-`;
 
 /**
  * Before anything is saved: cut short, two orders could share a number. Leaves room for 999
@@ -276,41 +281,6 @@ async function insertItems(
     LEFT JOIN "ListingOption" o2 ON o2.id = v."option2Id"
     RETURNING "productId"`;
   return { hasUnknownSku: rows.some((row) => row.productId === null) };
-}
-
-async function insertUnits(tx: Tx, orderId: string): Promise<void> {
-  await tx.$executeRaw`
-    INSERT INTO "EsimUnit" ("orderItemId", "unitIndex")
-    SELECT i.id, n FROM "OrderItem" i CROSS JOIN generate_series(1, i.quantity) n
-    WHERE i."orderId" = ${orderId}::uuid AND i."productId" IS NOT NULL ON CONFLICT DO NOTHING`;
-}
-
-/**
- * Units are numbered over the whole order, by line ID. Items without a product take up numbers
- * too, so units that staff add to them later don't collide with the ones used here.
- */
-async function insertPurchases(
-  tx: Tx,
-  orderId: string,
-  order: NormalisedOrder,
-): Promise<string[]> {
-  const rows = await tx.$queryRaw<{ id: string }[]>`
-    WITH item AS (
-      SELECT id, "productId",
-             sum(quantity) OVER (ORDER BY "externalLineId" COLLATE "C") - quantity AS units_before
-      FROM "OrderItem" WHERE "orderId" = ${orderId}::uuid
-    )
-    INSERT INTO "EsimPurchase" ("unitId", "attemptNo", "idempotencyKey", "channelOrderNo", "costUsd")
-    SELECT u.id, 1, gen_random_uuid()::text,
-           ${orderNoPrefix(order)}::text || (i.units_before + u."unitIndex") || '-A1',
-           p."netPriceUsd"
-    FROM item i
-    JOIN "EsimUnit" u ON u."orderItemId" = i.id AND u.status = 'PENDING'
-    JOIN "ProviderProduct" p ON p.id = i."productId"
-    ORDER BY u.id
-    ON CONFLICT ("unitId", "attemptNo") DO NOTHING
-    RETURNING id`;
-  return rows.map((row) => row.id);
 }
 
 /** Nothing more happens to these units. */
@@ -411,13 +381,13 @@ interface StoredItem {
 /**
  * Compares what a repeat sells, and to whom, with the stored order. Titles don't count, and neither
  * do cancelled items: an older version may still list them. `isOutdated`: we know more about the
- * same items now than when they were stored.
+ * same items now than when they were stored. `difference`: all that can differ, as it was received.
  */
 async function compare(
   tx: Tx,
   stored: StoredOrder,
   order: NormalisedOrder,
-): Promise<{ differs: boolean; isOutdated: boolean }> {
+): Promise<{ differs: boolean; isOutdated: boolean; difference: unknown }> {
   const storedItems = await tx.$queryRaw<StoredItem[]>`
     SELECT i."externalLineId", i.sku, i."unitPriceMyr"::text, i.quantity,
            i."priceIsEstimate", i."cancelledAt" IS NOT NULL AS "isCancelled",
@@ -447,6 +417,14 @@ async function compare(
     });
   return {
     differs: !sameItems || !isSameBuyer(stored, order),
+    difference: [
+      received
+        .map((item) => [item.externalLineId, item.sku, item.quantity, toText(item.unitPriceMyr)])
+        .sort(([a], [b]) => (a! < b! ? -1 : 1)),
+      // Marketplaces may hide these in one version and not in the next, which is no change.
+      order.buyerName ?? stored.buyerName,
+      order.buyerEmail ?? stored.buyerEmail,
+    ],
     isOutdated:
       items.some((item) => item.isNewlyKnown) ||
       received.some(
@@ -507,17 +485,17 @@ function hasNewAddress(stored: StoredOrder, { channel, buyerEmail }: NormalisedO
     stored.cancelledAt === null &&
     buyerEmail !== null &&
     buyerEmail !== stored.buyerEmail &&
-    (stored.attentionReason?.split(',').includes('DELIVERY_FAILED') ?? false)
+    reasonsOf(stored.attentionReason).includes('DELIVERY_FAILED')
   );
 }
 
-/** Saves the new address. The tries at the old one no longer count towards giving up. */
+/**
+ * Saves the new address, also in place of one that staff gave, as that failed too. The tries at the
+ * old one no longer count towards giving up.
+ */
 async function replaceAddress(tx: Tx, stored: StoredOrder, buyerEmail: string): Promise<StoredOrder> {
-  await tx.order.update({ where: { id: stored.id }, data: { buyerEmail } });
-  await tx.deliveryAttempt.updateMany({
-    where: { unit: { orderItem: { orderId: stored.id } }, status: 'FAILED' },
-    data: { error: 'OLD_ADDRESS' },
-  });
+  await tx.order.update({ where: { id: stored.id }, data: { buyerEmail, correctedEmail: null } });
+  await forgetFailedTries(tx, [stored.id]);
   return { ...stored, buyerEmail };
 }
 

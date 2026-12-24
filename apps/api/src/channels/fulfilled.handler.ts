@@ -5,7 +5,7 @@ import { lockOrders } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import { Prisma } from '../generated/prisma/client.js';
 import { isFulfilled } from '../orders/fulfilled.js';
-import { refreshOrderStatus } from '../orders/order-status.js';
+import { raise, refreshOrderStatus } from '../orders/order-status.js';
 import { OutboxHandlers } from '../outbox/handlers.js';
 import { hasNewerEvent } from '../outbox/newer-event.js';
 import { Sweeper } from '../outbox/sweeper.js';
@@ -92,7 +92,7 @@ export class FulfilledHandler implements OnModuleInit {
         select: { channelConfirmedAt: true },
       });
       if (channelConfirmedAt) return false;
-      await refreshOrderStatus(tx, orderId, { add: ['CONFIRM_FAILED'] });
+      await refreshOrderStatus(tx, orderId, { add: [raise('CONFIRM_FAILED', null)] });
       return true;
     });
   }

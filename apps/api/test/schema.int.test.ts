@@ -448,9 +448,11 @@ describe('indexes', () => {
         "InboundEvent_createdAt_unprocessed_idx ("createdAt") ("processedAt" IS NULL)",
         "ListingVariation_channel_productId_active_key (channel, "productId") active",
         "ListingVariation_listingId_unsynced_idx ("listingId") ("pushStatus" <> 'SYNCED'::"PushStatus")",
+        "MarketplaceFetch_id_failed_idx (id) (status = 'FAILED'::"FetchStatus")",
         "MarketplaceFetch_requestedAt_pending_idx ("requestedAt") (status = 'PENDING'::"FetchStatus")",
         "Order_id_needs_attention_idx (id) (status = 'NEEDS_ATTENTION'::"OrderStatus")",
         "Order_id_unconfirmed_idx (id) ((channel <> 'WEBSITE'::"Channel") AND ("channelConfirmedAt" IS NULL) AND ("cancelledAt" IS NULL))",
+        "Order_status_orderedAt_id_idx (status, "orderedAt", id) (status <> 'DELIVERED'::"OrderStatus")",
         "OutboxEvent_createdAt_unpublished_idx ("createdAt") ("publishedAt" IS NULL)",
         "RefundLine_id_credit_pending_idx (id) ("creditStatus" = 'PENDING'::"CreditStatus")",
         "RefundLine_unitId_active_key ("unitId") active",
@@ -472,6 +474,7 @@ describe('indexes', () => {
     // through their refund or item. The rest are reached from the child row only, so the parent's
     // primary key serves the join.
     expect(rows.map((row) => row.name)).toEqual([
+      'AttentionFact.acknowledgedById',
       'ChannelPrice.productId',
       'ChannelPrice.setById',
       'Listing.destinationId',

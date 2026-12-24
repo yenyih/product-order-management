@@ -7,17 +7,14 @@ import { DeliveryHandler } from './delivery.handler.js';
 import { DeliveryService } from './delivery.service.js';
 import { EsimStatusService } from './esim-status.service.js';
 import { IssueService } from './issue.service.js';
-import { LatePurchaseService } from './late-purchase.service.js';
 import { HttpMailer, Mailer } from './mailer.js';
 import { PurchaseHandler } from './purchase.handler.js';
-import { PurchaseService } from './purchase.service.js';
+import { PurchasesModule } from './purchases.module.js';
 import { ReconcileService } from './reconcile.service.js';
 
 @Module({
-  imports: [ClockModule, OutboxModule, ProviderModule, ChannelsModule],
+  imports: [ClockModule, OutboxModule, ProviderModule, ChannelsModule, PurchasesModule],
   providers: [
-    LatePurchaseService,
-    PurchaseService,
     PurchaseHandler,
     IssueService,
     EsimStatusService,
@@ -26,6 +23,6 @@ import { ReconcileService } from './reconcile.service.js';
     DeliveryHandler,
     { provide: Mailer, useClass: HttpMailer },
   ],
-  exports: [PurchaseService, IssueService, EsimStatusService, ReconcileService, DeliveryService],
+  exports: [PurchasesModule, IssueService, EsimStatusService, ReconcileService, DeliveryService],
 })
 export class FulfilmentModule {}

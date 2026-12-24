@@ -1,5 +1,6 @@
 import type { Tx } from '../db/transaction.js';
-import type { OrderStatus, UnitStatus } from '../generated/prisma/client.js';
+import { type OrderStatus, Prisma, type UnitStatus } from '../generated/prisma/client.js';
+import { digestOf } from '../webhooks/digest.js';
 
 export type PaymentState = 'UNPAID' | 'PAID' | 'CANCELLED';
 
@@ -38,6 +39,10 @@ export type AttentionReason =
    */
   | 'DELIVERY_FAILED';
 
+/** The codes in `Order.attentionReason`. */
+export const reasonsOf = (reasons: string | null): AttentionReason[] =>
+  (reasons?.split(',') ?? []) as AttentionReason[];
+
 /** `Order.attentionReason` with `reason` in it, after any earlier ones. */
 export function addReason(reasons: string | null, reason: AttentionReason): string {
   if (reasons === null) return reason;
@@ -69,6 +74,58 @@ export function deriveOrderStatus(
 }
 
 /**
+ * Codes that staff can acknowledge. They can be raised for the same thing again and again, as by
+ * every poll, so they come with a hash of what they are about: once that is acknowledged, only
+ * something else raises the code again.
+ */
+export type AcknowledgeableReason = Extract<
+  AttentionReason,
+  | 'SURPLUS_ESIM'
+  | 'LATE_PURCHASE'
+  | 'ESIM_CONFLICT'
+  | 'ORDER_CHANGED'
+  | 'PAID_AFTER_CANCEL'
+  | 'PURCHASE_FAILED'
+  | 'CONFIRM_FAILED'
+>;
+export interface RaisedReason {
+  code: AcknowledgeableReason;
+  facts: string;
+}
+type OtherReason = Exclude<AttentionReason, AcknowledgeableReason>;
+export type NewReason = OtherReason | RaisedReason;
+
+/** `about` is anything that JSON can hold. Only its hash is stored. */
+export const raise = (code: AcknowledgeableReason, about: unknown): RaisedReason => ({
+  code,
+  facts: digestOf(about),
+});
+
+/** The codes of `reasons`, without those acknowledged before for the same facts. */
+async function codesToAdd(
+  tx: Tx,
+  orderId: string,
+  reasons: NewReason[],
+): Promise<AttentionReason[]> {
+  const raised = reasons.filter((reason) => typeof reason !== 'string');
+  if (raised.length === 0) return reasons as OtherReason[];
+  const pairs = Prisma.sql`unnest(
+    ${raised.map(({ code }) => code)}::text[], ${raised.map(({ facts }) => facts)}::text[])`;
+  await tx.$executeRaw`
+    INSERT INTO "AttentionFact" ("orderId", code, facts)
+    SELECT ${orderId}::uuid, new.code, new.facts FROM ${pairs} AS new(code, facts)
+    ON CONFLICT ("orderId", code, facts) DO NOTHING`;
+  const open = await tx.$queryRaw<{ code: AcknowledgeableReason }[]>`
+    SELECT code FROM "AttentionFact"
+    WHERE "orderId" = ${orderId}::uuid AND "acknowledgedAt" IS NULL
+      AND (code, facts) IN (SELECT * FROM ${pairs} AS new(code, facts))`;
+  const openCodes = new Set<AttentionReason>(open.map(({ code }) => code));
+  return reasons
+    .map((reason) => (typeof reason === 'string' ? reason : reason.code))
+    .filter((code, index) => typeof reasons[index] === 'string' || openCodes.has(code));
+}
+
+/**
  * Saves the status that follows from the order's units and payment. Call it after every change to
  * either, in the same transaction, which must have locked the order before the change: otherwise
  * two changes at once could each miss the other. Reasons in `remove` go first, then those in `add`
@@ -77,33 +134,63 @@ export function deriveOrderStatus(
 export async function refreshOrderStatus(
   tx: Tx,
   orderId: string,
-  { add = [], remove = [] }: { add?: AttentionReason[]; remove?: AttentionReason[] } = {},
+  { add = [], remove = [] }: { add?: NewReason[]; remove?: AttentionReason[] } = {},
 ): Promise<void> {
-  const order = await tx.order.findUniqueOrThrow({
-    where: { id: orderId },
-    select: { status: true, paidAt: true, cancelledAt: true, attentionReason: true },
+  await refreshStatuses(tx, [orderId], remove, await codesToAdd(tx, orderId, add));
+}
+
+/** As `refreshOrderStatus`, for many orders with a fixed number of statements. */
+export const refreshOrderStatuses = (
+  tx: Tx,
+  orderIds: string[],
+  { remove }: { remove: AttentionReason[] },
+): Promise<void> => refreshStatuses(tx, orderIds, remove, []);
+
+interface StatusRow {
+  id: string;
+  status: OrderStatus;
+  paidAt: Date | null;
+  cancelledAt: Date | null;
+  attentionReason: string | null;
+  units: UnitStatus[];
+}
+
+async function refreshStatuses(
+  tx: Tx,
+  orderIds: string[],
+  remove: AttentionReason[],
+  add: AttentionReason[],
+): Promise<void> {
+  const orders = await tx.$queryRaw<StatusRow[]>`
+    SELECT o.id, o.status::text AS status, o."paidAt", o."cancelledAt", o."attentionReason",
+           ARRAY(
+             SELECT u.status::text FROM "EsimUnit" u JOIN "OrderItem" i ON i.id = u."orderItemId"
+             WHERE i."orderId" = o.id) AS units
+    FROM "Order" o WHERE o.id = ANY(${orderIds}::uuid[])`;
+  const changed = orders.flatMap((order) => {
+    const paymentState = order.cancelledAt ? 'CANCELLED' : order.paidAt ? 'PAID' : 'UNPAID';
+    const kept = remove.reduce(removeReason, order.attentionReason);
+    const attentionReason = add.reduce<string | null>(addReason, kept);
+    const status = deriveOrderStatus(order.units, paymentState, attentionReason);
+    const isSame = status === order.status && attentionReason === order.attentionReason;
+    return isSame ? [] : [{ id: order.id, status, attentionReason }];
   });
-  const units = await tx.esimUnit.findMany({
-    where: { orderItem: { orderId } },
-    select: { status: true },
-  });
-  const paymentState = order.cancelledAt ? 'CANCELLED' : order.paidAt ? 'PAID' : 'UNPAID';
-  const kept = remove.reduce(removeReason, order.attentionReason);
-  const attentionReason = add.reduce<string | null>(addReason, kept);
-  const status = deriveOrderStatus(
-    units.map((unit) => unit.status),
-    paymentState,
-    attentionReason,
-  );
-  if (status === order.status && attentionReason === order.attentionReason) return;
-  await tx.order.update({ where: { id: orderId }, data: { status, attentionReason } });
+  if (changed.length === 0) return;
+  await tx.$executeRaw`
+    UPDATE "Order" o SET status = new.status::"OrderStatus", "attentionReason" = new.reasons,
+      "updatedAt" = now()
+    FROM unnest(
+      ${changed.map(({ id }) => id)}::uuid[], ${changed.map(({ status }) => status)}::text[],
+      ${changed.map(({ attentionReason }) => attentionReason)}::text[]
+    ) AS new(id, status, reasons)
+    WHERE o.id = new.id`;
 }
 
 /**
  * Adds `reason` to many orders in one statement. The caller has locked them, and knows that they
  * don't have it yet.
  */
-export async function flagOrders(tx: Tx, orderIds: string[], reason: AttentionReason): Promise<void> {
+export async function flagOrders(tx: Tx, orderIds: string[], reason: OtherReason): Promise<void> {
   // An order with any reason needs attention, whatever its units say.
   await tx.$executeRaw`
     UPDATE "Order" SET "attentionReason" = concat_ws(',', "attentionReason", ${reason}::text),

@@ -18,6 +18,7 @@ const SENSITIVE = [
   'qrCode',
   'iccid',
   'buyerEmail',
+  'correctedEmail',
   'buyerExternalId',
   'email',
 ];

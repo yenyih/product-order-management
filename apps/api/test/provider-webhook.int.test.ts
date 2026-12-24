@@ -10,7 +10,8 @@ import { PrismaService } from '../src/db/prisma.service.js';
 import { DeliveryHandler } from '../src/fulfilment/delivery.handler.js';
 import { EsimStatusService } from '../src/fulfilment/esim-status.service.js';
 import { IssueService } from '../src/fulfilment/issue.service.js';
-import { PurchaseService, RetryRefusedError } from '../src/fulfilment/purchase.service.js';
+import { PurchaseService } from '../src/fulfilment/purchase.service.js';
+import { RetryRefusedError } from '../src/fulfilment/retry-rules.js';
 import { ReconcileService } from '../src/fulfilment/reconcile.service.js';
 import type { UnitStatus } from '../src/generated/prisma/client.js';
 import { type NormalisedOrder, OrderIntakeService } from '../src/orders/order-intake.service.js';
@@ -59,6 +60,9 @@ beforeAll(async () => {
   valkey = new Redis(testApp.valkeyUrl);
   provider = await startTestProvider({ webhookUrl, webhookDelayMs: 1 });
   await db.pricingSetting.create({ data: { markup: '1.5', usdMyrRate: '4' } });
+  await db.user.create({
+    data: { id: STAFF, email: 'staff@example.com', name: 'Staff', role: 'ADMIN', passwordHash: '' },
+  });
   productId = (await createProduct(db, { productCode: PRODUCT_CODE })).id;
   sku = (await createListing(db, { productIds: [productId] })).variations[0]!.sku;
 });

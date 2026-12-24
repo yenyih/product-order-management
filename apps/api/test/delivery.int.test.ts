@@ -10,6 +10,7 @@ import { Clock } from '../src/clock.js';
 import { PrismaService } from '../src/db/prisma.service.js';
 import { DeliveryService } from '../src/fulfilment/delivery.service.js';
 import { MailError, Mailer } from '../src/fulfilment/mailer.js';
+import { OrderPageLinks } from '../src/fulfilment/page-links.js';
 import type { Channel, UnitStatus } from '../src/generated/prisma/client.js';
 import { type NormalisedOrder, OrderIntakeService } from '../src/orders/order-intake.service.js';
 import { RetryLater } from '../src/outbox/handlers.js';
@@ -667,19 +668,19 @@ describe('the sweep', () => {
 
 describe('GET /v1/order-page/:token', () => {
   async function openPage(orderId: string) {
-    await delivery.createPageLink(orderId);
+    await worker.app.get(OrderPageLinks).create(orderId);
     return page(tokenOf(orderId));
   }
 
   it('takes a query string that could not be decoded', async () => {
     const order = await sold();
-    await delivery.createPageLink(order.id);
+    await worker.app.get(OrderPageLinks).create(order.id);
     expect((await page(`${tokenOf(order.id)}?x=50%`)).status).toBe(200);
   });
 
   it('reads everything in one statement, so that it all fits together', async () => {
     const order = await sold({ quantity: 2 });
-    await delivery.createPageLink(order.id);
+    await worker.app.get(OrderPageLinks).create(order.id);
     const { result, count } = await countQueries(async () => page(tokenOf(order.id)));
     expect(result.status).toBe(200);
     expect(count).toBe(1);
@@ -687,8 +688,8 @@ describe('GET /v1/order-page/:token', () => {
 
   it('gives back the link that the email has', async () => {
     const order = await sold();
-    expect(await delivery.createPageLink(order.id)).toBe(linkOf(order.id));
-    expect(await delivery.createPageLink(order.id)).toBe(linkOf(order.id));
+    expect(await worker.app.get(OrderPageLinks).create(order.id)).toBe(linkOf(order.id));
+    expect(await worker.app.get(OrderPageLinks).create(order.id)).toBe(linkOf(order.id));
   });
 
   it('shows the QR code of ready units, and nothing internal', async () => {
@@ -742,7 +743,7 @@ describe('GET /v1/order-page/:token', () => {
     ['badly encoded', '%zz'],
   ])('answers 404 for a token that is %s', async (_, token) => {
     const order = await sold();
-    await delivery.createPageLink(order.id);
+    await worker.app.get(OrderPageLinks).create(order.id);
     const response = await page(token);
     expect(response.status).toBe(404);
     expect(response.body).toEqual({ code: expect.any(String), message: expect.any(String) });
@@ -762,7 +763,7 @@ describe('GET /v1/order-page/:token', () => {
   it('takes as many statements for 20 units as for 1', async () => {
     const run = async (quantity: number) => {
       const order = await sold({ quantity });
-      await delivery.createPageLink(order.id);
+      await worker.app.get(OrderPageLinks).create(order.id);
       const { result, count } = await countQueries(async () => page(tokenOf(order.id)));
       expect(result.body.items[0].units).toHaveLength(quantity);
       return count;

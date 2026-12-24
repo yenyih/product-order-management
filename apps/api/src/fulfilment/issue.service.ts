@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { isLikelyTime } from '../clock.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { EsimPurchase } from '../generated/prisma/client.js';
+import { raise } from '../orders/order-status.js';
 import { SUCCESS } from '../provider/provider.types.js';
 import { isSentAndLive, LatePurchaseService, type LockedUnit } from './late-purchase.service.js';
 import { refreshOrder } from './purchase-attention.js';
@@ -94,13 +95,14 @@ export class IssueService {
   ): Promise<Applied> {
     const { tx, orderId, attempts, now } = locked;
     const { id, status } = purchase;
+    const reported = [id, esim.orderNo, esim.iccid];
     if (purchase.iccid !== null) {
-      return purchase.iccid === esim.iccid ? IGNORED : this.refuseConflict(locked);
+      return purchase.iccid === esim.iccid ? IGNORED : this.refuseConflict(locked, reported);
     }
     const isTaken = await tx.esimPurchase.count({
       where: { id: { not: id }, OR: [{ iccid: esim.iccid }, { providerOrderNo: esim.orderNo }] },
     });
-    if (isTaken) return this.refuseConflict(locked);
+    if (isTaken) return this.refuseConflict(locked, reported);
     const latestActivationTime = parseTime(esim.latestActivationTime);
     if (esim.latestActivationTime !== undefined && !latestActivationTime) {
       this.logger.warn(`Purchase ${id} has an unlikely latest activation time, which is left out`);
@@ -163,7 +165,7 @@ export class IssueService {
     const isTaken =
       providerOrderNo !== null &&
       (await tx.esimPurchase.count({ where: { id: { not: id }, providerOrderNo } })) > 0;
-    if (isTaken) return this.refuseConflict(locked);
+    if (isTaken) return this.refuseConflict(locked, [id, providerOrderNo, code]);
 
     await tx.esimPurchase.update({
       where: { id },
@@ -181,8 +183,11 @@ export class IssueService {
   }
 
   /** The provider contradicts itself. The purchase stays as it is, and staff have to ask. */
-  private async refuseConflict({ tx, orderId, now }: LockedUnit): Promise<Applied> {
-    await refreshOrder(tx, orderId, now, ['ESIM_CONFLICT']);
+  private async refuseConflict(
+    { tx, orderId, now }: LockedUnit,
+    reported: (string | null)[],
+  ): Promise<Applied> {
+    await refreshOrder(tx, orderId, now, [raise('ESIM_CONFLICT', reported)]);
     return { outcome: 'IGNORED', error: 'ESIM_CONFLICT' };
   }
 }

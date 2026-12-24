@@ -5,7 +5,8 @@ import { Redis } from 'ioredis';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Clock } from '../src/clock.js';
 import { PrismaService } from '../src/db/prisma.service.js';
-import { PurchaseService, RetryRefusedError } from '../src/fulfilment/purchase.service.js';
+import { PurchaseService } from '../src/fulfilment/purchase.service.js';
+import { RetryRefusedError } from '../src/fulfilment/retry-rules.js';
 import { type NormalisedOrder, OrderIntakeService } from '../src/orders/order-intake.service.js';
 import { RetryLater } from '../src/outbox/handlers.js';
 import { OutboxService } from '../src/outbox/outbox.service.js';
@@ -43,6 +44,9 @@ beforeAll(async () => {
   valkey = new Redis(testApp.valkeyUrl);
   provider = await startTestProvider();
   await db.pricingSetting.create({ data: { markup: '1.5', usdMyrRate: '4' } });
+  await db.user.create({
+    data: { id: STAFF, email: 'staff@example.com', name: 'Staff', role: 'ADMIN', passwordHash: '' },
+  });
   productId = (await createProduct(db, { productCode: PRODUCT_CODE })).id;
   sku = (await createListing(db, { productIds: [productId] })).variations[0]!.sku;
 });

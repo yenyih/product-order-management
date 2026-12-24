@@ -17,6 +17,7 @@ const SENSITIVE_NAMES = [
   'qrCode',
   'iccid',
   'buyerEmail',
+  'correctedEmail',
   'buyerExternalId',
   'email',
 ];

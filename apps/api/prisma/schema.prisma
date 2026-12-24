@@ -288,7 +288,8 @@ enum DeliveryStatus {
 /// Prices, titles, costs and the exchange rate are copied at order time, so later changes never
 /// rewrite history.
 /// Partial indexes: (id) while status is NEEDS_ATTENTION, and while a marketplace order is neither
-/// confirmed nor cancelled.
+/// confirmed nor cancelled; (status, orderedAt, id) unless DELIVERED. Index on an expression:
+/// (the address in use in lower case, orderedAt, id).
 model Order {
   id                 String      @id @default(dbgenerated("uuid_v7()")) @db.Uuid
   channel            Channel
@@ -296,7 +297,10 @@ model Order {
   /// Derived from the units.
   status             OrderStatus @default(PENDING_PAYMENT)
   buyerName          String?
+  /// As the channel gave it. Repeats of the order are compared with it.
   buyerEmail         String?
+  /// The address that staff gave instead, which is then the one to use.
+  correctedEmail     String?
   /// The buyer's id at the marketplace, for its chat.
   buyerExternalId    String?
   grossMyr           Decimal     @db.Decimal(12, 2)
@@ -306,7 +310,7 @@ model Order {
   /// When we learnt that the buyer or marketplace cancelled it. Payment that follows buys nothing.
   cancelledAt        DateTime?   @db.Timestamptz(3)
   /// When the marketplace was told that the buyer has everything. Shopee has no call for that, so
-  /// there it only means that nothing is left for us to do.
+  /// there it only means that nothing is left for us to do. Also set when staff settle it by hand.
   channelConfirmedAt DateTime?   @db.Timestamptz(3)
   /// Hash of the order page token. The token itself is never stored.
   accessTokenHash    String?     @unique
@@ -319,12 +323,32 @@ model Order {
   refunds     Refund[]
   settlements SettlementEntry[]
   finances    OrderItemFinance[]
+  attention   AttentionFact[]
 
   // Stops a repeated order from being stored, and so bought, twice.
   @@unique([channel, externalOrderId])
   @@unique([id, channel]) // FK target
   @@index([orderedAt, id])
   @@index([channel, orderedAt, id])
+}
+
+/// What an attention code was raised for, so that the same thing doesn't raise it again once staff
+/// have acknowledged it. Only for codes that can be acknowledged.
+model AttentionFact {
+  id               String    @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  orderId          String    @db.Uuid
+  code             String
+  /// A hash of what the code is about, such as the contents that the marketplace reported.
+  facts            String
+  acknowledgedById String?   @db.Uuid
+  acknowledgedAt   DateTime? @db.Timestamptz(3)
+  createdAt        DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime  @default(now()) @updatedAt @db.Timestamptz(3)
+
+  order          Order @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  acknowledgedBy User? @relation(fields: [acknowledgedById], references: [id], onDelete: Restrict)
+
+  @@unique([orderId, code, facts])
 }
 
 model OrderItem {
@@ -651,7 +675,7 @@ enum FetchStatus {
 }
 
 /// An order or refund that a push or a poll named, and that has to be fetched. Kept here because a
-/// queue can lose its jobs. Partial index: (requestedAt) while status is PENDING.
+/// queue can lose its jobs. Partial indexes: (requestedAt) while status is PENDING; (id) while FAILED.
 model MarketplaceFetch {
   id           String      @id @default(dbgenerated("uuid_v7()")) @db.Uuid
   channel      Channel
@@ -706,6 +730,7 @@ model User {
   decidedRefunds  Refund[]
   recordedCredits RefundLine[]
   auditLogs       AuditLog[]
+  acknowledged    AttentionFact[]
 }
 
 model Session {

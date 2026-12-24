@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
-import { MAX_CHANNEL_ORDER_NO } from '../channel-prefix.js';
+import { AuditService } from '../audit/audit.service.js';
 import { Clock } from '../clock.js';
 import { lockOrders, lockUnitPurchases, lockUnits } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
@@ -12,6 +12,7 @@ import { ProviderClient } from '../provider/provider.client.js';
 import { isUsable, ProviderError, type ProviderOrder } from '../provider/provider.types.js';
 import { isSentAndLive, LatePurchaseService, orderOfUnit, type Sale } from './late-purchase.service.js';
 import { refreshOrder } from './purchase-attention.js';
+import { planRetry, RetryRefusedError } from './retry-rules.js';
 
 const SECOND_MS = 1000;
 const MINUTE_MS = 60 * SECOND_MS;
@@ -41,28 +42,6 @@ const LOOK_UP_EVERY_MS = MINUTE_MS;
 const MISSING_AFTER_MS = 10 * MINUTE_MS;
 /** The failure code when the provider refused nothing, but has no such order. */
 const NOT_FOUND = 'NOT_FOUND';
-
-/** Why `retryFailed` did nothing. */
-export type RetryRefusal =
-  | 'UNIT_NOT_FOUND'
-  | 'UNIT_ON_HOLD'
-  /** Not failed, or someone else has just started the next attempt. */
-  | 'UNIT_NOT_FAILED'
-  | 'PURCHASE_NOT_FAILED'
-  /** The provider has sold us an eSIM for a failed attempt, so another would be a second one. */
-  | 'ALREADY_BOUGHT'
-  /** The provider couldn't be asked about every failed attempt, or another has failed since. */
-  | 'TRY_AGAIN_LATER'
-  /** The next order number would be longer than the provider takes. */
-  | 'ORDER_NUMBER_TOO_LONG';
-
-export class RetryRefusedError extends Error {
-  override name = 'RetryRefusedError';
-
-  constructor(readonly code: RetryRefusal) {
-    super(`The purchase can't be tried again: ${code}`);
-  }
-}
 
 /** A purchase as one run of `submit` found it, or as it saved it before sending. */
 interface Attempt {
@@ -105,6 +84,7 @@ export class PurchaseService {
     private readonly outbox: OutboxService,
     private readonly clock: Clock,
     private readonly late: LatePurchaseService,
+    private readonly audit: AuditService,
   ) {}
 
   /**
@@ -157,7 +137,10 @@ export class PurchaseService {
       const orderId = (await orderOfUnit(tx, unitId))!;
       await lockOrders(tx, [orderId]);
       await lockUnits(tx, [unitId]);
-      const { attemptNo, channelOrderNo, costUsd, ...next } = await nextAttempt(tx, unitId);
+      const { attemptNo, channelOrderNo, costUsd, failureCode, ...next } = await nextAttempt(
+        tx,
+        unitId,
+      );
       if (next.toLookUp.some((purchase) => !lookedUp.has(purchase.id))) {
         throw new RetryRefusedError('TRY_AGAIN_LATER');
       }
@@ -175,6 +158,16 @@ export class PurchaseService {
       await tx.esimUnit.update({ where: { id: unitId }, data: { status: 'PENDING' } });
       await refreshOrder(tx, orderId, await this.clock.now(tx));
       await this.outbox.add(tx, [{ type: 'purchase.requested', entityId: purchaseId }]);
+      await this.audit.record(tx, [
+        {
+          actorId,
+          action: 'order.retry_purchase',
+          entity: 'Order',
+          entityId: orderId,
+          before: { unitId, failureCode },
+          after: { unitId, purchaseId, attemptNo },
+        },
+      ]);
       return { purchaseId, attemptNo };
     });
     this.logger.log({ actorId, unitId, purchaseId, attemptNo }, 'Buying again after a failure');
@@ -425,20 +418,10 @@ async function nextAttempt(tx: Tx, unitId: string) {
     },
   });
   if (!unit) throw new RetryRefusedError('UNIT_NOT_FOUND');
-  // A cancelled attempt was never sent, and says nothing. It only keeps its number.
-  const latest = unit.purchases.find((purchase) => purchase.status !== 'CANCELLED');
-  if (unit.purchases.some((purchase) => purchase.boughtLateAt)) {
-    throw new RetryRefusedError('ALREADY_BOUGHT');
-  }
-  if (unit.deliveryHold) throw new RetryRefusedError('UNIT_ON_HOLD');
-  if (unit.status !== 'FAILED') throw new RetryRefusedError('UNIT_NOT_FAILED');
-  if (latest?.status !== 'FAILED') throw new RetryRefusedError('PURCHASE_NOT_FAILED');
+  const plan = planRetry(unit);
+  if (typeof plan === 'string') throw new RetryRefusedError(plan);
 
-  const attemptNo = unit.purchases[0]!.attemptNo + 1;
-  const channelOrderNo = latest.channelOrderNo.replace(/-A\d+$/, `-A${attemptNo}`);
-  if (channelOrderNo.length > MAX_CHANNEL_ORDER_NO) {
-    throw new RetryRefusedError('ORDER_NUMBER_TOO_LONG');
-  }
+  const { latest, attemptNo, channelOrderNo } = plan;
   // The provider has said itself that it couldn't issue one with `failureReportedAt`, or with an
   // order number but no late proof. The latest is asked about even so: its order decides whether we
   // buy again.
@@ -450,7 +433,9 @@ async function nextAttempt(tx: Tx, unitId: string) {
         (each.providerOrderNo === null && each.failureReportedAt === null),
     )
     .reverse();
-  return { toLookUp, attemptNo, channelOrderNo, costUsd: unit.orderItem.product!.netPriceUsd };
+  const { failureCode } = latest;
+  const costUsd = unit.orderItem.product!.netPriceUsd;
+  return { toLookUp, attemptNo, channelOrderNo, costUsd, failureCode };
 }
 
 /** Doubles with every send. The random part keeps purchases that failed together apart. */

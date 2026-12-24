@@ -2,11 +2,13 @@ import { Module } from '@nestjs/common';
 import { APP_FILTER } from '@nestjs/core';
 import { AuditListModule } from './audit/audit.module.js';
 import { AuthModule } from './auth/auth.module.js';
+import { AdminFetchesModule } from './channels/admin-fetches.controller.js';
 import { DbModule } from './db/db.module.js';
 import { OrderPageModule } from './fulfilment/order-page.controller.js';
 import { HealthController } from './health.controller.js';
 import { ApiErrorFilter } from './http/api-error.js';
 import { LoggingModule } from './logging/logging.module.js';
+import { AdminOrdersModule } from './orders/admin-orders.controller.js';
 import { WebsiteOrdersModule } from './orders/website-orders.controller.js';
 import { OutboxModule } from './outbox/outbox.module.js';
 import { ValkeyModule } from './valkey/valkey.module.js';
@@ -25,6 +27,8 @@ import { ProviderWebhookModule } from './webhooks/provider-webhook.controller.js
     OrderPageModule,
     AuthModule,
     AuditListModule,
+    AdminOrdersModule,
+    AdminFetchesModule,
   ],
   controllers: [HealthController],
   providers: [{ provide: APP_FILTER, useClass: ApiErrorFilter }],

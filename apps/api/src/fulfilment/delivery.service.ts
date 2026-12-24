@@ -1,4 +1,3 @@
-import { createHash, createHmac } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { UnrecoverableError } from 'bullmq';
 import {
@@ -9,16 +8,17 @@ import {
 } from '../channels/channel-adapter.js';
 import { ChannelAdapters } from '../channels/channels.module.js';
 import { Clock } from '../clock.js';
-import { orderPageConfig } from '../config.js';
 import { lockOrders, lockOrderUnits } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
+import type { Tx } from '../db/transaction.js';
 import type { Channel } from '../generated/prisma/client.js';
-import { announceFulfilled } from '../orders/fulfilled.js';
-import { refreshOrderStatus } from '../orders/order-status.js';
+import { reasonsOf, refreshOrderStatus } from '../orders/order-status.js';
 import { RetryLater } from '../outbox/handlers.js';
 import { OutboxService } from '../outbox/outbox.service.js';
+import { markDelivered, NO_LONGER_COUNTS_PATTERN } from './deliveries.js';
 import { orderOfUnit } from './late-purchase.service.js';
 import { type Mail, MailError, Mailer } from './mailer.js';
+import { OrderPageLinks } from './page-links.js';
 
 /**
  * `HELD`: the unit is on hold, cancelled, refunded or not issued yet, or the order's message was
@@ -34,9 +34,6 @@ const BUSY_RETRY_MS = 15_000;
 const GIVE_UP_AFTER_MS = 24 * 60 * 60_000;
 /** The mail service won't take this mail however often it is sent. 408 and 429 pass. */
 const REFUSED_FOR_GOOD = /^MAIL_HTTP_4(?!08|29)\d\d$/;
-
-/** What the database stores instead of the token. */
-export const hashPageToken = (token: string) => createHash('sha256').update(token).digest('hex');
 
 /** An email, or a message in the marketplace's chat if there is no address. */
 type Message =
@@ -63,7 +60,6 @@ interface Failure {
 @Injectable()
 export class DeliveryService {
   private readonly logger = new Logger(DeliveryService.name);
-  private readonly page = orderPageConfig();
 
   constructor(
     private readonly db: PrismaService,
@@ -71,6 +67,7 @@ export class DeliveryService {
     private readonly outbox: OutboxService,
     private readonly clock: Clock,
     private readonly adapters: ChannelAdapters,
+    private readonly links: OrderPageLinks,
   ) {}
 
   /**
@@ -110,23 +107,6 @@ export class DeliveryService {
       : message.adapter.messageBuyer(message.message);
   }
 
-  /**
-   * The order's page, which is the same every time. Only the hash of its token is saved, and the
-   * page is found by it from then on.
-   */
-  async createPageLink(orderId: string): Promise<string> {
-    const token = createHmac('sha256', this.page.secret).update(`v1:${orderId}`).digest('base64url');
-    // Joins the caller's transaction, which may hold a lock on the order.
-    await this.db.runInTransaction((tx) =>
-      tx.order.update({
-        where: { id: orderId },
-        data: { accessTokenHash: hashPageToken(token) },
-        select: { id: true },
-      }),
-    );
-    return `${this.page.url}/${token}`;
-  }
-
   /** Records that this worker is about to send, unless there is nothing to send. */
   private claim(unitId: string): Promise<Claim | Exclude<DeliveryResult, 'SENT'>> {
     return this.db.runInTransaction(async (tx) => {
@@ -142,16 +122,18 @@ export class DeliveryService {
         select: {
           channel: true,
           buyerEmail: true,
+          correctedEmail: true,
           buyerExternalId: true,
           externalOrderId: true,
           attentionReason: true,
         },
       });
-      const reasons = order.attentionReason?.split(',') ?? [];
+      const reasons = reasonsOf(order.attentionReason);
       if (reasons.includes('DELIVERY_FAILED')) return 'HELD';
       // The marketplace has already refused a message, or there was no one to send it to.
       const chat = reasons.includes('NO_BUYER_EMAIL') ? null : this.chatOf(order.channel);
-      const medium = order.buyerEmail ? 'EMAIL' : chat && order.buyerExternalId ? 'CHAT' : null;
+      const address = addressOf(order);
+      const medium = address ? 'EMAIL' : chat && order.buyerExternalId ? 'CHAT' : null;
       if (!medium) {
         await refreshOrderStatus(tx, orderId, { add: ['NO_BUYER_EMAIL'] });
         return 'NO_EMAIL';
@@ -177,12 +159,12 @@ export class DeliveryService {
         data: unitIds.map((id) => ({ unitId: id, medium, createdAt: now })),
         select: { id: true },
       });
-      const { externalOrderId, buyerEmail, buyerExternalId } = order;
-      const link = await this.createPageLink(orderId);
+      const { externalOrderId, buyerExternalId } = order;
+      const link = await this.links.create(orderId);
       const { subject, text } = readyMessage(externalOrderId, unitIds.length, link);
       const message: Message =
         medium === 'EMAIL'
-          ? { medium, mail: { to: buyerEmail!, subject, text } }
+          ? { medium, mail: { to: address!, subject, text } }
           : { medium, adapter: chat!, message: { externalOrderId, buyerId: buyerExternalId!, text } };
       return { orderId, unitIds, attemptIds: attempts.map(({ id }) => id), message };
     });
@@ -200,7 +182,6 @@ export class DeliveryService {
     { orderId, unitIds, attemptIds, message }: Claim,
     { code, isFinal }: Failure,
   ): Promise<'NO_BUYER_EMAIL' | 'DELIVERY_FAILED' | null> {
-    const address = message.medium === 'EMAIL' ? message.mail.to : null;
     return this.db.runInTransaction(async (tx) => {
       await lockOrders(tx, [orderId]);
       const units = await lockOrderUnits(tx, orderId);
@@ -210,23 +191,19 @@ export class DeliveryService {
       });
       // Taken over: the other worker decides.
       if (count === 0) return null;
-      const { buyerEmail } = await tx.order.findUniqueOrThrow({
-        where: { id: orderId },
-        select: { buyerEmail: true },
-      });
       const covered = new Set(unitIds);
       const isWaiting = units.some(
         (u) => covered.has(u.id) && u.status === 'ISSUED' && !u.deliveryHold,
       );
       // Held or cancelled meanwhile, or the address has changed: nothing to flag.
-      if (!isWaiting || buyerEmail !== address) return null;
+      if (!isWaiting || (await isOldAddress(tx, orderId, message))) return null;
       if (!isFinal) {
         // The first try for these units since their last message, at the address they have now.
         const [tries] = await tx.$queryRaw<[{ first: Date }]>`
           SELECT min("createdAt") AS first FROM "DeliveryAttempt"
           WHERE "unitId" = ANY(${unitIds}::uuid[]) AND status = 'FAILED'
             AND medium = ${message.medium}::"DeliveryMedium"
-            AND error IS DISTINCT FROM 'OLD_ADDRESS'
+            AND COALESCE(error, '') NOT LIKE ${NO_LONGER_COUNTS_PATTERN}
             AND "createdAt" > COALESCE((
               SELECT max("createdAt") FROM "DeliveryAttempt"
               WHERE "unitId" = ANY(${unitIds}::uuid[]) AND status = 'SENT'), '-infinity')`;
@@ -240,8 +217,11 @@ export class DeliveryService {
     });
   }
 
-  /** Saves that the message was sent. A unit held or refunded meanwhile isn't marked delivered. */
-  private complete({ orderId, unitIds, attemptIds }: Claim): Promise<void> {
+  /**
+   * Saves that the message was sent. A unit held or refunded meanwhile isn't marked delivered, and
+   * neither is any if the email went to an address that has changed: the new one gets its own.
+   */
+  private complete({ orderId, unitIds, attemptIds, message }: Claim): Promise<void> {
     return this.db.runInTransaction(async (tx) => {
       await lockOrders(tx, [orderId]);
       const units = await lockOrderUnits(tx, orderId);
@@ -251,23 +231,31 @@ export class DeliveryService {
         data: { status: 'SENT', sentAt: now, error: null },
       });
       const covered = new Set(unitIds);
-      const delivered = new Set(
-        units
-          .filter((u) => covered.has(u.id) && u.status === 'ISSUED' && !u.deliveryHold)
-          .map(({ id }) => id),
-      );
-      if (delivered.size === 0) return;
-      await tx.esimUnit.updateMany({
-        where: { id: { in: [...delivered] } },
-        data: { status: 'DELIVERED', deliveredAt: now },
-      });
-      await refreshOrderStatus(tx, orderId);
-      await announceFulfilled(tx, this.outbox, orderId);
+      const delivered = units
+        .filter((u) => covered.has(u.id) && u.status === 'ISSUED' && !u.deliveryHold)
+        .map(({ id }) => id);
+      const isMisdirected =
+        message.medium === 'EMAIL' && (await isOldAddress(tx, orderId, message));
+      if (delivered.length === 0 || isMisdirected) return;
+      await markDelivered(tx, this.outbox, { orderId, unitIds: delivered, now });
     });
   }
 }
 
 const NAMES = { EMAIL: 'email', CHAT: 'chat message' } as const;
+
+/** The one that staff gave counts. */
+const addressOf = (order: { buyerEmail: string | null; correctedEmail: string | null }) =>
+  order.correctedEmail ?? order.buyerEmail;
+
+/** Whether the order has got another address since this message was made. */
+async function isOldAddress(tx: Tx, orderId: string, message: Message): Promise<boolean> {
+  const order = await tx.order.findUniqueOrThrow({
+    where: { id: orderId },
+    select: { buyerEmail: true, correctedEmail: true },
+  });
+  return addressOf(order) !== (message.medium === 'EMAIL' ? message.mail.to : null);
+}
 
 const hasChat = (adapter: ChannelAdapter): adapter is ChannelAdapter & ChatAdapter =>
   adapter.messageBuyer !== undefined;

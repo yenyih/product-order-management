@@ -11,7 +11,7 @@ import { HttpAdapterHost } from '@nestjs/core';
 import { PrismaService } from '../db/prisma.service.js';
 import type { UnitStatus } from '../generated/prisma/client.js';
 import { ApiError } from '../http/api-error.js';
-import { hashPageToken } from './delivery.service.js';
+import { hashPageToken } from './page-links.js';
 
 /** 32 bytes as base64url. */
 const TOKEN = /^[\w-]{43}$/;

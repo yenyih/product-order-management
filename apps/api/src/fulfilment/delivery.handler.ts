@@ -43,7 +43,7 @@ const undelivered = (idleSince: Date) => Prisma.sql`
   JOIN "OrderItem" i ON i.id = u."orderItemId" JOIN "Order" o ON o.id = i."orderId"
   CROSS JOIN LATERAL string_to_array(COALESCE(o."attentionReason", ''), ',') AS reasons
   WHERE u.status = 'ISSUED' AND NOT u."deliveryHold" AND 'DELIVERY_FAILED' <> ALL(reasons)
-    AND (o."buyerEmail" IS NOT NULL
+    AND (COALESCE(o."correctedEmail", o."buyerEmail") IS NOT NULL
       OR (o."buyerExternalId" IS NOT NULL AND 'NO_BUYER_EMAIL' <> ALL(reasons)))
     AND u."updatedAt" < ${idleSince}::timestamptz
     AND NOT EXISTS (

@@ -2,5 +2,6 @@
 export * from './money.js';
 export * from './pricing.js';
 export * from './grouping.js';
+export * from './provider-catalogue.js';
 export * from './limits.js';
 export * from './presets.js';

@@ -1,7 +1,7 @@
 import { Logger, type OnModuleDestroy } from '@nestjs/common';
 import { PrismaPg } from '@prisma/adapter-pg';
 import pg from 'pg';
-import { loadConfig } from '../config.js';
+import { databaseUrl } from '../config.js';
 import { PrismaClient } from '../generated/prisma/client.js';
 import { type Tx, runInTransaction } from './transaction.js';
 
@@ -16,7 +16,7 @@ export class PrismaService extends PrismaClient implements OnModuleDestroy {
 
   constructor({ statementTimeoutMs }: DbOptions) {
     const pool = new pg.Pool({
-      connectionString: loadConfig().databaseUrl,
+      connectionString: databaseUrl(),
       connectionTimeoutMillis: 2000,
       // Session settings are part of the connection, so every pooled connection has them.
       statement_timeout: statementTimeoutMs,

@@ -15,9 +15,14 @@ function port(): number {
   return number;
 }
 
+/** Alone, for the seed, which needs nothing else. */
+export function databaseUrl(): string {
+  return required('DATABASE_URL');
+}
+
 export function loadConfig() {
   return {
-    databaseUrl: required('DATABASE_URL'),
+    databaseUrl: databaseUrl(),
     valkeyUrl: required('VALKEY_URL'),
     port: port(),
   };

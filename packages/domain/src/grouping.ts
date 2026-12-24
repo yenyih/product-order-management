@@ -42,27 +42,34 @@ const DESTINATIONS: Record<string, Destination> = {
   VN: 'VN',
 };
 
+export const DESTINATION_COUNTRY_CODES = Object.fromEntries(
+  Object.entries(DESTINATIONS).map(([codes, destination]) => [destination, codes.split(',')]),
+) as Record<Destination, string[]>;
+
 export function dayText(days: number): string {
   return days === 1 ? '1 Day' : `${days} Days`;
 }
 
-type Fields = Record<string, unknown>;
+export type Fields = Record<string, unknown>;
 
-const isFields = (value: unknown): value is Fields => typeof value === 'object' && value !== null;
-const isText = (value: unknown): value is string => typeof value === 'string' && value !== '';
-const isCount = (value: unknown): value is number => Number.isInteger(value) && Number(value) > 0;
+export const isFields = (value: unknown): value is Fields =>
+  typeof value === 'object' && value !== null;
+export const isText = (value: unknown): value is string => typeof value === 'string' && value !== '';
+export const isCount = (value: unknown): value is number =>
+  Number.isInteger(value) && Number(value) > 0;
+
+/** The rows of a product list response (POST /eSIMApi/v2/products/list). */
+export function catalogueRows(json: unknown): unknown[] {
+  const list = isFields(json) && isFields(json.data) ? json.data.list : undefined;
+  if (!Array.isArray(list)) throw new Error('Catalogue has no data.list array');
+  return list;
+}
 
 /** Reads the provider's product list response (POST /eSIMApi/v2/products/list). */
 export function parseCatalogue(json: unknown): CatalogueProduct[] {
-  const list = isFields(json) && isFields(json.data) ? json.data.list : undefined;
-  if (!Array.isArray(list)) throw new Error('Catalogue has no data.list array');
-
   const seen = new Set<string>();
-  return list.map((item: unknown, index) => {
-    if (!isFields(item) || !isText(item.productCode)) {
-      throw new Error(`Catalogue item ${index} has no productCode`);
-    }
-    const product = parseProduct(item, item.productCode);
+  return catalogueRows(json).map((item: unknown, index) => {
+    const product = parseProductRow(item, index);
     if (seen.has(product.productCode)) {
       throw new Error(`Product ${product.productCode}: duplicate productCode`);
     }
@@ -71,7 +78,12 @@ export function parseCatalogue(json: unknown): CatalogueProduct[] {
   });
 }
 
-function parseProduct(item: Fields, productCode: string): CatalogueProduct {
+/** Reads one row of the provider's list. `index` names a row that has no code. */
+export function parseProductRow(item: unknown, index: number): CatalogueProduct {
+  if (!isFields(item) || !isText(item.productCode)) {
+    throw new Error(`Catalogue item ${index} has no productCode`);
+  }
+  const { productCode } = item;
   const fail = (problem: string): never => {
     throw new Error(`Product ${productCode}: ${problem}`);
   };

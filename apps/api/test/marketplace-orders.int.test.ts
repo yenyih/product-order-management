@@ -928,6 +928,42 @@ describe.each(KITS)('$channel', (kit) => {
       expect(await sweep()).toBe(0);
     });
 
+    it('is brought back by what the units say, whatever flags the order has', async () => {
+      const { orderId } = await delivered();
+      await db.order.updateMany({
+        data: { status: 'NEEDS_ATTENTION', attentionReason: 'SURPLUS_ESIM' },
+      });
+      const { id: itemId } = await db.orderItem.create({
+        data: {
+          orderId,
+          externalLineId: 'cancelled',
+          sku,
+          productId: (await db.orderItem.findFirstOrThrow()).productId,
+          titleSnapshot: 'Cancelled after it was bought',
+          unitPriceMyr: '10',
+          quantity: 1,
+          cancelledAt: new Date(),
+        },
+      });
+      await db.esimUnit.create({
+        data: { orderItemId: itemId, unitIndex: 1, status: 'ISSUED', deliveryHold: true },
+      });
+      shift = 11 * MINUTE;
+      expect(await sweep()).toBe(1);
+    });
+
+    it.each([
+      ['a unit is still to be delivered', () => db.esimUnit.updateMany({ data: { status: 'ISSUED' } })],
+      ['nothing was delivered', () => db.esimUnit.updateMany({ data: { status: 'REFUNDED' } })],
+      ['an item lacks units', () => db.orderItem.updateMany({ data: { quantity: 2 } })],
+      ['the order was cancelled', () => db.order.updateMany({ data: { cancelledAt: new Date() } })],
+    ])('is not brought back when %s', async (_, change) => {
+      await delivered();
+      await change();
+      shift = 11 * MINUTE;
+      expect(await sweep()).toBe(0);
+    });
+
     it('is tried for 24 hours, then left to staff', async () => {
       const { orderId } = await delivered();
       const confirm = confirmation().mockRejectedValue(new Error('HTTP 500'));
@@ -1259,9 +1295,13 @@ describe('Shopee orders', () => {
     expect(cancelledLineIds).toEqual([expect.stringMatching(/-1$/)]);
   });
 
-  it('waits while the cancellation of an item is open', async () => {
-    const id = await create({ items: [{ sku, extra: { cancel_requested_qty: 1 } }] });
-    expect((await fetchOrder(id)).paymentState).toBe('UNPAID');
+  it.each([
+    ['IN_CANCEL', 'UNPAID'],
+    // The request may be long settled: only the status says whether one is open.
+    ['READY_TO_SHIP', 'PAID'],
+  ])('reads a requested cancellation in status %s as %s', async (state, expected) => {
+    const id = await create({ state, items: [{ sku, extra: { cancel_requested_qty: 1 } }] });
+    expect((await fetchOrder(id)).paymentState).toBe(expected);
   });
 
   it.each<[string, boolean, object]>([

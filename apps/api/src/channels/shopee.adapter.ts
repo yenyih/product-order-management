@@ -128,7 +128,6 @@ const itemSchema = z.object({
   model_quantity_purchased: z.int().positive(),
   // A seller can cancel a part of an order (`can_partial_cancel_order`), down to single units.
   cancelled_qty: z.int().nonnegative().nullish(),
-  cancel_requested_qty: z.int().nonnegative().nullish(),
   model_original_price: amount,
   model_discounted_price: amount,
   promotion_type: z.string().nullish(),
@@ -483,8 +482,9 @@ export class ShopeeAdapter implements ChannelAdapter {
     }
     if (state !== 'PAID') return state;
     if (item_list.every((item) => openQuantityOf(item) === 0)) return 'CANCELLED';
-    // As for IN_CANCEL: the request may end either way.
-    if (item_list.some((item) => item.cancel_requested_qty)) return 'UNPAID';
+    // UNCONFIRMED: whether an item's cancel_requested_qty goes back to 0 once the request is
+    // refused. So it doesn't count here, or a paid order might never be bought. While a request is
+    // open, the status is IN_CANCEL, which was handled above.
     // pay_time "is NULL when order is not paid yet": cash on delivery ships before it is paid.
     return pay_time ? 'PAID' : 'UNPAID';
   }

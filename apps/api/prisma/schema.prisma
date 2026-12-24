@@ -287,8 +287,8 @@ enum DeliveryStatus {
 
 /// Prices, titles, costs and the exchange rate are copied at order time, so later changes never
 /// rewrite history.
-/// Partial indexes: (id) while status is NEEDS_ATTENTION, and while a delivered marketplace order
-/// isn't confirmed.
+/// Partial indexes: (id) while status is NEEDS_ATTENTION, and while a marketplace order is neither
+/// confirmed nor cancelled.
 model Order {
   id                 String      @id @default(dbgenerated("uuid_v7()")) @db.Uuid
   channel            Channel

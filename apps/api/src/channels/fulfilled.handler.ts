@@ -4,6 +4,7 @@ import { Clock } from '../clock.js';
 import { lockOrders } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import { Prisma } from '../generated/prisma/client.js';
+import { isFulfilled } from '../orders/fulfilled.js';
 import { refreshOrderStatus } from '../orders/order-status.js';
 import { OutboxHandlers } from '../outbox/handlers.js';
 import { hasNewerEvent } from '../outbox/newer-event.js';
@@ -97,10 +98,11 @@ export class FulfilledHandler implements OnModuleInit {
   }
 }
 
-/** An order flagged for staff isn't DELIVERED. That leaves out those that were given up. */
+/** Marketplace orders whose buyer has everything, except those that were given up. */
 const unconfirmedOrders = (lastEventBefore: Date) => Prisma.sql`
   SELECT o.id::text AS "entityId" FROM "Order" o
-  WHERE o.status = 'DELIVERED' AND o.channel <> 'WEBSITE' AND o."channelConfirmedAt" IS NULL
+  WHERE o.channel <> 'WEBSITE' AND o."channelConfirmedAt" IS NULL AND ${isFulfilled}
+    AND 'CONFIRM_FAILED' <> ALL(string_to_array(COALESCE(o."attentionReason", ''), ','))
     AND NOT EXISTS (
       SELECT 1 FROM "OutboxEvent" recent
       WHERE recent."entityId" = o.id::text AND recent.type = 'order.fulfilled'

@@ -13,6 +13,7 @@ import { orderPageConfig } from '../config.js';
 import { lockOrders, lockOrderUnits } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Channel } from '../generated/prisma/client.js';
+import { announceFulfilled } from '../orders/fulfilled.js';
 import { refreshOrderStatus } from '../orders/order-status.js';
 import { RetryLater } from '../outbox/handlers.js';
 import { OutboxService } from '../outbox/outbox.service.js';
@@ -261,20 +262,7 @@ export class DeliveryService {
         data: { status: 'DELIVERED', deliveredAt: now },
       });
       await refreshOrderStatus(tx, orderId);
-      // Only true once: there is nothing left to deliver afterwards.
-      const isFulfilled = units.every(
-        ({ id, status }) =>
-          delivered.has(id) || ['DELIVERED', 'CANCELLED', 'REFUNDED'].includes(status),
-      );
-      if (!isFulfilled) return;
-      // An item with an unknown SKU has no units until staff add them.
-      const [{ lacking }] = await tx.$queryRaw<[{ lacking: boolean }]>`
-        SELECT EXISTS (
-          SELECT 1 FROM "OrderItem" i
-          WHERE i."orderId" = ${orderId}::uuid AND i."cancelledAt" IS NULL
-            AND i.quantity > (SELECT count(*) FROM "EsimUnit" u WHERE u."orderItemId" = i.id)
-        ) AS lacking`;
-      if (!lacking) await this.outbox.add(tx, [{ type: 'order.fulfilled', entityId: orderId }]);
+      await announceFulfilled(tx, this.outbox, orderId);
     });
   }
 }

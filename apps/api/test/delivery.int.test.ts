@@ -570,6 +570,40 @@ it('shows a cancelled item without eSIMs as cancelled, and does not wait for it'
   ]);
 });
 
+describe('order.fulfilled', () => {
+  it.each(['ISSUED', 'PURCHASING', 'FAILED'] as const)(
+    'does not wait for a held unit of a cancelled item that is %s',
+    async (status) => {
+      const order = await sold();
+      const item = await db.orderItem.create({
+        data: {
+          orderId: order.id,
+          externalLineId: '2',
+          sku: 'TEST-SKU',
+          productId: order.item.productId,
+          titleSnapshot: 'Cancelled after it was bought',
+          unitPriceMyr: '10',
+          quantity: 1,
+          cancelledAt: new Date(),
+        },
+      });
+      await db.esimUnit.create({
+        data: { orderItemId: item.id, unitIndex: 1, status, deliveryHold: true },
+      });
+      await delivery.deliver(order.unitId);
+      expect(await events('order.fulfilled')).toEqual([order.id]);
+    },
+  );
+
+  it('is added once, also when a unit has to be delivered again', async () => {
+    const order = await sold();
+    await delivery.deliver(order.unitId);
+    await setUnit(order.unitId, { status: 'ISSUED' });
+    await delivery.deliver(order.unitId);
+    expect(await events('order.fulfilled')).toEqual([order.id]);
+  });
+});
+
 describe('blank buyer details', () => {
   it.each(['SHOPEE', 'LAZADA', 'WEBSITE'] as const)('of a %s order are stored as null', async (channel) => {
     const listing = await createListing(db, { channel });

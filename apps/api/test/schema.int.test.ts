@@ -450,7 +450,7 @@ describe('indexes', () => {
         "ListingVariation_listingId_unsynced_idx ("listingId") ("pushStatus" <> 'SYNCED'::"PushStatus")",
         "MarketplaceFetch_requestedAt_pending_idx ("requestedAt") (status = 'PENDING'::"FetchStatus")",
         "Order_id_needs_attention_idx (id) (status = 'NEEDS_ATTENTION'::"OrderStatus")",
-        "Order_id_unconfirmed_idx (id) ((status = 'DELIVERED'::"OrderStatus") AND (channel <> 'WEBSITE'::"Channel") AND ("channelConfirmedAt" IS NULL))",
+        "Order_id_unconfirmed_idx (id) ((channel <> 'WEBSITE'::"Channel") AND ("channelConfirmedAt" IS NULL) AND ("cancelledAt" IS NULL))",
         "OutboxEvent_createdAt_unpublished_idx ("createdAt") ("publishedAt" IS NULL)",
         "RefundLine_id_credit_pending_idx (id) ("creditStatus" = 'PENDING'::"CreditStatus")",
         "RefundLine_unitId_active_key ("unitId") active",

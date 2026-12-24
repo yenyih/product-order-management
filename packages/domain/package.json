@@ -6,6 +6,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./signature": {
+      "types": "./dist/signature.d.ts",
+      "default": "./dist/signature.js"
     }
   },
   "files": ["dist"],
@@ -13,10 +17,13 @@
     "dev": "tsc -p tsconfig.json --watch --preserveWatchOutput",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test:unit": "vitest run --passWithNoTests"
+    "test:unit": "vitest run"
   },
   "devDependencies": {
     "vite": "8.4.5",
     "vitest": "5.1.2"
+  },
+  "dependencies": {
+    "decimal.js": "10.6.0"
   }
 }

@@ -11,6 +11,7 @@ import {
   settlementInputOf,
   unresolvedOf,
 } from './finance-rules.js';
+import { postedBy, settledOrderOf } from './settlement-rules.js';
 
 const amountOf = (value: DecimalLike | null): Decimal | null => value && money(value);
 
@@ -48,7 +49,7 @@ export class FinanceService {
 async function readOrders(tx: Tx, orderIds: string[]): Promise<PricedOrder[]> {
   const orders = await tx.order.findMany({
     where: { id: { in: orderIds }, paidAt: { not: null } },
-    select: { id: true, channel: true, usdMyrRate: true, cancelledAt: true },
+    select: { id: true, channel: true, usdMyrRate: true, orderedAt: true, cancelledAt: true },
   });
   if (orders.length === 0) return [];
   const orderId = { in: orders.map(({ id }) => id) };
@@ -107,7 +108,7 @@ async function readOrders(tx: Tx, orderIds: string[]): Promise<PricedOrder[]> {
   });
   const settlements = await tx.orderSettlement.findMany({
     where: { orderId },
-    select: { orderId: true, readAt: true, nextReadAt: true, isFinal: true, isStale: true },
+    select: { orderId: true, readAt: true, nextReadAt: true, isFinal: true, refundedAt: true },
   });
   const entries = await tx.settlementEntry.findMany({
     where: { orderId },
@@ -124,7 +125,8 @@ async function readOrders(tx: Tx, orderIds: string[]): Promise<PricedOrder[]> {
   const factsOf = groupBy(facts, (fact) => fact.orderId);
   const entriesOf = groupBy(entries, (entry) => entry.orderId);
   const settlementOf = new Map(settlements.map((each) => [each.orderId, each]));
-  return orders.map(({ id, channel, usdMyrRate, cancelledAt }) => {
+  return orders.map((order) => {
+    const { id, channel, usdMyrRate, cancelledAt } = order;
     const feePct = feeOf.get(channel);
     if (!feePct) throw new Error(`No settings for the channel ${channel}`);
     const settlement = settlementOf.get(id);
@@ -161,6 +163,9 @@ async function readOrders(tx: Tx, orderIds: string[]): Promise<PricedOrder[]> {
       settlement: settlement
         ? {
             ...settlement,
+            postedBy: postedBy(
+              settledOrderOf({ ...order, items: itemsOf(id) }, settlement.refundedAt),
+            ),
             entries: entriesOf(id).map((entry) => ({
               orderItemId: entry.orderItemId,
               amountMyr: money(entry.amountMyr),

@@ -5,7 +5,7 @@ import { Clock } from '../clock.js';
 import { lockOrderPurchases, lockOrderUnits } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
-import { startSettlement } from '../finance/order-settlement.js';
+import { noteCancellation, startSettlement } from '../finance/order-settlement.js';
 import { forgetFailedTries } from '../fulfilment/deliveries.js';
 import { hasDelay } from '../fulfilment/purchase-attention.js';
 import type { Order, UnitStatus } from '../generated/prisma/client.js';
@@ -92,7 +92,7 @@ export class OrderIntakeService {
       const cancelled =
         created || stored.cancelledAt || order.paymentState === 'CANCELLED'
           ? null
-          : await cancelLines(tx, orderId, order.cancelledLineIds ?? []);
+          : await cancelLines(tx, this.clock, orderId, order.cancelledLineIds ?? []);
       const isOld = !created && isStale(stored, order);
       if (isOld && !cancelled) return { orderId, created };
 
@@ -168,12 +168,13 @@ export class OrderIntakeService {
         else purchaseIds = await insertPurchases(tx, orderId, order);
       } else if (order.paymentState === 'CANCELLED' && !stored.cancelledAt) {
         moved = true;
-        await tx.order.update({ where: { id: orderId }, data: { cancelledAt: new Date() } });
+        const now = await this.clock.now(tx);
+        await tx.order.update({ where: { id: orderId }, data: { cancelledAt: now } });
+        await noteCancellation(tx, orderId, now);
         const { sentUnitIds } = await cancelUnits(tx, orderId);
         await openRefund(sentUnitIds);
         // Every unit is cancelled or on hold now, so none is left to deliver.
         settled.push('NO_BUYER_EMAIL', 'DELIVERY_FAILED');
-        const now = await this.clock.now(tx);
         if (!(await hasDelay(tx, orderId, now))) settled.push('PURCHASE_DELAYED');
       }
 
@@ -375,6 +376,7 @@ async function cancelUnits(
  */
 async function cancelLines(
   tx: Tx,
+  clock: Clock,
   orderId: string,
   externalLineIds: string[],
 ): Promise<{ sentUnitIds: string[]; hasUnknownSku: boolean } | null> {
@@ -386,7 +388,9 @@ async function cancelLines(
   if (items.length === 0) return null;
   const ids = items.map(({ id }) => id);
   const { sentUnitIds } = await cancelUnits(tx, orderId, new Set(ids));
-  await tx.orderItem.updateMany({ where: { id: { in: ids } }, data: { cancelledAt: new Date() } });
+  const now = await clock.now(tx);
+  await tx.orderItem.updateMany({ where: { id: { in: ids } }, data: { cancelledAt: now } });
+  await noteCancellation(tx, orderId, now);
   const [{ hasUnknownSku }] = await tx.$queryRaw<[{ hasUnknownSku: boolean }]>`
     UPDATE "Order" o SET "grossMyr" = left_over.gross, "updatedAt" = now()
     FROM (

@@ -7,7 +7,6 @@ import type { ChannelAdapter, Marketplace } from '../src/channels/channel-adapte
 import { ChannelAdapters } from '../src/channels/channels.module.js';
 import { Clock } from '../src/clock.js';
 import type { PrismaService } from '../src/db/prisma.service.js';
-import { FinanceService } from '../src/finance/finance.service.js';
 import { SettlementService } from '../src/finance/settlement.service.js';
 import { OrderIntakeService } from '../src/orders/order-intake.service.js';
 import { RetryLater } from '../src/outbox/handlers.js';
@@ -97,6 +96,9 @@ async function completed(options: Parameters<typeof sell>[0] = {}) {
   const order = await sell(options);
   await complete(order);
   await worker.runAllJobs();
+  // Lazada's figure has to stay the same for a day.
+  if (order.channel === 'LAZADA') await wait(DAY);
+  expect(await profitOf(order)).toMatchObject({ state: 'FINAL' });
   return order;
 }
 
@@ -126,6 +128,23 @@ async function hear({ id: orderId, channel }: Sold, refundId: string) {
   await db.outboxEvent.deleteMany({ where: { type: 'refund.changed' } });
 }
 
+/** The marketplace cancels the whole order. */
+async function cancel({ channel, externalOrderId }: Sold) {
+  const received = await adapterOf(channel).fetchOrder(externalOrderId);
+  await intake().upsert({ ...received, paymentState: 'CANCELLED' });
+}
+/** Staff settle the refund that we opened for the cancelled eSIM, and record what it brought back. */
+async function settleCancelled({ id: orderId }: Sold, credit: string) {
+  const { id, lines } = await db.refund.findFirstOrThrow({ where: { orderId }, include: { lines: true } });
+  const refunds = worker.app.get(RefundService);
+  const usageCheckedAt = await worker.app.get(Clock).now(db);
+  await db.refundLine.updateMany({ where: { refundId: id }, data: { usageCheckedAt } });
+  const amounts = lines.map(({ unitId }) => ({ unitId: unitId!, buyerRefundMyr: '17.28' }));
+  await refunds.approve(id, amounts, staffId, { usageUnknown: true });
+  await refunds.recordCredit(lines[0]!.id, credit, staffId);
+  await db.outboxEvent.deleteMany({ where: { type: 'refund.changed' } });
+}
+
 const settlementOf = ({ id }: Sold) =>
   db.orderSettlement.findUniqueOrThrow({ where: { orderId: id } });
 const entriesOf = async ({ id }: Sold) =>
@@ -138,7 +157,12 @@ async function profitOf({ id }: Sold) {
     where: { orderId: id },
     orderBy: { orderItem: { externalLineId: 'asc' } },
   });
-  return { earned: row!.earnedMyr.toFixed(2), state: row!.state, open: row!.openReasons };
+  return {
+    earned: row!.earnedMyr.toFixed(2),
+    profit: row!.profitMyr.toFixed(2),
+    state: row!.state,
+    open: row!.openReasons,
+  };
 }
 const FINANCE_CALLS = /get_escrow_detail|finance\/transaction/;
 const reads = async () => {
@@ -181,7 +205,7 @@ describe('reading what a marketplace pays', () => {
     const order = await sell({ channel });
     await worker.runAllJobs();
     expect(await reads()).toBe(1);
-    expect(await profitOf(order)).toEqual({
+    expect(await profitOf(order)).toMatchObject({
       earned: '15.55',
       state: 'ESTIMATED',
       open: ['SETTLEMENT_NOT_FINAL'],
@@ -193,7 +217,7 @@ describe('reading what a marketplace pays', () => {
     await complete(order);
     expect(await wait(HOUR)).toBe(1);
     expect(await reads()).toBe(2);
-    expect(await profitOf(order)).toEqual({ earned: '15.55', state: 'FINAL', open: [] });
+    expect(await profitOf(order)).toMatchObject({ earned: '15.55', state: 'FINAL', open: [] });
     expect(await settlementOf(order)).toMatchObject({ isFinal: true, nextReadAt: null });
     expect(await wait(3 * DAY)).toBe(0);
     expect(await reads()).toBe(2);
@@ -289,63 +313,103 @@ describe('reading what a marketplace pays', () => {
 });
 
 describe('a refund', () => {
-  it.each(['SHOPEE', 'LAZADA'] as const)('of %s that is paid after the final figure is read at once', async (channel) => {
+  /** How long the next read is away, in days. */
+  const daysLeft = async (order: Sold) => {
+    const { nextReadAt } = await settlementOf(order);
+    return nextReadAt && (nextReadAt.getTime() - Date.now() - shift) / DAY;
+  };
+
+  it.each(['SHOPEE', 'LAZADA'] as const)('of %s that is paid after the final figure is read 14 days later', async (channel) => {
     const order = await completed({ channel });
-    expect(await profitOf(order)).toMatchObject({ state: 'FINAL', earned: '15.55' });
+    const before = await reads();
     await payBack(order, '10.00');
-    await worker.app.get(FinanceService).recompute([order.id]);
-    expect(await profitOf(order)).toEqual({
-      earned: '5.55',
-      state: 'ESTIMATED',
-      open: ['SETTLEMENT_STALE'],
-    });
     await worker.runAllJobs();
-    expect(await reads()).toBe(2);
+    const open = { earned: '5.55', state: 'ESTIMATED', open: ['SETTLEMENT_STALE'] };
+    expect(await profitOf(order)).toMatchObject(open);
+    expect(await daysLeft(order)).toBeCloseTo(14, 2);
+    await wait(13 * DAY);
+    expect(await reads()).toBe(before);
+    expect(await profitOf(order)).toMatchObject(open);
+    expect(await wait(DAY)).toBe(1);
+    if (channel === 'LAZADA') {
+      // The figure is new, so it has to stay the same for a day.
+      expect(await profitOf(order)).toMatchObject({ open: ['SETTLEMENT_NOT_FINAL'] });
+      expect(await wait(DAY)).toBe(1);
+    }
     // The marketplace's own figure now, not the estimate.
-    expect(await profitOf(order)).toEqual({ earned: '5.55', state: 'FINAL', open: [] });
-    expect(await settlementOf(order)).toMatchObject({ isStale: false, nextReadAt: null });
+    expect(await profitOf(order)).toMatchObject({ earned: '5.55', state: 'FINAL', open: [] });
+    expect(await settlementOf(order)).toMatchObject({ isFinal: true, nextReadAt: null });
   });
 
   it('is found by the sweep if its job is lost', async () => {
     const order = await completed();
     await payBack(order);
     await db.outboxEvent.deleteMany();
-    expect(await wait(0)).toBe(1);
+    expect(await wait(14 * DAY)).toBe(1);
     expect(await profitOf(order)).toMatchObject({ state: 'FINAL', earned: '-1.73' });
   });
 
-  it('that the marketplace posts late keeps the order open until then', async () => {
-    const order = await completed();
+  it('is not taken for posted because another one was', async () => {
+    const order = await completed({ quantity: 3 });
+    expect(await profitOf(order)).toMatchObject({ earned: '46.66' });
+    const units = await db.esimUnit.findMany({ orderBy: { unitIndex: 'asc' } });
+    const payBackUnit = async (index: number) => {
+      const id = await payBack(order);
+      const refund = await db.refund.findFirstOrThrow({ where: { externalRefundId: id } });
+      await worker.app.get(RefundService).confirmUnits(refund.id, [units[index]!.id], staffId);
+      await hear(order, id);
+      await worker.runAllJobs();
+    };
+    const amount = (value: string) => control(order, 'settlement', { amount: value });
+    await amount('46.66');
+    await payBackUnit(0);
+    await wait(DAY);
+    // Only the first is in the figure after the second was paid.
+    await amount('29.38');
+    await payBackUnit(1);
+    await wait(DAY);
+    expect(await profitOf(order)).toMatchObject({ state: 'ESTIMATED', open: ['SETTLEMENT_STALE'] });
+    // 14 days after the first one.
+    await wait(12 * DAY);
+    expect(await profitOf(order)).toMatchObject({ state: 'ESTIMATED' });
+    await amount('12.10');
+    await wait(DAY);
+    expect(await profitOf(order)).toMatchObject({ earned: '12.10', state: 'FINAL' });
+  });
+
+  it.each(['0.00', '15.40'])('is not taken for posted because a figure of %s was completed', async (first) => {
+    const order = await sell();
+    await control(order, 'settlement', { amount: first });
+    await worker.runAllJobs();
+    await payBack(order);
+    await control(order, 'settlement', { amount: '15.55' });
+    await complete(order);
+    await worker.runAllJobs();
+    await wait(DAY);
+    // 15.55 without the refund would be +4.03.
+    expect(await profitOf(order)).toMatchObject({ profit: '-13.25', state: 'ESTIMATED' });
+    await control(order, 'settlement', { amount: '-1.73' });
+    await wait(13 * DAY);
+    expect(await profitOf(order)).toMatchObject({ profit: '-13.25', state: 'FINAL' });
+  });
+
+  it('from before the first read keeps the first figure from being final', async () => {
+    const order = await sell();
+    await complete(order);
     await control(order, 'settlement', { postsRefunds: false });
     await payBack(order);
     await worker.runAllJobs();
-    const open = { earned: '-1.73', state: 'ESTIMATED', open: ['SETTLEMENT_STALE'] };
-    expect(await profitOf(order)).toEqual(open);
-    expect(await wait(DAY)).toBe(1);
-    expect(await wait(DAY)).toBe(1);
-    expect(await profitOf(order)).toEqual(open);
+    await wait(DAY);
+    expect(await reads()).toBe(0);
+    expect(await profitOf(order)).toMatchObject({ profit: '-13.25', state: 'ESTIMATED' });
     await control(order, 'settlement', { postsRefunds: true });
-    await wait(DAY);
-    expect(await reads()).toBe(5);
-    expect(await profitOf(order)).toMatchObject({ earned: '-1.73', state: 'FINAL' });
-  });
-
-  it('that never changes the figure is accepted after 14 days', async () => {
-    const order = await completed();
-    await control(order, 'settlement', { amount: '15.55' });
-    await payBack(order);
-    await worker.runAllJobs();
     await wait(13 * DAY);
-    expect(await profitOf(order)).toMatchObject({ earned: '-1.73', state: 'ESTIMATED' });
-    await wait(DAY);
-    expect(await profitOf(order)).toMatchObject({ earned: '15.55', state: 'FINAL' });
-    expect(await wait(DAY)).toBe(0);
+    expect(await profitOf(order)).toMatchObject({ profit: '-13.25', state: 'FINAL' });
   });
 
-  it('during a read makes what it brings stale', async () => {
+  it('during a read is not in what it brings, and the next read is 14 days after it', async () => {
     const order = await sell();
     await worker.runAllJobs();
-    await complete(order);
     shift = DAY;
     const reply = gate();
     const read = onRead().mockImplementationOnce(async () => {
@@ -359,17 +423,31 @@ describe('a refund', () => {
     await payBack(order);
     reply.open();
     await running;
-    await worker.app.get(FinanceService).recompute([order.id]);
-    expect(await profitOf(order)).toMatchObject({ earned: '-1.73', open: ['SETTLEMENT_STALE'] });
-    shift += 1000;
-    read.mockResolvedValueOnce(figure(order, { [order.externalOrderId]: '15.00' }));
     await worker.runAllJobs();
-    expect(await profitOf(order)).toMatchObject({ open: ['SETTLEMENT_STALE'] });
-    await wait(DAY);
-    expect(await profitOf(order)).toEqual({ earned: '-1.73', state: 'FINAL', open: [] });
+    expect(await entriesOf(order)).toEqual(['15.00']);
+    expect(await profitOf(order)).toMatchObject({ earned: '-1.73', open: ['SETTLEMENT_STALE'] });
+    expect(await daysLeft(order)).toBeCloseTo(14, 2);
+    expect(read).toHaveBeenCalledTimes(1);
   });
 
-  it('that grows makes the figure stale again', async () => {
+  it('during a read that fails does not bring the next one forward', async () => {
+    const order = await sell();
+    const reply = gate();
+    const read = onRead().mockImplementationOnce(async () => {
+      await reply.opened;
+      throw new Error('mock outage');
+    });
+    const running = worker.app.get(SettlementService).readIfDue(order.id);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    shift += 1000;
+    await payBack(order);
+    reply.open();
+    // Nothing for the job to wait for.
+    expect(await running).toBeNull();
+    expect(await daysLeft(order)).toBeCloseTo(14, 2);
+  });
+
+  it('that grows starts the 14 days again', async () => {
     const order = await completed({ quantity: 3 });
     const id = await payBack(order, '17.28');
     const [unit] = await db.esimUnit.findMany({ orderBy: { unitIndex: 'asc' } });
@@ -377,17 +455,19 @@ describe('a refund', () => {
     await worker.app.get(RefundService).confirmUnits(refundId, [unit!.id], staffId);
     await hear(order, id);
     await worker.runAllJobs();
+    await wait(14 * DAY);
     expect(await profitOf(order)).toMatchObject({ state: 'FINAL', earned: '29.38' });
     const { refundedAt } = await settlementOf(order);
     // The same report again changes nothing.
     await hear(order, id);
-    expect(await settlementOf(order)).toMatchObject({ refundedAt, isStale: false, nextReadAt: null });
-    shift = 1000;
+    expect(await settlementOf(order)).toMatchObject({ refundedAt, isFinal: true, nextReadAt: null });
+    shift += 1000;
     const report = await adapterOf('SHOPEE').fetchRefund(id);
     const line = { ...report.lines[0]!, quantity: 2, amountMyr: money('34.56') };
     const now = new Date(Date.now() + shift);
     await worker.app.get(RefundService).applyMarketplace('SHOPEE', { ...report, lines: [line] }, now);
-    expect(await settlementOf(order)).toMatchObject({ isStale: true, nextReadAt: expect.any(Date) });
+    expect(await settlementOf(order)).toMatchObject({ isFinal: false });
+    expect(await daysLeft(order)).toBeCloseTo(14, 2);
   });
 
   it('that pays nothing leaves the figure as it is', async () => {
@@ -396,6 +476,162 @@ describe('a refund', () => {
     await worker.runAllJobs();
     expect(await reads()).toBe(1);
     expect(await profitOf(order)).toMatchObject({ earned: '15.55', state: 'FINAL' });
+  });
+});
+
+describe('a cancelled order', () => {
+  /** Paid, and nothing bought yet. */
+  const sellUnbought = async () => {
+    const order = await sell();
+    await db.esimPurchase.updateMany({ data: { status: 'CREATED', resolvedAt: null } });
+    await db.esimUnit.updateMany({ data: { status: 'PENDING', deliveredAt: null } });
+    return order;
+  };
+
+  it('that was never bought is final 14 days later, at what the marketplace pays', async () => {
+    const order = await sellUnbought();
+    await worker.runAllJobs();
+    await cancel(order);
+    onRead().mockResolvedValue({ final: false, entries: [] });
+    await db.settlementEntry.deleteMany();
+    await worker.runAllJobs();
+    await wait(13 * DAY);
+    expect(await reads()).toBe(1);
+    expect(await profitOf(order)).toMatchObject({ state: 'ESTIMATED', open: ['SETTLEMENT_STALE'] });
+    await wait(DAY);
+    expect(await profitOf(order)).toMatchObject({ earned: '0.00', profit: '0.00', state: 'FINAL' });
+    expect(await settlementOf(order)).toMatchObject({ nextReadAt: null });
+  });
+
+  it.each([
+    ['0', '-11.52'],
+    ['2.88', '0.00'],
+  ])('that was bought, refunded and credited with USD %s ends at %s', async (credit, profit) => {
+    const order = await sell();
+    await worker.runAllJobs();
+    await cancel(order);
+    await wait(2 * DAY);
+    await settleCancelled(order, credit);
+    await control(order, 'change', { state: 'cancelled' });
+    await control(order, 'settlement', { amount: '0.00' });
+    await worker.runAllJobs();
+    // 14 days after the cancellation, and 12 after the refund.
+    await wait(12 * DAY);
+    expect(await profitOf(order)).toMatchObject({ state: 'ESTIMATED', open: ['SETTLEMENT_STALE'] });
+    await wait(2 * DAY);
+    expect(await profitOf(order)).toMatchObject({ profit, state: 'FINAL', open: [] });
+  });
+
+  it('keeps a read that was going on from making it final', async () => {
+    const order = await sellUnbought();
+    const reply = gate();
+    const read = onRead().mockImplementationOnce(async () => {
+      await reply.opened;
+      return figure(order, { [order.externalOrderId]: '15.55' });
+    });
+    const running = worker.app.get(SettlementService).readIfDue(order.id);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    shift += 1000;
+    await cancel(order);
+    reply.open();
+    await running;
+    await worker.runAllJobs();
+    expect(await profitOf(order)).toMatchObject({ earned: '0.00', state: 'ESTIMATED' });
+    const { isFinal, nextReadAt } = await settlementOf(order);
+    expect(isFinal).toBe(false);
+    expect((nextReadAt!.getTime() - Date.now() - shift) / DAY).toBeCloseTo(14, 2);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('is read again if it was final before', async () => {
+    const order = await completed();
+    await cancel(order);
+    await worker.runAllJobs();
+    expect(await profitOf(order)).toMatchObject({ state: 'ESTIMATED' });
+    expect(await settlementOf(order)).toMatchObject({ isFinal: false, nextReadAt: expect.any(Date) });
+  });
+
+  it('counts an eSIM that the provider sold us after it was final', async () => {
+    const order = await sellUnbought();
+    await cancel(order);
+    await control(order, 'settlement', { amount: '0.00' });
+    await worker.runAllJobs();
+    await wait(14 * DAY);
+    expect(await profitOf(order)).toMatchObject({ profit: '0.00', state: 'FINAL' });
+    const count = await reads();
+    await db.esimPurchase.updateMany({ data: { status: 'SUCCEEDED' } });
+    await stale(order);
+    expect(await profitOf(order)).toMatchObject({ profit: '-11.52', open: ['SPARE_ESIM'] });
+    const { id } = await db.esimPurchase.findFirstOrThrow();
+    await worker.app.get(RefundService).recordSpareCredit(id, '1.00', staffId);
+    await worker.runAllJobs();
+    // What the marketplace pays has nothing to do with it.
+    expect(await profitOf(order)).toMatchObject({ profit: '-7.52', state: 'FINAL' });
+    expect(await reads()).toBe(count);
+  });
+
+  it('is not one that staff closed without buying', async () => {
+    const order = await sellUnbought();
+    await db.esimUnit.updateMany({ data: { status: 'CANCELLED' } });
+    await db.esimPurchase.updateMany({ data: { status: 'CANCELLED' } });
+    await worker.runAllJobs();
+    await wait(20 * DAY);
+    expect(await profitOf(order)).toMatchObject({ earned: '15.55', open: ['SETTLEMENT_NOT_FINAL'] });
+    await complete(order);
+    await wait(DAY);
+    expect(await profitOf(order)).toMatchObject({ earned: '15.55', state: 'FINAL' });
+  });
+});
+
+describe('the figure of Lazada', () => {
+  const twoItems = async () => {
+    const order = await sell({ channel: 'LAZADA', quantity: 2 });
+    const items = await db.orderItem.findMany({ orderBy: { externalLineId: 'asc' } });
+    const { entries } = await adapterOf('LAZADA').fetchSettlement(order.externalOrderId);
+    const of = (index: number) =>
+      entries.filter(({ externalLineId }) => externalLineId === items[index]!.externalLineId);
+    return { order, items, first: { final: true, entries: of(0) }, all: { final: true, entries } };
+  };
+
+  it('is not final while an item has no entry, however often it stays the same', async () => {
+    const { order, first, all } = await twoItems();
+    const read = onRead('LAZADA').mockResolvedValue(first);
+    await worker.runAllJobs();
+    await wait(DAY);
+    await wait(DAY);
+    // -7.49 with the first item alone.
+    expect(await profitOf(order)).toMatchObject({ state: 'ESTIMATED', open: ['SETTLEMENT_NOT_FINAL'] });
+    read.mockResolvedValue(all);
+    await wait(DAY);
+    // Complete, but new.
+    expect(await profitOf(order)).toMatchObject({ state: 'ESTIMATED' });
+    await wait(DAY);
+    const rows = await db.orderItemFinance.findMany();
+    expect(rows.map(({ state, profitMyr }) => [state, profitMyr.toFixed(2)])).toEqual([
+      ['FINAL', '4.03'],
+      ['FINAL', '4.03'],
+    ]);
+  });
+
+  it('needs no entry for a cancelled item, and is asked again at once for that', async () => {
+    const { order, items, first } = await twoItems();
+    onRead('LAZADA').mockResolvedValue(first);
+    await worker.runAllJobs();
+    await wait(DAY);
+    const received = await adapterOf('LAZADA').fetchOrder(order.externalOrderId);
+    const cancelledLineIds = [items[1]!.externalLineId];
+    await db.esimPurchase.updateMany({
+      where: { unit: { orderItemId: items[1]!.id } },
+      data: { status: 'CANCELLED' },
+    });
+    await db.esimUnit.updateMany({
+      where: { orderItemId: items[1]!.id },
+      data: { status: 'CANCELLED' },
+    });
+    await db.orderSettlement.updateMany({ data: { nextReadAt: null } });
+    await intake().upsert({ ...received, cancelledLineIds });
+    await worker.runAllJobs();
+    expect(await profitOf(order)).toMatchObject({ profit: '4.03', state: 'FINAL' });
   });
 });
 
@@ -480,11 +716,36 @@ describe('giving up', () => {
 
     await payBack(order);
     await worker.runAllJobs();
+    expect(await profitOf(order)).toMatchObject({ open: ['SETTLEMENT_STALE'] });
+    await wait(14 * DAY);
     expect(await reads()).toBe(count + 1);
     expect(await profitOf(order)).toMatchObject({ open: ['SETTLEMENT_NOT_FINAL'] });
     await complete(order);
     await wait(DAY);
     expect(await profitOf(order)).toMatchObject({ earned: '-1.73', state: 'FINAL' });
+  });
+
+  it('comes 30 days after a late refund', async () => {
+    const order = await sell();
+    await worker.runAllJobs();
+    await wait(110 * DAY);
+    await payBack(order);
+    await worker.runAllJobs();
+    await wait(29 * DAY);
+    expect(await settlementOf(order)).toMatchObject({ nextReadAt: expect.any(Date) });
+    expect(warnings()).toBe(0);
+    await wait(DAY);
+    expect(await settlementOf(order)).toMatchObject({ isFinal: false, nextReadAt: null });
+    expect(warnings()).toBe(1);
+  });
+
+  it('ends with a cancellation too', async () => {
+    const order = await sell();
+    await worker.runAllJobs();
+    await wait(121 * DAY);
+    expect(await settlementOf(order)).toMatchObject({ nextReadAt: null });
+    await cancel(order);
+    expect(await settlementOf(order)).toMatchObject({ nextReadAt: expect.any(Date) });
   });
 
   it('also comes if the marketplace never answers', async () => {

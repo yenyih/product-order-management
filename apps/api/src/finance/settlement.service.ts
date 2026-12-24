@@ -1,4 +1,4 @@
-import { toText } from '@esim/domain';
+import { money, toText } from '@esim/domain';
 import { Injectable, Logger, Module } from '@nestjs/common';
 import { UnrecoverableError } from 'bullmq';
 import type { SettlementInput } from '../channels/channel-adapter.js';
@@ -9,22 +9,23 @@ import { marketplaceGoLiveAt } from '../config.js';
 import { lockOrders } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
-import { type Channel, type OrderSettlement, Prisma } from '../generated/prisma/client.js';
+import type { Channel, OrderSettlement } from '../generated/prisma/client.js';
 import { RetryLater } from '../outbox/handlers.js';
+import {
+  isFigureFinal,
+  isLastRead,
+  nextReadAfter,
+  settledOrderOf,
+  type SettledOrder,
+} from './settlement-rules.js';
 
-const DAY_MS = 24 * 60 * 60_000;
-const READ_EVERY_MS = DAY_MS;
-/**
- * UNCONFIRMED: how long after paying a refund a marketplace takes it out of its figure. Until the
- * figure changes, or this has passed, we take it that the refund is missing.
- */
-const REFUND_POSTED_WITHIN_MS = 14 * DAY_MS;
-/** After the order. */
-const GIVE_UP_AFTER_MS = 120 * DAY_MS;
-
-type StoredSettlement = OrderSettlement & {
-  order: { channel: Channel; orderedAt: Date };
-};
+/** A settlement with what its order says about it. */
+interface StoredSettlement {
+  settlement: OrderSettlement;
+  order: SettledOrder;
+  /** Those that aren't cancelled. */
+  openItemIds: string[];
+}
 
 /** Keeps what the marketplaces pay us for each order. */
 @Injectable()
@@ -44,7 +45,7 @@ export class SettlementService {
    * the job has to throw.
    */
   async readIfDue(orderId: string): Promise<RetryLater | UnrecoverableError | null> {
-    // Before the call: a refund that is paid during it may be missing in the answer.
+    // Before the call: what happens during it may be missing in the answer.
     const startedAt = await this.clock.now(this.db);
     const due = await this.db.orderSettlement.findFirst({
       where: { orderId, nextReadAt: { lte: startedAt } },
@@ -72,39 +73,34 @@ export class SettlementService {
     entries: SettlementInput[],
   ): Promise<void> {
     const saved = await this.db.runInTransaction(async (tx) => {
-      const settlement = await lockSettlement(tx, orderId);
+      // As the order is now: a refund or cancellation may have come during the read.
+      const { settlement, order, openItemIds } = await lockSettlement(tx, orderId);
       if (hasNewerRead(settlement, startedAt)) return null;
-      const skipped = await saveEntries(tx, settlement, startedAt, entries);
-      const { _sum } = await tx.settlementEntry.aggregate({
-        where: { orderId },
-        _sum: { amountMyr: true },
+      const before = await readTotal(tx, orderId);
+      const skipped = await saveEntries(tx, orderId, order.channel, startedAt, entries);
+      const now = await readTotal(tx, orderId);
+      const isSame = settlement.readAt !== null && now.total === before.total;
+      const sameTotalSince = (isSame && settlement.sameTotalSince) || startedAt;
+      const isFinal = isFigureFinal(order, {
+        startedAt,
+        isFinalThere,
+        hasSkipped: skipped.length > 0,
+        hasAllItems: openItemIds.every((id) => now.itemIds.has(id)),
+        sameTotalSince,
       });
-      const netMyr = _sum.amountMyr ?? new Prisma.Decimal(0);
-      const { refundedAt, beforeRefundMyr, order } = settlement;
-      const isAfterRefund = refundedAt === null || startedAt > refundedAt;
-      const isSame = beforeRefundMyr !== null && toText(beforeRefundMyr) === toText(netMyr);
-      const mayBePosted =
-        refundedAt === null || startedAt.getTime() - refundedAt.getTime() >= REFUND_POSTED_WITHIN_MS;
-      const isStale = settlement.isStale && (!isAfterRefund || (isSame && !mayBePosted));
-      // A figure that lacks one of its parts would look like the whole.
-      const isFinal = isFinalThere && skipped.length === 0;
-      const isOver = startedAt >= givingUpAt(settlement);
-      const isDone = isFinal && !isStale;
-      const next = isDone || isOver ? null : new Date(startedAt.getTime() + READ_EVERY_MS);
+      const hasGivenUp = !isFinal && isLastRead(order, startedAt);
       await tx.orderSettlement.update({
         where: { orderId },
         data: {
           isFinal,
-          isStale,
           readAt: startedAt,
-          // The refund came during this read, so the next one is due already.
-          nextReadAt: isAfterRefund ? next : settlement.nextReadAt,
-          ...(!isAfterRefund && { beforeRefundMyr: netMyr }),
+          sameTotalSince,
+          nextReadAt: isFinal || hasGivenUp ? null : nextReadAfter(order, startedAt),
           failedReads: 0,
           failingSince: null,
         },
       });
-      return { channel: order.channel, skipped, hasGivenUp: isAfterRefund && isOver && !isDone };
+      return { channel: order.channel, skipped, hasGivenUp };
     });
     if (!saved) return;
     const { channel, skipped, hasGivenUp } = saved;
@@ -124,23 +120,26 @@ export class SettlementService {
   ): Promise<RetryLater | UnrecoverableError | null> {
     const reason = reasonOf(error);
     const saved = await this.db.runInTransaction(async (tx) => {
-      const settlement = await lockSettlement(tx, orderId);
+      const { settlement, order } = await lockSettlement(tx, orderId);
       if (hasNewerRead(settlement, startedAt)) return null;
       const failingSince = settlement.failingSince ?? startedAt;
       const failure = tryLater(error, startedAt.getTime() - failingSince.getTime());
       const isWaiting = failure instanceof RetryLater;
-      const hasGivenUp = !isWaiting && startedAt >= givingUpAt(settlement);
+      const hasGivenUp = !isWaiting && isLastRead(order, startedAt);
       // Not due before that, so that other changes to the order don't ask again meanwhile.
-      const delayMs = isWaiting ? failure.delayMs : READ_EVERY_MS;
+      const delayMs = isWaiting ? failure.delayMs : undefined;
+      const nextReadAt = nextReadAfter(order, startedAt, delayMs);
       await tx.orderSettlement.update({
         where: { orderId },
         data: {
           failedReads: { increment: 1 },
           failingSince,
-          nextReadAt: hasGivenUp ? null : new Date(startedAt.getTime() + delayMs),
+          nextReadAt: hasGivenUp ? null : nextReadAt,
         },
       });
-      return { failure, hasGivenUp };
+      // After a refund or cancellation during the read, there is nothing that the job could wait for.
+      const isPutOff = isWaiting && nextReadAt.getTime() > startedAt.getTime() + failure.delayMs;
+      return { failure: isPutOff ? null : failure, hasGivenUp };
     });
     if (!saved) return null;
     if (saved.hasGivenUp) this.warnGivenUp(orderId, reason);
@@ -155,23 +154,39 @@ export class SettlementService {
 
 async function lockSettlement(tx: Tx, orderId: string): Promise<StoredSettlement> {
   await lockOrders(tx, [orderId]);
-  return tx.orderSettlement.findUniqueOrThrow({
-    where: { orderId },
-    include: { order: { select: { channel: true, orderedAt: true } } },
+  const order = await tx.order.findUniqueOrThrow({
+    where: { id: orderId },
+    select: { channel: true, orderedAt: true, cancelledAt: true },
   });
+  const items = await tx.orderItem.findMany({
+    where: { orderId },
+    select: { id: true, cancelledAt: true },
+  });
+  const settlement = await tx.orderSettlement.findUniqueOrThrow({ where: { orderId } });
+  const isOpen = (item: { cancelledAt: Date | null }) => !order.cancelledAt && !item.cancelledAt;
+  return {
+    settlement,
+    order: settledOrderOf({ ...order, items }, settlement.refundedAt),
+    openItemIds: items.filter(isOpen).map(({ id }) => id),
+  };
 }
 
 const hasNewerRead = ({ readAt }: OrderSettlement, startedAt: Date) =>
   readAt !== null && readAt >= startedAt;
 
-/** A refund after that gets the time that a marketplace may take to post it. */
-function givingUpAt({ order, refundedAt }: StoredSettlement): Date {
-  return new Date(
-    Math.max(
-      order.orderedAt.getTime() + GIVE_UP_AFTER_MS,
-      (refundedAt?.getTime() ?? 0) + REFUND_POSTED_WITHIN_MS,
-    ),
-  );
+/** What the stored entries of an order add up to, and the items that they name. */
+async function readTotal(
+  tx: Tx,
+  orderId: string,
+): Promise<{ total: string; itemIds: Set<string | null> }> {
+  const entries = await tx.settlementEntry.findMany({
+    where: { orderId },
+    select: { orderItemId: true, amountMyr: true },
+  });
+  return {
+    total: toText(entries.reduce((sum, { amountMyr }) => sum.plus(money(amountMyr)), money('0'))),
+    itemIds: new Set(entries.map(({ orderItemId }) => orderItemId)),
+  };
 }
 
 /**
@@ -180,7 +195,8 @@ function givingUpAt({ order, refundedAt }: StoredSettlement): Date {
  */
 async function saveEntries(
   tx: Tx,
-  { orderId, order }: StoredSettlement,
+  orderId: string,
+  channel: Channel,
   fetchedAt: Date,
   entries: SettlementInput[],
 ): Promise<string[]> {
@@ -192,7 +208,7 @@ async function saveEntries(
   const saved = await tx.$queryRaw<{ externalId: string }[]>`
     INSERT INTO "SettlementEntry" ("orderId", "orderItemId", source, "externalId", type,
       "amountMyr", "occurredAt", "fetchedAt")
-    SELECT ${orderId}::uuid, i.id, ${order.channel}::"IntegrationSource", new."externalId", new.type,
+    SELECT ${orderId}::uuid, i.id, ${channel}::"IntegrationSource", new."externalId", new.type,
       new."amountMyr", new."occurredAt", ${fetchedAt}::timestamptz
     FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS new(
       "externalId" text, "externalLineId" text, type text, "amountMyr" numeric,

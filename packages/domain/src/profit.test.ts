@@ -11,12 +11,7 @@ const item = (data: Partial<Record<keyof FinanceItemInput, string>> = {}): Finan
   refundMyr: money(data.refundMyr ?? '0'),
   settledMyr: money(data.settledMyr ?? '0'),
 });
-const settled = (net: string, data: { final?: boolean; stale?: boolean } = {}) => ({
-  netMyr: money(net),
-  final: true,
-  stale: false,
-  ...data,
-});
+const settled = (net: string, final = true) => ({ netMyr: money(net), final });
 const compute = (data: Partial<FinanceInput> = {}) =>
   computeOrderFinance({
     channel: 'SHOPEE',
@@ -75,11 +70,8 @@ describe('computeOrderFinance', () => {
     expect(compute({ ...website, allResolved: false })).toMatchObject([{ state: 'ESTIMATED' }]);
   });
 
-  it.each([
-    ['not final', { final: false }],
-    ['stale', { stale: true }],
-  ])('keeps the estimate while the figure is %s', (_, data) => {
-    expect(compute({ settlement: settled('30.00', data) })).toMatchObject([
+  it('keeps the estimate while the figure is not final', () => {
+    expect(compute({ settlement: settled('30.00', false) })).toMatchObject([
       { earned: '15.55', profit: '4.03', state: 'ESTIMATED' },
     ]);
   });

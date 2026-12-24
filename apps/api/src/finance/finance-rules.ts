@@ -66,7 +66,8 @@ export interface FinanceSettlement {
   readAt: Date | null;
   nextReadAt: Date | null;
   isFinal: boolean;
-  isStale: boolean;
+  /** From when on the last refund or cancellation must be in the figure. */
+  postedBy: Date | null;
   entries: { orderItemId: string | null; amountMyr: Decimal }[];
 }
 
@@ -129,7 +130,6 @@ export const settlementInputOf = ({ settlement }: FinanceOrder) =>
     ? {
         netMyr: sum(settlement.entries.map(({ amountMyr }) => amountMyr)),
         final: settlement.isFinal,
-        stale: settlement.isStale,
       }
     : null;
 
@@ -158,7 +158,9 @@ function settlementReasonOf(order: FinanceOrder): OpenReason | null {
     return null;
   }
   if (settlement && !settlement.nextReadAt) return 'SETTLEMENT_GIVEN_UP';
-  return settlement?.isStale ? 'SETTLEMENT_STALE' : 'SETTLEMENT_NOT_FINAL';
+  if (!settlement?.postedBy) return 'SETTLEMENT_NOT_FINAL';
+  const isPosted = settlement.readAt !== null && settlement.readAt >= settlement.postedBy;
+  return isPosted ? 'SETTLEMENT_NOT_FINAL' : 'SETTLEMENT_STALE';
 }
 
 /** Everything but the settlement. */

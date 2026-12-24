@@ -362,7 +362,6 @@ describe('checks', () => {
     expect(unchecked.map((row) => row.name)).toEqual([
       'OrderItemFinance.earnedMyr',
       'OrderItemFinance.profitMyr',
-      'OrderSettlement.beforeRefundMyr',
       'SettlementEntry.amountMyr',
     ]);
   });

@@ -18,8 +18,8 @@ export interface FinanceInput {
   feePct: Decimal;
   usdMyrRate: Decimal;
   items: FinanceItemInput[];
-  /** What the marketplace says it pays for the whole order. `stale`: a refund may be missing in it. */
-  settlement: { netMyr: Decimal; final: boolean; stale: boolean } | null;
+  /** What the marketplace says it pays for the whole order. `final`: nothing is missing in it. */
+  settlement: { netMyr: Decimal; final: boolean } | null;
   /** Whether nothing but the settlement can still change the figures. */
   allResolved: boolean;
 }
@@ -38,7 +38,7 @@ const ZERO = money('0');
 
 /** Whether the marketplace's figure replaces the estimate. The website has no such figure. */
 export const isSettled = ({ channel, settlement }: Pick<FinanceInput, 'channel' | 'settlement'>) =>
-  channel !== 'WEBSITE' && settlement !== null && settlement.final && !settlement.stale;
+  channel !== 'WEBSITE' && settlement !== null && settlement.final;
 
 /**
  * profit = earned - cost + provider credit, for each item. A marketplace's final figure is net of

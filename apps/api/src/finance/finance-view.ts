@@ -19,7 +19,8 @@ const EXPLANATIONS: Record<OpenReason, string> = {
   SETTLEMENT_NOT_FINAL:
     'The marketplace has not given its final figure yet. It is asked once a day.',
   SETTLEMENT_STALE:
-    'The buyer was refunded, and the figure of the marketplace may not show that yet. It is asked again.',
+    'The buyer was refunded or the order was cancelled, and the marketplace may take 14 days to show ' +
+    'that in its figure. It is asked after that.',
   SETTLEMENT_GIVEN_UP:
     'The marketplace gave no final figure, and is not asked any more. The profit stays an estimate.',
   UNIT_OPEN: 'An eSIM is not delivered, refunded or cancelled yet.',

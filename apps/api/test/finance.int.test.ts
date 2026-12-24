@@ -425,7 +425,7 @@ describe('an order is not final', () => {
     return row!.open;
   };
 
-  it('without a settlement, a final one, or one with the last refund in it', async () => {
+  it('without a settlement, or one that is final', async () => {
     const order = await sell();
     const next = { nextReadAt: new Date() };
     expect(await openOf(order)).toEqual(['SETTLEMENT_NOT_FINAL']);
@@ -433,9 +433,14 @@ describe('an order is not final', () => {
     expect(await openOf(order)).toEqual(['SETTLEMENT_NOT_FINAL']);
     await settle(order, '9.00', { isFinal: false, ...next });
     expect(await openOf(order)).toEqual(['SETTLEMENT_NOT_FINAL']);
-    await settle(order, '9.00', { isStale: true, refundedAt: new Date(), ...next });
-    expect(await openOf(order)).toEqual(['SETTLEMENT_STALE']);
     expect(await rowsOf(order)).toMatchObject([{ earned: '15.55' }]);
+    const refundedAt = new Date(Date.now() - 13 * 24 * 60 * 60_000);
+    await settle(order, '9.00', { isFinal: false, refundedAt, ...next });
+    expect(await openOf(order)).toEqual(['SETTLEMENT_STALE']);
+    // Read 14 days after the refund, and still not final.
+    refundedAt.setDate(refundedAt.getDate() - 1);
+    await settle(order, '9.00', { isFinal: false, refundedAt, ...next });
+    expect(await openOf(order)).toEqual(['SETTLEMENT_NOT_FINAL']);
     await settle(order, '9.00', { isFinal: false });
     expect(await openOf(order)).toEqual(['SETTLEMENT_GIVEN_UP']);
     await settle(order, '9.00');

@@ -5,6 +5,7 @@ import { Clock } from '../clock.js';
 import { lockOrderPurchases, lockOrderUnits } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
+import { startSettlement } from '../finance/order-settlement.js';
 import { forgetFailedTries } from '../fulfilment/deliveries.js';
 import { hasDelay } from '../fulfilment/purchase-attention.js';
 import type { Order, UnitStatus } from '../generated/prisma/client.js';
@@ -155,6 +156,9 @@ export class OrderIntakeService {
           where: { id: orderId },
           data: { paidAt: order.paidAt ?? new Date() },
         });
+        if (order.channel !== 'WEBSITE') {
+          await startSettlement(tx, orderId, await this.clock.now(tx));
+        }
         // Staff decide if the stored contents aren't the ones paid for and couldn't be replaced, or
         // if the order may have been served without us.
         if (order.isLate) reasons.push(raise('FIRST_SEEN_LATE', order.paidAt));

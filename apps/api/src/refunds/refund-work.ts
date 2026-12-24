@@ -2,6 +2,7 @@ import { allocate, money, toText } from '@esim/domain';
 import type { AuditEntry, AuditService } from '../audit/audit.service.js';
 import type { Clock } from '../clock.js';
 import type { Tx } from '../db/transaction.js';
+import { noteRefund } from '../finance/order-settlement.js';
 import { forgetFailedTries } from '../fulfilment/deliveries.js';
 import { refreshOrder } from '../fulfilment/purchase-attention.js';
 import type { Prisma } from '../generated/prisma/client.js';
@@ -23,7 +24,7 @@ import {
   type RefundState,
   type UnitState,
 } from './refund-order.js';
-import { freeUnits, isOurs, isStanding, itemOf, linesOf, unitOf } from './refund-rules.js';
+import { freeUnits, isOurs, isPaid, isStanding, itemOf, linesOf, unitOf } from './refund-rules.js';
 
 export interface WorkServices {
   outbox: OutboxService;
@@ -56,6 +57,8 @@ export class RefundWork {
   private readonly emptied: string[] = [];
   /** Whether units were held at the payment, so that nothing was bought for them. */
   private readonly wasUndecided: boolean;
+  /** What the buyer had got back for the order before this. */
+  private readonly paidBefore: string;
   /** Lines that a job has to ask the provider about. */
   private readonly toAsk = new Set<LineState>();
 
@@ -68,6 +71,7 @@ export class RefundWork {
   ) {
     this.remember([...order.refunds, ...order.lines, ...order.units]);
     this.wasUndecided = neverBought(order).length > 0;
+    this.paidBefore = this.paidBack();
   }
 
   /** Null if there is no such order. `actorId` is null when no member of staff acts. */
@@ -338,6 +342,9 @@ export class RefundWork {
       await tx.refund.deleteMany({ where: { id: { in: this.emptied } } });
     }
     this.remember(order.refunds);
+    if (order.channel !== 'WEBSITE' && this.paidBack() !== this.paidBefore) {
+      await noteRefund(tx, order.id, this.now);
+    }
     if (this.entries.length > 0) {
       await this.services.audit.record(
         tx,
@@ -453,6 +460,14 @@ export class RefundWork {
       data: { status: 'CANCELLED', resolvedAt: this.now },
     });
     this.remember(changed);
+  }
+
+  private paidBack(): string {
+    const paid = this.order.refunds.filter(({ status }) => isPaid(status));
+    const amounts = paid
+      .flatMap((refund) => linesOf(this.order, refund))
+      .map(({ buyerRefundMyr }) => money(buyerRefundMyr ?? '0'));
+    return toText(amounts.reduce((sum, amount) => sum.plus(amount), money('0')));
   }
 
   private isCancellationOpen(): boolean {

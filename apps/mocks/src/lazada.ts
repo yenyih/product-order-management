@@ -391,15 +391,25 @@ export class LazadaMock extends MarketplaceMock {
     if (!(to - from <= 180 * 24 * 3600 * 1000)) return failed('1000012');
     const order = this.orders.get(String(params.trade_order_id));
     const [limit, offset] = [Number(params.limit), Number(params.offset)];
-    const all = (order?.items ?? []).flatMap((item) =>
+    const all = order ? this.transactionsOf(order) : [];
+    return ok({ data: all.slice(offset, offset + limit) });
+  }
+
+  private transactionsOf(order: MarketOrder) {
+    const about = ({ id, state }: Line) => ({
+      order_no: order.id,
+      orderItem_no: id,
+      transaction_date: dayText(order.updatedAt),
+      paid_status: state === 'completed' ? 'Yes' : 'No',
+      transaction_type: 'Orders-Sales',
+    });
+    if (order.settledAmount !== undefined) {
+      const total = { transaction_number: `${order.id}-0`, fee_name: 'Order Total' };
+      return [{ ...about({ id: '', state: order.state }), ...total, amount: order.settledAmount }];
+    }
+    const sales = order.items.flatMap((item) =>
       item.lines.flatMap((line) => {
-        const common = {
-          order_no: order!.id,
-          orderItem_no: line.id,
-          transaction_date: dayText(order!.updatedAt),
-          paid_status: line.state === 'completed' ? 'Yes' : 'No',
-          transaction_type: 'Orders-Sales',
-        };
+        const common = about(line);
         const fee = `-${(Math.round(Number(item.price) * 10) / 100).toFixed(2)}`;
         return [
           { ...common, transaction_number: `${line.id}-1`, fee_name: 'Item Price Credit', amount: item.price },
@@ -407,7 +417,13 @@ export class LazadaMock extends MarketplaceMock {
         ];
       }),
     );
-    return ok({ data: all.slice(offset, offset + limit) });
+    const refunds = this.postedRefunds(order).map(({ id, sku, amount }) => ({
+      ...about(order.items.find((item) => item.sku === sku)!.lines[0]!),
+      transaction_number: `${id}-1`,
+      fee_name: 'Reversal Item Price',
+      amount: `-${amount}`,
+    }));
+    return [...sales, ...refunds];
   }
 }
 

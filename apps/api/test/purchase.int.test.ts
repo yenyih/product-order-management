@@ -1522,7 +1522,10 @@ describe('the purchase sweep', () => {
   const sweep = async () => {
     await db.outboxEvent.deleteMany({ where: { publishedAt: null } });
     await worker.app.get(Sweeper).runOnce();
-    const added = await db.outboxEvent.findMany({ where: { publishedAt: null } });
+    // The settlements of these orders are due too, which another sweep finds.
+    const added = await db.outboxEvent.findMany({
+      where: { publishedAt: null, type: { not: 'finance.stale' } },
+    });
     return added.map((event) => `${event.type} ${event.entityId}`).sort();
   };
 

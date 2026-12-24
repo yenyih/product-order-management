@@ -39,6 +39,10 @@ export interface MarketOrder {
   updatedAt: number;
   paidAt?: number;
   items: Item[];
+  /** What it pays for the order, if a control call has set that. */
+  settledAmount?: string;
+  /** False while its refunds are paid, but not in what it pays yet. */
+  postsRefunds: boolean;
   /** Anything else the marketplace should say about the order. */
   extra: Record<string, unknown>;
 }
@@ -151,7 +155,7 @@ export abstract class MarketplaceMock {
     return this.respond(request);
   }
 
-  /** `create`, `change`, `refund` or `push`, as posted to the mock's control address. */
+  /** `create`, `change`, `refund`, `settlement` or `push`, as posted to the mock's control address. */
   control(action: string, body: Record<string, unknown>): ControlReply | undefined {
     switch (action) {
       case 'create':
@@ -160,6 +164,8 @@ export abstract class MarketplaceMock {
         return this.change(body);
       case 'refund':
         return this.refund(body);
+      case 'settlement':
+        return this.settle(body);
       case 'push':
         return this.pushAgain(body);
     }
@@ -276,6 +282,7 @@ export abstract class MarketplaceMock {
       updatedAt: at,
       paidAt: state === 'unpaid' ? undefined : at,
       items: made as Item[],
+      postsRefunds: true,
       extra: isObject(extra) ? extra : {},
     };
     this.orders.set(order.id, order);
@@ -353,6 +360,23 @@ export abstract class MarketplaceMock {
     this.refunds.set(refund.id, refund);
     this.send(this.refundPush(refund, order));
     return { id: refund.id };
+  }
+
+  /** Sets what the marketplace pays, or holds its refunds back from that. Sends no push. */
+  private settle({ id, amount, postsRefunds }: Record<string, unknown>): ControlReply {
+    const order = this.orders.get(String(id));
+    if (!order) return { error: 'unknown order' };
+    if (isText(amount)) order.settledAmount = amount;
+    if (typeof postsRefunds === 'boolean') order.postsRefunds = postsRefunds;
+    return {};
+  }
+
+  /** The refunds that what it pays takes into account. */
+  protected postedRefunds({ id, postsRefunds }: MarketOrder): MarketRefund[] {
+    if (!postsRefunds) return [];
+    return [...this.refunds.values()].filter(
+      ({ orderId, state }) => orderId === id && state === 'refunded',
+    );
   }
 
   /** Sends the push of an order once more, whatever the scenarios say. */

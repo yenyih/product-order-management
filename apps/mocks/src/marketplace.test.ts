@@ -136,6 +136,27 @@ describe('Shopee mock', () => {
     received.forEach(({ body }) => expect(body).toContain(second));
   });
 
+  it('takes refunds out of what it pays, once they are posted', async () => {
+    const id = (await control('_shopee/create', { items: [{ sku: SKU, price: '20.00' }] })).id as string;
+    const { access_token: token } = await refresh(REFRESH_TOKEN);
+    const paid = async () => {
+      const reply = await shopee('payment/get_escrow_detail', { params: { order_sn: id }, token });
+      return reply.response.order_income.escrow_amount;
+    };
+    expect(await paid()).toBe(18);
+    await control('_shopee/settlement', { id, postsRefunds: false });
+    const { id: refundId } = await control('_shopee/refund', { orderId: id, amount: '5.00' });
+    expect(await paid()).toBe(18);
+    await control('_shopee/settlement', { id, postsRefunds: true });
+    // It isn't paid yet.
+    expect(await paid()).toBe(18);
+    await control('_shopee/refund', { id: refundId, state: 'refunded' });
+    expect(await paid()).toBe(13);
+    await control('_shopee/settlement', { id, amount: '-1.25' });
+    expect(await paid()).toBe(-1.25);
+    expect((await control('_shopee/settlement', { id: 'unknown' })).error).toBe('unknown order');
+  });
+
   it('refuses scenarios and orders that make no sense', async () => {
     const bad = { target: 'shopee.push', behaviour: 'fail' };
     expect((await control('_scenario', bad)).error).toContain('behaviour');
@@ -176,6 +197,22 @@ describe('Lazada mock', () => {
     expect((await lazada('/order/get', { order_id, access_token: 'x' })).code).toBe(
       'IllegalAccessToken',
     );
+  });
+
+  it('lists a transaction for each refund, or one for the whole order', async () => {
+    const order_id = await create(2);
+    const { access_token } = await refreshLazada(REFRESH_TOKEN);
+    const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+    const list = async () => {
+      const params = { trade_order_id: order_id, start_time: today, end_time: today, limit: '500', offset: '0' };
+      const { data } = await lazada('/finance/transaction/details/get', { ...params, access_token });
+      return data.map((each: any) => [each.fee_name, each.amount, each.orderItem_no !== '']);
+    };
+    expect(await list()).toHaveLength(4);
+    await control('_lazada/refund', { orderId: order_id, state: 'refunded', amount: '3.00' });
+    expect((await list()).slice(4)).toEqual([['Reversal Item Price', '-3.00', true]]);
+    await control('_lazada/settlement', { id: order_id, amount: '12.34' });
+    expect(await list()).toEqual([['Order Total', '12.34', false]]);
   });
 
   it('takes each refresh token once', async () => {

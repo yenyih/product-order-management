@@ -342,10 +342,9 @@ export class ShopeeMock extends MarketplaceMock {
   private escrow({ order_sn }: Params): ApiReply {
     const order = this.orders.get(String(order_sn));
     if (!order) return failed('error_not_found', 'Wrong parameters');
-    return ok({
-      order_sn: order.id,
-      order_income: { escrow_amount: Math.round(grossOf(order) * 90) / 100 },
-    });
+    const refunded = this.postedRefunds(order).reduce((sum, { amount }) => sum + Number(amount), 0);
+    const amount = order.settledAmount ?? (grossOf(order) * 0.9 - refunded).toFixed(2);
+    return ok({ order_sn: order.id, order_income: { escrow_amount: Number(amount) } });
   }
 }
 

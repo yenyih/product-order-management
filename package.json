@@ -10,7 +10,8 @@
     "dev": "pnpm build && pnpm -r --parallel run dev",
     "build": "pnpm -r run build",
     "lint": "eslint .",
-    "typecheck": "pnpm --filter @esim/domain build && pnpm -r run typecheck",
+    "typecheck": "pnpm --filter @esim/domain build && pnpm -r run typecheck && tsc -p scripts",
+    "listings:print": "pnpm -s -C packages/domain build && node scripts/print-listings.ts",
     "test:unit": "pnpm --filter @esim/domain build && pnpm -r run test:unit",
     "test:int": "pnpm --filter @esim/domain build && pnpm --filter @esim/api run test:int"
   },

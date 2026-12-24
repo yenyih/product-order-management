@@ -42,7 +42,11 @@ interface Handled {
 
 /** PostgreSQL can't index much longer values. */
 const id = z.string().min(1).max(200);
-const time = z.iso.datetime({ offset: true }).transform((value) => new Date(value));
+/** The range keeps out years that PostgreSQL can't read, which would fail every entry. */
+const time = z.iso
+  .datetime({ offset: true })
+  .transform((value) => new Date(value))
+  .refine((date) => date.getUTCFullYear() >= 2000 && date.getUTCFullYear() <= 2100);
 /** An eSIM must not be lost over a detail. */
 const optionalText = z.string().min(1).max(200).optional().catch(undefined);
 

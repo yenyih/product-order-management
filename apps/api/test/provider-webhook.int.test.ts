@@ -1013,6 +1013,11 @@ describe('status events', () => {
     ['order', { orderStatus: '' }],
     ['order', { iccid: 7 }],
     ['order', null],
+    // PostgreSQL has no year 0, and would refuse the statement for every entry.
+    ['profile', { updateTime: '0000-01-01T00:00:00Z' }],
+    ['order', { statusChangeTime: '0000-01-01T00:00:00Z' }],
+    ['profile', { updateTime: '1999-12-31T23:59:59Z' }],
+    ['order', { statusChangeTime: '2101-01-01T00:00:00Z' }],
   ] as const)('of type %s with one entry broken by %o still apply the others', async (type, broken) => {
     const rows = await issuedUnits(3);
     const event = type === 'profile' ? profile(rows, 'Enabled', T1) : orderStatus(rows, 'INUSE', T1);

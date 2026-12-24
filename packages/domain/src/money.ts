@@ -41,7 +41,8 @@ export function toText(value: DecimalLike): string {
 
 /**
  * Splits `total` by `weights` in whole sen. Each share is rounded toward zero and the
- * last item takes the remainder. All-zero weights split equally.
+ * leftover sen goes to the last item with a non-zero weight, so a zero-weight item gets
+ * nothing. All-zero weights split equally, and the last item takes the leftover.
  */
 export function allocate(total: DecimalLike, weights: DecimalLike[]): Decimal[] {
   const amount = money(total);
@@ -58,11 +59,10 @@ export function allocate(total: DecimalLike, weights: DecimalLike[]): Decimal[] 
 
   const sum = parts.reduce((running, part) => running.plus(part), new Money(0));
   const sen = amount.times(100);
-  let remainder = sen;
-  return parts.map((part, index) => {
-    const share =
-      index === parts.length - 1 ? remainder : sen.times(part).dividedToIntegerBy(sum);
-    remainder = remainder.minus(share);
-    return share.dividedBy(100);
-  });
+  const shares = parts.map((part) => sen.times(part).dividedToIntegerBy(sum));
+  const taker = parts.findLastIndex((part) => !part.isZero());
+  const leftover = sen.minus(shares.reduce((running, share) => running.plus(share), new Money(0)));
+  return shares.map((share, index) =>
+    (index === taker ? share.plus(leftover) : share).dividedBy(100),
+  );
 }

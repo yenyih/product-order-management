@@ -76,6 +76,12 @@ describe('allocate', () => {
     expect(split('0.01', ['1', '1'])).toEqual(['0.00', '0.01']);
   });
 
+  it('keeps the remainder off zero-weight items', () => {
+    expect(split('10.00', ['1', '1', '1', '0'])).toEqual(['3.33', '3.33', '3.34', '0.00']);
+    expect(split('-10.00', ['1', '1', '1', '0'])).toEqual(['-3.33', '-3.33', '-3.34', '0.00']);
+    expect(split('10.00', ['1', '0', '1', '1', '0'])).toEqual(['3.33', '0.00', '3.33', '3.34', '0.00']);
+  });
+
   it('follows the weights', () => {
     expect(split('100.00', ['17.28', '4.52'])).toEqual(['79.26', '20.74']);
     expect(split('10.00', ['1', '0'])).toEqual(['10.00', '0.00']);

@@ -683,6 +683,10 @@ model OrderItemFinance {
   /// Codes of what keeps the order from being FINAL. The same for all of its items. NOT NULL is
   /// added in the migration.
   openReasons       String[]     @default([])
+  /// The item's units, without those cancelled that no refund line covers.
+  unitsSold         Int          @default(0)
+  /// Those with a line in a refund that is APPROVED, BUYER_REFUNDED or CLOSED.
+  unitsRefunded     Int          @default(0)
   computedAt        DateTime     @default(now()) @db.Timestamptz(3)
   createdAt         DateTime     @default(now()) @db.Timestamptz(3)
   updatedAt         DateTime     @default(now()) @updatedAt @db.Timestamptz(3)

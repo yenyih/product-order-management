@@ -113,6 +113,12 @@ export function financeInputOf(
   };
 }
 
+/** For the reports. A line whose unit isn't known counts as one unit too. */
+export function unitCountsOf(item: FinanceItem) {
+  const refunded = item.lines.filter(({ refundStatus }) => isStanding(refundStatus)).length;
+  return { unitsSold: soldUnits(item), unitsRefunded: Math.min(refunded, item.quantity) };
+}
+
 /** What was cancelled was never sold, unless a refund covers it: then the buyer had paid for it. */
 function soldUnits({ isCancelled, quantity, lines }: FinanceItem): number {
   return isCancelled ? Math.min(lines.length, quantity) : quantity;

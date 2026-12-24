@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { money, toText } from '@esim/domain';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PrismaService } from '../src/db/prisma.service.js';
@@ -546,6 +547,100 @@ describe('an order is not final', () => {
     expect(await openOf(order)).toEqual(['SPARE_ESIM']);
     await flag(order.id, 'BOUGHT_FOR_ENDED_UNIT', endedUnitFact(second!).facts, true);
     expect(await openOf(order)).toEqual([]);
+  });
+});
+
+describe('the units that reports count', () => {
+  const countsOf = async ({ id }: { id: string }) => {
+    const rows = await db.orderItemFinance.findMany({
+      where: { orderId: id },
+      orderBy: { orderItem: { externalLineId: 'asc' } },
+    });
+    return rows.map(({ unitsSold, unitsRefunded }) => [unitsSold, unitsRefunded]);
+  };
+
+  /** One order for each way that a unit can count. */
+  async function ordersOfAllKinds(): Promise<[name: string, Sold, counts: number[][]][]> {
+    const plain = await sell({ quantity: 4 });
+    await refund(plain);
+
+    const open = await sell({ quantity: 6 });
+    const statuses = ['REQUESTED', 'APPROVED', 'BUYER_REFUNDED', 'CLOSED', 'REJECTED'] as const;
+    await Promise.all(
+      statuses.map((status, unit) =>
+        refund(open, { unit, status, line: { active: status !== 'REJECTED' } }),
+      ),
+    );
+    await refund(open, { unit: 5, status: 'WITHDRAWN', line: { active: false, appliedAt: null } });
+
+    const unnamed = await sell({ quantity: 2 });
+    await refund(unnamed, { status: 'BUYER_REFUNDED', line: { unitId: null } });
+
+    const neverBought = await sell({
+      quantity: 3,
+      cancelledAt: new Date(),
+      unit: { status: 'CANCELLED' },
+      purchase: null,
+    });
+
+    const paidBack = await sell({
+      quantity: 3,
+      cancelledAt: new Date(),
+      unit: { status: 'CANCELLED' },
+      purchase: null,
+    });
+    await refund(paidBack, { unit: 0 });
+    await refund(paidBack, { unit: 1, status: 'REQUESTED' });
+
+    const itemCancelled = await sell();
+    const second = await addItem(itemCancelled);
+    await db.orderItem.update({ where: { id: second.item.id }, data: { cancelledAt: new Date() } });
+
+    // Staff closed it without buying, so that the buyer's money is still ours.
+    const closed = await sell({ unit: { status: 'CANCELLED' }, purchase: null });
+
+    const unknown = await sell();
+    await db.orderItem.create({
+      data: {
+        orderId: unknown.id,
+        externalLineId: '2',
+        sku: 'UNKNOWN',
+        titleSnapshot: 'Unknown',
+        unitPriceMyr: '5.00',
+        quantity: 3,
+      },
+    });
+
+    return [
+      ['one of four refunded', plain, [[4, 1]]],
+      ['refunds of every status', open, [[6, 3]]],
+      ['a refund without a unit', unnamed, [[2, 1]]],
+      ['cancelled before we bought', neverBought, [[0, 0]]],
+      ['cancelled, with refunds', paidBack, [[2, 1]]],
+      ['one item cancelled', itemCancelled, [[1, 0], [0, 0]]],
+      ['closed by staff', closed, [[1, 0]]],
+      ['an unknown product', unknown, [[1, 0], [3, 0]]],
+    ];
+  }
+
+  it('are saved with the profit, and the migration counts them in the same way', async () => {
+    const orders = await ordersOfAllKinds();
+    await finance().recompute(orders.map(([, order]) => order.id));
+    const all = async () =>
+      Object.fromEntries(
+        await Promise.all(orders.map(async ([name, order]) => [name, await countsOf(order)])),
+      );
+    const expected = Object.fromEntries(orders.map(([name, , counts]) => [name, counts]));
+    expect(await all()).toEqual(expected);
+
+    // As the rows were before the migration.
+    await db.$executeRaw`UPDATE "OrderItemFinance" SET "unitsSold" = 0, "unitsRefunded" = 0`;
+    const migration = await readFile(
+      new URL('../prisma/migrations/20261225050000_finance_unit_counts/migration.sql', import.meta.url),
+      'utf8',
+    );
+    await db.$executeRawUnsafe(migration.slice(migration.indexOf('WITH lines')));
+    expect(await all()).toEqual(expected);
   });
 });
 

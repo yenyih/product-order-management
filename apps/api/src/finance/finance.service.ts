@@ -13,6 +13,7 @@ import {
   financeInputOf,
   openReasonsOf,
   settlementInputOf,
+  unitCountsOf,
   unresolvedOf,
 } from './finance-rules.js';
 import { firstReadAt, latest, postedBy, settledOrderOf } from './settlement-rules.js';
@@ -268,6 +269,7 @@ function financeRowsOf(order: PricedOrder) {
   const settlement = settlementInputOf(order);
   const hasFigure = isSettled({ channel, settlement });
   const openReasons = openReasonsOf(order);
+  const countsOf = new Map(order.items.map((item) => [item.id, unitCountsOf(item)]));
   return computeOrderFinance({
     channel,
     feePct,
@@ -286,6 +288,7 @@ function financeRowsOf(order: PricedOrder) {
     feePct: hasFigure ? null : feePct.toString(),
     settlementReadAt: hasFigure ? order.settlement!.readAt : null,
     openReasons,
+    ...countsOf.get(item.itemId)!,
   }));
 }
 
@@ -294,15 +297,15 @@ async function saveRows(tx: Tx, rows: FinanceRow[], now: Date): Promise<void> {
   await tx.$executeRaw`
     INSERT INTO "OrderItemFinance" ("orderItemId", "orderId", "orderDate", channel, "destinationId",
       "productId", "earnedMyr", "costMyr", "providerCreditMyr", "buyerRefundMyr", "profitMyr", state,
-      "feePct", "settlementReadAt", "openReasons", "computedAt")
+      "feePct", "settlementReadAt", "openReasons", "unitsSold", "unitsRefunded", "computedAt")
     SELECT i.id, o.id, (o."orderedAt" AT TIME ZONE 'Asia/Kuala_Lumpur')::date, o.channel,
       p."destinationId", i."productId", new."earnedMyr", new."costMyr", new."providerCreditMyr",
       new."buyerRefundMyr", new."profitMyr", new.state, new."feePct", new."settlementReadAt",
-      new."openReasons", ${now}::timestamptz
+      new."openReasons", new."unitsSold", new."unitsRefunded", ${now}::timestamptz
     FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS new(
       "orderItemId" uuid, "earnedMyr" numeric, "costMyr" numeric, "providerCreditMyr" numeric,
       "buyerRefundMyr" numeric, "profitMyr" numeric, state "FinanceState", "feePct" numeric,
-      "settlementReadAt" timestamptz, "openReasons" text[])
+      "settlementReadAt" timestamptz, "openReasons" text[], "unitsSold" int, "unitsRefunded" int)
     JOIN "OrderItem" i ON i.id = new."orderItemId" JOIN "Order" o ON o.id = i."orderId"
     LEFT JOIN "ProviderProduct" p ON p.id = i."productId"
     ORDER BY i.id
@@ -313,6 +316,7 @@ async function saveRows(tx: Tx, rows: FinanceRow[], now: Date): Promise<void> {
       "buyerRefundMyr" = EXCLUDED."buyerRefundMyr", "profitMyr" = EXCLUDED."profitMyr",
       state = EXCLUDED.state, "feePct" = EXCLUDED."feePct",
       "settlementReadAt" = EXCLUDED."settlementReadAt", "openReasons" = EXCLUDED."openReasons",
+      "unitsSold" = EXCLUDED."unitsSold", "unitsRefunded" = EXCLUDED."unitsRefunded",
       "computedAt" = EXCLUDED."computedAt", "updatedAt" = now()`;
 }
 

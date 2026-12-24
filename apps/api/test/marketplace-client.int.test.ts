@@ -334,8 +334,22 @@ describe.each(KITS)('$channel client', (kit) => {
       expect(await calls(kit.priceCall)).toBe(1);
     });
 
-    it('stops sending one by one once there is no answer', async () => {
-      if (name === 'shopee') return;
+    it('does not take an error that it cannot read for a refusal', async () => {
+      const { itemId, list } = await prices(1);
+      const adapter = newAdapter();
+      // Takes a token first.
+      await adapter.fetchOrder(await create());
+      const body = JSON.stringify({ code: 'what is this?', error: 'what is this?', message: '' });
+      const fetching = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(body));
+      const results = await adapter.updatePrices(itemId, list);
+      expect(fetching).toHaveBeenCalledTimes(1);
+      expect(results).toMatchObject([
+        { outcome: 'NO_ANSWER', error: expect.stringContaining('unreadable code') },
+      ]);
+    });
+
+    // Shopee answers for each SKU, so only Lazada's are sent one by one.
+    it.runIf(name === 'lazada')('stops sending one by one once there is no answer', async () => {
       const { itemId, list } = await prices(5);
       await mocks.scenario('lazada.products', 'success', 2);
       await mocks.scenario('lazada.products', 'fail');

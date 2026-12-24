@@ -16,6 +16,7 @@ import {
   changedPrices,
   costMyr,
   LISTED,
+  lossOf,
   lockListed,
   lockListedWith,
   lockPricing,
@@ -24,6 +25,7 @@ import {
   type PricedVariation,
   priceOf,
   readPriceBook,
+  type Setting,
   withOverrides,
 } from './price-book.js';
 
@@ -45,6 +47,29 @@ export interface SettingsPreview {
   changed: Record<Channel, number>;
   /** Why it would be refused. */
   violations: BrokenLimit[];
+}
+
+/** A product whose cost has changed. */
+export interface CostChange {
+  productId: string;
+  oldUsd: string;
+}
+
+/** What new costs have done. Without amounts, as it is logged. */
+export interface CostEffects {
+  /** How many prices are under the cost now that weren't before, also of unlisted products. */
+  belowCost: Record<Channel, number>;
+  /** How many listings went into breach. */
+  breached: number;
+}
+
+/** What a product sells at on a channel, whether a listing has it or not. */
+interface ProductPrice {
+  channel: Channel;
+  productId: string;
+  productCode: string;
+  product: { netPriceUsd: Decimal };
+  overrideMyr: Decimal | null;
 }
 
 /** A price under what the eSIM costs us. */
@@ -241,7 +266,7 @@ export class PricingService {
         .filter(({ id }) => changed.has(id)).length;
     return {
       changed: { WEBSITE: count('WEBSITE'), SHOPEE: count('SHOPEE'), LAZADA: count('LAZADA') },
-      violations: newlyBroken(before, after),
+      violations: newlyBroken(before, after, { ignoreRounding: true }),
     };
   }
 
@@ -269,15 +294,18 @@ export class PricingService {
         setting[name].equals(after.setting[name]),
       );
       if (isSame) return { id: setting.id };
-      refuseBroken(newlyBroken(before, after));
+      refuseBroken(newlyBroken(before, after, { ignoreRounding: true }));
       if (!confirmBelowCost) {
+        const losses = biggerLosses(await readPrices(tx), setting, after.setting);
         if (after.setting.markup.lessThan('1')) {
-          throw new ApiError(HttpStatus.CONFLICT, {
-            code: 'BELOW_COST',
-            message: 'With a markup under 1, every default price is below cost. Confirm it',
-          });
+          throw belowCost(
+            'With a markup under 1, every default price is below cost. Confirm that, and ' +
+              'any overrides that are listed',
+            losses.filter(({ isOverride }) => isOverride),
+            true,
+          );
         }
-        refuseLosses(await newLosses(tx, setting, after.setting), true);
+        refuseLosses(losses, true);
       }
       const { id } = await tx.pricingSetting.create({
         data: {
@@ -350,25 +378,40 @@ export class PricingService {
   /**
    * Saves what new costs of these products mean for the listings. Call `lockAll` first. A cost can't
    * be refused: a listing that breaks a limit with it is flagged, and its prices are held back.
+   * Returns what staff have to be told.
    */
-  async onCostChange(tx: Tx, productIds: string[]): Promise<void> {
+  async onCostChange(tx: Tx, costs: CostChange[]): Promise<CostEffects> {
     // All of them, although only some have new prices. They are locked already.
     const book = await readPriceBook(tx, await lockListed(tx));
-    const isRepriced = new Set(productIds);
+    const isRepriced = new Set(costs.map(({ productId }) => productId));
     const changed = book.listings.flatMap(({ variations }) =>
       variations.filter(
         ({ productId, overrideMyr }) => overrideMyr === null && isRepriced.has(productId),
       ),
     );
-    await this.apply(tx, book, changed);
+    const breached = await this.apply(tx, book, changed);
+
+    const oldCosts = new Map(costs.map(({ productId, oldUsd }) => [productId, money(oldUsd)]));
+    const isNewLoss = (price: ProductPrice) => {
+      const oldUsd = oldCosts.get(price.productId);
+      if (!oldUsd || lossOf(book.setting, price).isZero()) return false;
+      return lossOf(book.setting, { ...price, product: { netPriceUsd: oldUsd } }).isZero();
+    };
+    const losses = (await readPrices(tx)).filter(isNewLoss);
+    const count = (channel: Channel) => losses.filter((each) => each.channel === channel).length;
+    return {
+      belowCost: { WEBSITE: count('WEBSITE'), SHOPEE: count('SHOPEE'), LAZADA: count('LAZADA') },
+      breached,
+    };
   }
 
   /**
    * Saves what new prices or limits mean for the listings in `after`, which are locked: whether each
    * one is in breach, which prices the marketplaces don't have yet, and the jobs that send them.
    * Nothing is queued for a listing in breach. Once it no longer is, that brings what was held back.
+   * Returns how many listings went into breach.
    */
-  private async apply(tx: Tx, after: PriceBook, changed: PricedVariation[]): Promise<void> {
+  private async apply(tx: Tx, after: PriceBook, changed: PricedVariation[]): Promise<number> {
     const isBreached = new Set(
       after.listings.filter((each) => brokenLimits(after, each).length > 0).map(({ id }) => id),
     );
@@ -400,6 +443,7 @@ export class PricingService {
       tx,
       toPush.map(({ id }) => ({ type: 'listing.prices_changed', entityId: id })),
     );
+    return after.listings.filter(({ id, limitBreach }) => !limitBreach && isBreached.has(id)).length;
   }
 }
 
@@ -415,40 +459,51 @@ const textsOf = ({ markup, usdMyrRate }: { markup: Decimal; usdMyrRate: Decimal 
 
 const isLoss = ({ price, cost }: Loss) => price.lessThan(cost);
 
-/** The overrides that cover the cost under the old rule, but not under the new one. */
-async function newLosses(
-  tx: Tx,
-  old: { usdMyrRate: Decimal },
-  next: { usdMyrRate: Decimal },
-): Promise<Loss[]> {
+/** Every product on every channel. */
+async function readPrices(tx: Tx): Promise<ProductPrice[]> {
   const rows = await tx.$queryRaw<
     {
       channel: Channel;
       productId: string;
       productCode: string;
-      overrideMyr: string;
       netPriceUsd: string;
+      overrideMyr: string | null;
     }[]
   >`
-    SELECT cp.channel::text AS channel, cp."productId", p."productCode", cp."overrideMyr"::text,
-      p."netPriceUsd"::text
-    FROM "ChannelPrice" cp JOIN "ProviderProduct" p ON p.id = cp."productId"
-    ORDER BY cp.channel, p."productCode"`;
-  return rows
-    .map(({ overrideMyr, netPriceUsd, ...row }) => ({
-      ...row,
-      price: money(overrideMyr),
-      cost: costMyr(money(netPriceUsd), next.usdMyrRate),
-      oldCost: costMyr(money(netPriceUsd), old.usdMyrRate),
-    }))
-    .filter((row) => isLoss(row) && !row.price.lessThan(row.oldCost));
+    SELECT c.channel::text AS channel, p.id AS "productId", p."productCode",
+      p."netPriceUsd"::text, cp."overrideMyr"::text
+    FROM "ProviderProduct" p CROSS JOIN "ChannelConfig" c
+    LEFT JOIN "ChannelPrice" cp ON cp.channel = c.channel AND cp."productId" = p.id
+    ORDER BY c.channel, p."productCode"`;
+  return rows.map(({ netPriceUsd, overrideMyr, ...row }) => ({
+    ...row,
+    product: { netPriceUsd: money(netPriceUsd) },
+    overrideMyr: overrideMyr === null ? null : money(overrideMyr),
+  }));
 }
+
+/** The prices that lose money under the new rule, and more than under the old one. */
+const biggerLosses = (prices: ProductPrice[], before: Setting, after: Setting) =>
+  prices
+    .filter((each) => lossOf(after, each).greaterThan(lossOf(before, each)))
+    .map((each): Loss & { isOverride: boolean } => ({
+      channel: each.channel,
+      productId: each.productId,
+      productCode: each.productCode,
+      price: priceOf(after, each),
+      cost: costMyr(each.product.netPriceUsd, after.usdMyrRate),
+      isOverride: each.overrideMyr !== null,
+    }));
 
 function refuseLosses(losses: Loss[], showCosts: boolean): void {
   if (losses.length === 0) return;
-  throw new ApiError(HttpStatus.CONFLICT, {
+  throw belowCost('These prices are below what the eSIMs cost. Confirm them', losses, showCosts);
+}
+
+const belowCost = (message: string, losses: Loss[], showCosts: boolean) =>
+  new ApiError(HttpStatus.CONFLICT, {
     code: 'BELOW_COST',
-    message: 'These prices are below what the eSIMs cost. Confirm them',
+    message,
     details: losses.map(({ channel, productId, productCode, price, cost }) => ({
       channel,
       productId,
@@ -457,7 +512,6 @@ function refuseLosses(losses: Loss[], showCosts: boolean): void {
       ...(showCosts && { costMyr: toText(cost) }),
     })),
   });
-}
 
 const MESSAGES: Partial<Record<LimitViolation['code'], string>> = {
   PRICE_RATIO: 'The highest price of a listing would be too far above its lowest',

@@ -13,9 +13,12 @@ export interface MarketplaceReply {
 const isObject = (value: unknown): value is Json =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/** Stands for a code that isn't plain, so nobody knows what it means. */
+export const UNREADABLE_CODE = 'unreadable code';
+
 /** Codes come from outside and end up in logs, so only short plain ones are kept. */
 export const plainCode = (value: unknown): string =>
-  typeof value === 'string' && /^[\w.-]{1,80}$/.test(value) ? value : 'unreadable code';
+  typeof value === 'string' && /^[\w.-]{1,80}$/.test(value) ? value : UNREADABLE_CODE;
 
 /** Names the problem only: the message of a failed fetch can hold the address, and so a token. */
 function reasonOf(error: unknown): string {

@@ -19,7 +19,12 @@ import {
   type PublishInput,
   WrongCurrencyError,
 } from './channel-adapter.js';
-import { type MarketplaceReply, plainCode, sendToMarketplace } from './marketplace-http.js';
+import {
+  type MarketplaceReply,
+  plainCode,
+  sendToMarketplace,
+  UNREADABLE_CODE,
+} from './marketplace-http.js';
 import {
   MarketplaceTokens,
   type NewTokens,
@@ -599,12 +604,17 @@ const PASSING_ERRORS = new Set([
   'invalid_access_token',
 ]);
 
-/** Also our access to the shop: that is no fault of a price, and passes once someone restores it. */
+/**
+ * UNCONFIRMED: which errors of v2.product.update_price are not about the prices. Besides those that
+ * pass, that is our access to the shop, until someone restores it, and a code that we can't read. Any
+ * other counts as a refusal.
+ */
 const NOT_ABOUT_PRICES = new Set([
   ...PASSING_ERRORS,
   'error_auth',
   'error_permission',
   'error_shop',
+  UNREADABLE_CODE,
 ]);
 
 /**

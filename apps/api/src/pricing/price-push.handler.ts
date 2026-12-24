@@ -18,10 +18,15 @@ import { type PricedListing, type PricedVariation, priceOf, readPriceBook } from
 
 const MINUTE_MS = 60_000;
 /**
- * Renewed before each call to the marketplace, and much longer than one can take. So no call of a job
- * that has lost its lease can still arrive after those of the next one.
+ * Renewed before a call to the marketplace once less than half is left. That is much longer than a
+ * call can take, so no job can still be sending when the next one takes over.
  */
 const LEASE_MS = 5 * MINUTE_MS;
+/**
+ * How long nothing is sent for a listing after a call without an answer: the marketplace may still
+ * be working on it, and its old price must not arrive after a newer one.
+ */
+const NO_ANSWER_HOLD_MS = MINUTE_MS;
 /** For a job that finds the listing taken. */
 const WAIT_MS = 15_000;
 /** The sweep leaves a listing alone for this long after its last event. */
@@ -33,6 +38,11 @@ interface Lease {
   listingId: string;
   /** Marks the lease as this job's. Changes when it is renewed. */
   until: Date;
+  /** The database's time and this process's when the job started, to tell the time without asking. */
+  startedAt: Date;
+  startedMs: number;
+  /** Whether a call was made, so that a price may be on its way. */
+  hasSent: boolean;
 }
 
 /** A price as text, on its way to the marketplace. */
@@ -70,8 +80,7 @@ export class PricePushHandler implements OnModuleInit {
   }
 
   private async handle(listingId: string, eventId: string): Promise<void> {
-    const startedAt = await this.clock.now(this.db);
-    const lease = await this.claim(listingId, startedAt);
+    const lease = await this.claim(listingId);
     if (lease === 'TAKEN') {
       return this.throwUnlessReplaced(
         listingId,
@@ -82,7 +91,7 @@ export class PricePushHandler implements OnModuleInit {
     if (!lease) return;
     let failure: RetryLater | UnrecoverableError | null;
     try {
-      failure = await this.send(lease, startedAt);
+      failure = await this.send(lease);
     } catch (error) {
       await this.release(lease).catch(() => {});
       if (!(error instanceof LeaseLostError)) throw error;
@@ -100,7 +109,10 @@ export class PricePushHandler implements OnModuleInit {
   }
 
   /** Null if nothing may be sent for this listing. */
-  private async claim(listingId: string, now: Date): Promise<Lease | 'TAKEN' | null> {
+  private async claim(listingId: string): Promise<Lease | 'TAKEN' | null> {
+    // Before the other, so that the lease never seems to last longer than it does.
+    const startedMs = this.clock.monotonic();
+    const now = await this.clock.now(this.db);
     const until = new Date(now.getTime() + LEASE_MS);
     const { count } = await this.db.listing.updateMany({
       where: {
@@ -109,15 +121,12 @@ export class PricePushHandler implements OnModuleInit {
       },
       data: { pushLeasedUntil: until },
     });
-    if (count === 1) return { listingId, until };
+    if (count === 1) return { listingId, until, startedAt: now, startedMs, hasSent: false };
     return (await this.db.listing.count({ where: pushable(listingId) })) === 1 ? 'TAKEN' : null;
   }
 
-  /** Returns what the job has to throw. The lease has ended by then. */
-  private async send(
-    lease: Lease,
-    startedAt: Date,
-  ): Promise<RetryLater | UnrecoverableError | null> {
+  /** Returns what the job has to throw. The lease has ended by then, or is held for a while. */
+  private async send(lease: Lease): Promise<RetryLater | UnrecoverableError | null> {
     // Read after the claim, so that these are newer than anything that was sent before.
     const book = await readPriceBook(this.db, [lease.listingId]);
     const [listing] = book.listings;
@@ -132,10 +141,11 @@ export class PricePushHandler implements OnModuleInit {
       await this.release(lease);
       return null;
     }
+    lease.hasSent = true;
     const results = await this.adapters
       .of(listing.channel as Marketplace)
       .updatePrices(listing.externalItemId!, prices, () => this.renew(lease));
-    return this.save(lease, startedAt, prices, results);
+    return this.save(lease, prices, results);
   }
 
   /**
@@ -144,11 +154,12 @@ export class PricePushHandler implements OnModuleInit {
    */
   private save(
     lease: Lease,
-    startedAt: Date,
     prices: SentPrice[],
     results: PriceResult[],
   ): Promise<RetryLater | UnrecoverableError | null> {
-    const { listingId, until } = lease;
+    const { listingId, until, startedAt } = lease;
+    // Of any price: also one that an edit has overtaken may still arrive.
+    const isHeld = results.some(({ outcome }) => outcome === 'NO_ANSWER');
     return this.db.runInTransaction(async (tx) => {
       await lockListings(tx, [listingId]);
       const { pushLeasedUntil, pushFailingSince } = await tx.listing.findUniqueOrThrow({
@@ -189,14 +200,19 @@ export class PricePushHandler implements OnModuleInit {
       );
       await tx.listing.update({
         where: { id: listingId },
-        data: { pushLeasedUntil: null, pushFailingSince: hasGivenUp ? null : failingSince },
+        data: {
+          pushLeasedUntil: isHeld ? this.fromNow(lease, NO_ANSWER_HOLD_MS) : null,
+          pushFailingSince: hasGivenUp ? null : failingSince,
+        },
       });
       const saved = new Set(rows.map(({ id }) => id));
       // Changed since they were read. A job for that may have come and gone while this one ran.
       if (due.some(({ id }) => !saved.has(id))) {
         await this.outbox.add(tx, [{ type: 'listing.prices_changed', entityId: listingId }]);
       }
-      return failure;
+      return failure instanceof RetryLater
+        ? new RetryLater(Math.max(failure.delayMs, NO_ANSWER_HOLD_MS), failure.message)
+        : failure;
     });
   }
 
@@ -209,9 +225,10 @@ export class PricePushHandler implements OnModuleInit {
     throw failure;
   }
 
-  /** Changes `lease`. Throws if another job has taken over. */
+  /** Changes `lease` if less than half of it is left. Throws if another job has taken over. */
   private async renew(lease: Lease): Promise<void> {
-    const until = new Date((await this.clock.now(this.db)).getTime() + LEASE_MS);
+    if (lease.until > this.fromNow(lease, LEASE_MS / 2)) return;
+    const until = this.fromNow(lease, LEASE_MS);
     const { count } = await this.db.listing.updateMany({
       where: { id: lease.listingId, pushLeasedUntil: lease.until },
       data: { pushLeasedUntil: until },
@@ -220,11 +237,17 @@ export class PricePushHandler implements OnModuleInit {
     lease.until = until;
   }
 
-  private async release({ listingId, until }: Lease): Promise<void> {
+  /** After an error it isn't known how the calls ended, so then they count as without an answer. */
+  private async release(lease: Lease): Promise<void> {
     await this.db.listing.updateMany({
-      where: { id: listingId, pushLeasedUntil: until },
-      data: { pushLeasedUntil: null },
+      where: { id: lease.listingId, pushLeasedUntil: lease.until },
+      data: { pushLeasedUntil: lease.hasSent ? this.fromNow(lease, NO_ANSWER_HOLD_MS) : null },
     });
+  }
+
+  /** The database's time in `ms` from now, without a statement. */
+  private fromNow({ startedAt, startedMs }: Lease, ms: number): Date {
+    return new Date(Math.round(startedAt.getTime() + this.clock.monotonic() - startedMs + ms));
   }
 }
 

@@ -359,16 +359,48 @@ describe('the pricing settings', () => {
   });
 
   it('want a markup under 1 confirmed, and overrides that fall under the cost', async () => {
-    const low = { markup: '0.9' };
-    await expect(setRate('4', low)).rejects.toMatchObject({ code: 'BELOW_COST' });
     await set({ '1GB/4d': '11.60' }, { channel: 'LAZADA' });
-    await set({ '1GB/5d': '1.00' }, { channel: 'LAZADA', confirmBelowCost: true });
     await expect(setRate('4.10')).rejects.toMatchObject({
       code: 'BELOW_COST',
-      // The other one was confirmed already.
-      details: [{ priceMyr: '11.60', costMyr: '11.81' }],
+      details: [{ channel: 'LAZADA', priceMyr: '11.60', costMyr: '11.81' }],
     });
-    await setRate('4.10', { confirmBelowCost: true });
+    // A markup under 1 is about every default price, and names the overrides besides.
+    const low = await setRate('4.10', { markup: '0.9' }).catch((body: unknown) => body);
+    expect(low).toMatchObject({
+      code: 'BELOW_COST',
+      message: expect.stringContaining('markup under 1'),
+      details: [{ channel: 'LAZADA', priceMyr: '11.60', costMyr: '11.81' }],
+    });
+    await expect(setRate('4', { markup: '0.9' })).rejects.toMatchObject({ details: [] });
+    await setRate('4.10', { markup: '0.9', confirmBelowCost: true });
+  });
+
+  it('want a loss confirmed that a cost change has caused, once they make it bigger', async () => {
+    await set({ '1GB/4d': '12.00' }, { channel: 'LAZADA' });
+    await db.providerProduct.update({
+      where: { id: prices.productId('1GB/4d') },
+      data: { netPriceUsd: '3.10' },
+    });
+    await expect(setRate('4.10')).rejects.toMatchObject({
+      code: 'BELOW_COST',
+      details: [{ channel: 'LAZADA', priceMyr: '12.00', costMyr: '12.71' }],
+    });
+    // It costs 12.09 then, instead of 12.40.
+    await setRate('3.90');
+  });
+
+  it('want default prices confirmed that rounding puts under the cost', async () => {
+    const error = (await setRate('4.03', { markup: '1' }).catch((body: unknown) => body)) as {
+      code: string;
+      details: { productId: string; channel: string; priceMyr: string }[];
+    };
+    expect(error.code).toBe('BELOW_COST');
+    // USD 2.88 x 4.03 is 11.6064, sold at 11.61.
+    expect(error.details.some(({ productId }) => productId === prices.productId('1GB/4d'))).toBe(false);
+    const perChannel = (name: string) =>
+      error.details.filter(({ channel }) => channel === name).length;
+    expect(perChannel('SHOPEE')).toBeGreaterThan(0);
+    expect(perChannel('SHOPEE')).toBe(perChannel('WEBSITE'));
   });
 
   it('may change while a listing is in breach, if that gets no worse', async () => {
@@ -377,6 +409,25 @@ describe('the pricing settings', () => {
     await setRate('4.10');
     expect(await isBreached()).toBe(true);
     expect(await events()).not.toContain(prices.shopee);
+  });
+
+  it('may change when only rounding makes the ratio of a listing in breach bigger', async () => {
+    await breach();
+    // 113.88 / 12.00 is 9.4900 times, and 116.73 / 12.30 is 9.4902.
+    const preview = await admin.post('/admin/settings/pricing/preview', {
+      markup: '1.5',
+      usdMyrRate: '4.1',
+    });
+    expect(preview.body.violations).toEqual([]);
+    await setRate('4.10');
+    expect(await isBreached()).toBe(true);
+  });
+
+  it('are refused if an override makes the ratio of a listing in breach really bigger', async () => {
+    await breach();
+    await set({ '3GB/12d': '113.88' });
+    await expect(setRate('3.90')).rejects.toMatchObject({ code: 'PRICE_RATIO' });
+    await setRate('4.10');
   });
 
   it.each([
@@ -463,6 +514,7 @@ describe('the price list', () => {
         defaultMyr: '17.28',
         overrideMyr: '18.00',
         priceMyr: '18.00',
+        isBelowCost: false,
         listing: { id: prices.shopee, title: CHINA, status: 'LIVE', limitBreach: false },
         push: { status: 'PENDING', lastAcceptedMyr: '17.28', error: null },
         costUsd: '2.88',
@@ -475,7 +527,31 @@ describe('the price list', () => {
   it('shows Finance the cost, and Operations nothing of it', async () => {
     expect((await list({ limit: 1 }, finance)).items[0]).toHaveProperty('costUsd');
     const text = JSON.stringify(await list({ limit: 100 }, operations));
-    expect(text).not.toMatch(/cost|margin/i);
+    // All they learn is whether a price is below cost.
+    expect(text.replaceAll('"isBelowCost":false', '')).not.toMatch(/cost|margin/i);
+  });
+
+  it('shows everyone which prices are below cost, and nothing more of the cost', async () => {
+    await set({ '1GB/4d': '11.00', '1GB/5d': '30.00' }, { channel: 'LAZADA', confirmBelowCost: true });
+    const query = { channel: 'LAZADA', belowCost: 'true' };
+    const { items } = await list(query, operations);
+    expect(items).toMatchObject([
+      { productId: prices.productId('1GB/4d'), priceMyr: '11.00', isBelowCost: true },
+    ]);
+    expect(JSON.stringify(items)).not.toMatch(/costMyr|costUsd|margin|11\.52|2\.88/);
+    expect((await list({ belowCost: 'true' })).items).toEqual([]);
+    const others = await list({ ...query, belowCost: 'false', search: await codeOf('1GB/4d') });
+    expect(others.items).toEqual([]);
+  });
+
+  it('filters by breach', async () => {
+    expect((await list({ breach: 'true' })).items).toEqual([]);
+    await breach();
+    const { items } = await list({ breach: 'true', limit: 100 });
+    expect(items).toHaveLength(prices.productIds.length);
+    expect(items[0].listing).toMatchObject({ id: prices.shopee, limitBreach: true });
+    const code = await codeOf('1GB/4d');
+    expect((await list({ breach: 'false', search: code })).items).toEqual([]);
   });
 
   it('comes in pages that hold every product once', async () => {

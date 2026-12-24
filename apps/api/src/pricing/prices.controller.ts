@@ -25,15 +25,18 @@ import { SettingsController } from './settings.controller.js';
 /** As many as there are products. */
 const MAX_CHANGES = 570;
 
+const flag = z
+  .enum(['true', 'false'])
+  .transform((value) => value === 'true')
+  .optional();
 const listQuery = z.strictObject({
   channel: z.enum(Channel),
   destination: id.optional(),
   search: z.string().trim().pipe(text(100)).optional(),
   pushStatus: z.enum(PushStatus).optional(),
-  overridden: z
-    .enum(['true', 'false'])
-    .transform((value) => value === 'true')
-    .optional(),
+  overridden: flag,
+  belowCost: flag,
+  breach: flag,
   cursor: text(200).optional(),
   limit,
 });

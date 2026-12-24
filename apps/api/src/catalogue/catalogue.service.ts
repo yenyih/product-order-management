@@ -8,6 +8,7 @@ import {
 import { Clock } from '../clock.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
+import type { CostChange } from '../pricing/pricing.service.js';
 
 export type SyncResult = { inserted: number; costChanged: number; delisted: number };
 
@@ -51,14 +52,14 @@ export class CatalogueService {
 
   /**
    * Saves the products, in the caller's transaction. Rows that already match aren't written, so
-   * `lastSyncedAt` is when a sync last changed the product. `repriced` holds the ids of those with a
-   * new cost.
+   * `lastSyncedAt` is when a sync last changed the product. `repriced` holds those with a new
+   * cost.
    */
   async write(
     tx: Tx,
     products: ProviderProductInput[],
     { now, present, isComplete, delistAfterMs }: WriteOptions,
-  ): Promise<SyncResult & { repriced: string[] }> {
+  ): Promise<SyncResult & { repriced: CostChange[] }> {
     // One sync at a time, so the costs read below can't be out of date when they are replaced.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('catalogue-sync'))`;
     await addDestinations(tx);
@@ -119,11 +120,11 @@ async function delist(tx: Tx, ids: string[], now: Date, cutoff: Date): Promise<n
 async function writeProducts(
   tx: Tx,
   products: ProviderProductInput[],
-): Promise<{ inserted: number; repriced: string[] }> {
+): Promise<{ inserted: number; repriced: CostChange[] }> {
   const column = <T>(value: (product: ProviderProductInput) => T) => products.map(value);
 
   // `old` sees the table as it was before this statement. Rows are written in code order.
-  const [written] = await tx.$queryRaw<[{ inserted: number; repriced: string[] }]>`
+  const [written] = await tx.$queryRaw<[{ inserted: number; repriced: CostChange[] }]>`
     WITH input AS (
       SELECT * FROM unnest(
         ${column((p) => p.productCode)}::text[],
@@ -175,12 +176,13 @@ async function writeProducts(
       SELECT w.id, o."netPriceUsd", w."netPriceUsd"
       FROM written w JOIN old o USING ("productCode")
       WHERE w."netPriceUsd" <> o."netPriceUsd"
-      RETURNING "productId"
+      RETURNING "productId", "oldUsd"
     )
     SELECT
       (SELECT count(*) FROM written w
         WHERE NOT EXISTS (SELECT 1 FROM old o WHERE o."productCode" = w."productCode")
       )::int AS inserted,
-      ARRAY(SELECT "productId"::text FROM repriced) AS repriced`;
+      (SELECT COALESCE(json_agg(json_build_object(
+        'productId', "productId", 'oldUsd', "oldUsd"::text)), '[]') FROM repriced) AS repriced`;
   return written;
 }

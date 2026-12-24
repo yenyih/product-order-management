@@ -2,7 +2,7 @@ import { Logger } from '@nestjs/common';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CatalogueSync } from '../src/catalogue/catalogue-sync.service.js';
 import { Clock } from '../src/clock.js';
-import type { PrismaService } from '../src/db/prisma.service.js';
+import { PrismaService } from '../src/db/prisma.service.js';
 import { ProviderClient } from '../src/provider/provider.client.js';
 import { startTestApp, type TestApp } from './helpers/containers.js';
 import { countQueries } from './helpers/count-queries.js';
@@ -255,6 +255,21 @@ describe('the daily run', () => {
     expect((await cursor())!.lastPolledAt.getTime()).toBeGreaterThan(0);
   });
 
+  it('logs when the next try after a failure is due', async () => {
+    const errors = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => {});
+    listed.splice(0);
+    await runAt(0);
+    const { failedAt } = (await cursor())!;
+    const due = new Date(failedAt!.getTime() + HOUR).toISOString();
+    expect(errors).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(due));
+    // Nothing was saved about this one, so it doesn't wait for an hour.
+    const workerDb = worker.app.get(PrismaService);
+    vi.spyOn(workerDb.syncCursor, 'createMany').mockRejectedValueOnce(new Error('down'));
+    errors.mockClear();
+    await runAt(2 * HOUR);
+    expect(errors).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('5 minutes'));
+  });
+
   it('is done by one worker at a time', async () => {
     const calls = runs();
     await Promise.all([sync.runIfDue(), sync.runIfDue(), sync.runIfDue()]);
@@ -286,11 +301,45 @@ describe('POST /admin/catalogue/sync', () => {
     await runAt(0);
     setCost('1GB/4d', 3);
     const { status, body } = await start();
-    const found = { products: 570, rejected: 0, inserted: 0, costChanged: 1, delisted: 0 };
+    const found = {
+      products: 570,
+      rejected: 0,
+      inserted: 0,
+      costChanged: 1,
+      delisted: 0,
+      belowCost: { WEBSITE: 0, SHOPEE: 0, LAZADA: 0 },
+      breached: 0,
+    };
     expect([status, body]).toEqual([200, found]);
     expect(await db.auditLog.findMany()).toMatchObject([
       { actorId: admin.user.id, action: 'catalogue.sync', entityId: SOURCE, after: found },
     ]);
+  });
+
+  it('says how many prices are below cost and listings in breach because of it', async () => {
+    await runAt(0);
+    await set({ '1GB/4d': '12.00', '1GB/5d': '1.00' }, { channel: 'LAZADA', confirmBelowCost: true });
+    await set({ '3GB/12d': '113.88' });
+    await db.auditLog.deleteMany();
+    const lines = vi.spyOn(Logger.prototype, 'log');
+    // Now 12.40 and under the override. The other override was under its cost before.
+    setCost('1GB/4d', 3.1);
+    setCost('1GB/5d', 3.6);
+    // 12.00 on Shopee, which is 9.49 times under the highest.
+    setCost('1GB/6d', 2);
+    const { body } = await start();
+    const found = { belowCost: { WEBSITE: 0, SHOPEE: 0, LAZADA: 1 }, breached: 1 };
+    expect(body).toMatchObject(found);
+    expect(await db.auditLog.findMany()).toMatchObject([{ after: found }]);
+    const said = lines.mock.calls.map(([line]) => String(line)).find((line) => /570 products/.test(line));
+    expect(said).toMatch(/in breach: 1/);
+    expect(said).toMatch(/LAZADA 1/);
+    expect(said).not.toMatch(/12\.40|3\.1/);
+    // It stays so, and is not news the second time.
+    expect((await start()).body).toMatchObject({
+      belowCost: { WEBSITE: 0, SHOPEE: 0, LAZADA: 0 },
+      breached: 0,
+    });
   });
 
   it('is refused while one is running', async () => {

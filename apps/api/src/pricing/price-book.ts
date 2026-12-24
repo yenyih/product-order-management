@@ -212,9 +212,22 @@ export const priceOf = (
   { product, overrideMyr }: { product: { netPriceUsd: Decimal }; overrideMyr: Decimal | null },
 ): Decimal => effectivePrice(defaultPrice(product.netPriceUsd, rule), overrideMyr);
 
+/** As `priceOf`, but a default price is not rounded. */
+const exactPriceOf = (rule: PricingRule, { product, overrideMyr }: PricedVariation): Decimal =>
+  overrideMyr ?? product.netPriceUsd.times(money(rule.markup)).times(money(rule.usdMyrRate));
+
 /** What one eSIM costs us, not rounded, so that a price can be compared with it. */
 export const costMyr = (netPriceUsd: Decimal, usdMyrRate: Decimal): Decimal =>
   netPriceUsd.times(usdMyrRate);
+
+/** How far a price is under the cost, or zero. */
+export function lossOf(
+  setting: Pick<Setting, 'markup' | 'usdMyrRate'>,
+  priced: { product: { netPriceUsd: Decimal }; overrideMyr: Decimal | null },
+): Decimal {
+  const loss = costMyr(priced.product.netPriceUsd, setting.usdMyrRate).minus(priceOf(setting, priced));
+  return loss.greaterThan('0') ? loss : money('0');
+}
 
 const LIMIT_CODES = ['TOO_MANY_TIERS', 'TOO_MANY_VARIATIONS', 'PRICE_RATIO'] as const;
 
@@ -260,7 +273,7 @@ export function brokenLimits(book: PriceBook, listing: PricedListing): BrokenLim
     new Map(variations.map(({ product }) => [product.productCode, product])),
   ).filter(({ code }) => (LIMIT_CODES as readonly string[]).includes(code));
   if (violations.length === 0) return [];
-  const [lowest, highest] = extremes(book, listing);
+  const [lowest, highest] = extremes(book, listing, priceOf);
   const tagOf = (variation: PricedVariation): PriceTag => ({
     productCode: variation.product.productCode,
     sku: variation.sku,
@@ -277,9 +290,9 @@ export function brokenLimits(book: PriceBook, listing: PricedListing): BrokenLim
   }));
 }
 
-function extremes({ setting }: PriceBook, listing: PricedListing) {
+function extremes({ setting }: PriceBook, listing: PricedListing, price: typeof exactPriceOf) {
   const byPrice = [...listing.variations].sort((a, b) =>
-    priceOf(setting, a).comparedTo(priceOf(setting, b)),
+    price(setting, a).comparedTo(price(setting, b)),
   );
   return [byPrice[0]!, byPrice.at(-1)!] as const;
 }
@@ -287,8 +300,16 @@ function extremes({ setting }: PriceBook, listing: PricedListing) {
 /**
  * The limits that `after` breaks and `before` didn't, or not as badly: a listing that was in breach
  * may be improved in steps. Both hold the same listings with the same variations.
+ *
+ * `ignoreRounding` is for a change of the rule: that moves all default prices alike, so in a listing
+ * that is in breach already, rounding alone doesn't make it worse.
  */
-export function newlyBroken(before: PriceBook, after: PriceBook): BrokenLimit[] {
+export function newlyBroken(
+  before: PriceBook,
+  after: PriceBook,
+  { ignoreRounding = false } = {},
+): BrokenLimit[] {
+  const price = ignoreRounding ? exactPriceOf : priceOf;
   const old = new Map(before.listings.map((listing) => [listing.id, listing]));
   return after.listings.flatMap((listing) => {
     const broken = brokenLimits(after, listing);
@@ -296,7 +317,7 @@ export function newlyBroken(before: PriceBook, after: PriceBook): BrokenLimit[] 
     const was = old.get(listing.id)!;
     const codes = brokenLimits(before, was).map(({ violation }) => violation.code);
     const isWorse = {
-      PRICE_RATIO: () => hasWorseRatio([before, was], [after, listing]),
+      PRICE_RATIO: () => hasWorseRatio([before, was], [after, listing], price),
       TOO_MANY_VARIATIONS: () => isStricter(before, after, listing.channel, 'maxVariations'),
       TOO_MANY_TIERS: () => false,
     };
@@ -309,9 +330,13 @@ export function newlyBroken(before: PriceBook, after: PriceBook): BrokenLimit[] 
 type Priced = [PriceBook, PricedListing];
 
 /** Either the ratio has grown, or what is allowed has shrunk. */
-function hasWorseRatio([before, was]: Priced, [after, is]: Priced): boolean {
-  const [oldLow, oldHigh] = extremes(before, was).map((each) => priceOf(before.setting, each));
-  const [low, high] = extremes(after, is).map((each) => priceOf(after.setting, each));
+function hasWorseRatio(
+  [before, was]: Priced,
+  [after, is]: Priced,
+  price: typeof exactPriceOf,
+): boolean {
+  const [oldLow, oldHigh] = extremes(before, was, price).map((each) => price(before.setting, each));
+  const [low, high] = extremes(after, is, price).map((each) => price(after.setting, each));
   // Multiplied, not divided: exact, and safe with a price of zero.
   if (high!.times(oldLow!).greaterThan(oldHigh!.times(low!))) return true;
   return isStricter(before, after, is.channel, 'maxPriceRatio');

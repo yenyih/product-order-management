@@ -5,7 +5,7 @@ import { Clock } from '../clock.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import { check } from '../http/refusal.js';
-import { PricingService } from '../pricing/pricing.service.js';
+import { type CostEffects, PricingService } from '../pricing/pricing.service.js';
 import { ProviderClient } from '../provider/provider.client.js';
 import { ProviderError } from '../provider/provider.types.js';
 import { CatalogueService, type SyncResult } from './catalogue.service.js';
@@ -20,7 +20,7 @@ const DELIST_AFTER_MS = 20 * HOUR_MS;
 /** The row of SyncCursor. Its `lastPolledAt` is when the last run that succeeded was started. */
 const SOURCE = 'PROVIDER:PRODUCTS';
 
-export interface SyncReport extends SyncResult {
+export interface SyncReport extends SyncResult, CostEffects {
   /** Rows that could be read, and those that could not. */
   products: number;
   rejected: number;
@@ -42,6 +42,7 @@ export class CatalogueSync {
 
   /** Once a day, and an hour after a run that failed. Logs what goes wrong instead of throwing it. */
   async runIfDue(): Promise<void> {
+    let nextTry: Date | null = null;
     try {
       const now = await this.clock.now(this.db);
       const until = await this.lease(now, {
@@ -50,9 +51,11 @@ export class CatalogueSync {
           { OR: [{ failedAt: null }, { failedAt: { lte: new Date(now.getTime() - RETRY_AFTER_MS) } }] },
         ],
       });
-      if (until) await this.run(now, until, null);
+      if (until) await this.run(now, until, null, (at) => (nextTry = at));
     } catch (error) {
-      this.logger.error(`The catalogue sync failed, next try in an hour: ${reasonOf(error)}`);
+      // Without that time, it is due again as soon as someone looks.
+      const when = nextTry ? `from ${(nextTry as Date).toISOString()}` : 'in 5 minutes';
+      this.logger.error(`The catalogue sync failed, next try ${when}: ${reasonOf(error)}`);
     }
   }
 
@@ -82,7 +85,13 @@ export class CatalogueSync {
     return count === 1 ? until : null;
   }
 
-  private async run(now: Date, until: Date, actorId: string | null): Promise<SyncReport> {
+  /** Tells `onFailure` when the timer tries again, once that is saved. */
+  private async run(
+    now: Date,
+    until: Date,
+    actorId: string | null,
+    onFailure: (nextTry: Date) => void = () => {},
+  ): Promise<SyncReport> {
     const lease = { source: SOURCE, leasedUntil: until };
     try {
       const { products, rejected } = await this.provider.listProducts();
@@ -105,8 +114,9 @@ export class CatalogueSync {
           isComplete: present.length === codes.length,
           delistAfterMs: DELIST_AFTER_MS,
         });
-        await this.pricing.onCostChange(tx, repriced);
-        const found = { products: products.length, rejected: rejected.length, ...result };
+        const effects = await this.pricing.onCostChange(tx, repriced);
+        const read = { products: products.length, rejected: rejected.length };
+        const found = { ...read, ...result, ...effects };
         if (actorId) {
           await this.audit.record(tx, [
             {
@@ -124,17 +134,20 @@ export class CatalogueSync {
       this.log(report, rejected);
       return report;
     } catch (error) {
-      await this.db.syncCursor
+      const { count } = await this.db.syncCursor
         .updateMany({ where: lease, data: { leasedUntil: null, failedAt: now } })
-        .catch(() => {});
+        .catch(() => ({ count: 0 }));
+      if (count === 1) onFailure(new Date(now.getTime() + RETRY_AFTER_MS));
       throw error;
     }
   }
 
   private log(report: SyncReport, rejected: { reason: string }[]): void {
-    const { products, inserted, costChanged, delisted } = report;
+    const { products, inserted, costChanged, delisted, belowCost, breached } = report;
+    const losses = Object.entries(belowCost).map(([channel, count]) => `${channel} ${count}`);
     this.logger.log(
-      `Read ${products} products: ${inserted} new, ${costChanged} with a new cost, ${delisted} off sale`,
+      `Read ${products} products: ${inserted} new, ${costChanged} with a new cost, ${delisted} off ` +
+        `sale. Prices newly below cost: ${losses.join(', ')}. Listings newly in breach: ${breached}`,
     );
     if (rejected.length === 0) return;
     const reasons = rejected.slice(0, 5).map(({ reason }) => reason);

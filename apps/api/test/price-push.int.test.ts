@@ -161,6 +161,80 @@ describe('a changed price', () => {
   });
 });
 
+describe('the lease of a push', () => {
+  /** A Lazada listing with this many prices to send, one of which Lazada may refuse. */
+  async function pending(count: number, isOneBad = false) {
+    const { listingId } = await prices.variation('1GB/4d', 'LAZADA');
+    const ids = (
+      await db.listingVariation.findMany({ where: { listingId }, take: count, orderBy: { id: 'asc' } })
+    ).map(({ id }) => id);
+    expect(ids).toHaveLength(count);
+    await db.listingVariation.updateMany({
+      where: { id: { in: ids } },
+      data: { pushStatus: 'PENDING' },
+    });
+    if (isOneBad) {
+      await db.listingVariation.update({ where: { id: ids[0]! }, data: { externalSkuId: 'GONE' } });
+    }
+    return listingId;
+  }
+
+  it('costs no statements for more calls to the marketplace', async () => {
+    // Takes a token.
+    await push(await pending(1));
+    const count = async (...args: Parameters<typeof pending>) => {
+      const listingId = await pending(...args);
+      const before = await callsTo('LAZADA');
+      const { count: statements } = await countQueries(() => push(listingId));
+      return [statements, (await callsTo('LAZADA')) - before];
+    };
+    const [one] = await count(1);
+    expect(await count(50)).toEqual([one, 3]);
+    expect(await count(20, true)).toEqual([one, 21]);
+  });
+
+  it('is renewed by a slow push, which keeps it', async () => {
+    const listingId = await pending(50);
+    const clock = worker.app.get(Clock);
+    const monotonic = clock.monotonic.bind(clock);
+    let passed = 0;
+    vi.spyOn(clock, 'monotonic').mockImplementation(() => monotonic() + passed);
+    const until = async () =>
+      (await db.listing.findUniqueOrThrow({ where: { id: listingId } })).pushLeasedUntil!.getTime();
+    const adapter = worker.app.get(ChannelAdapters).of('LAZADA');
+    const send = adapter.updatePrices.bind(adapter);
+    const left: number[] = [];
+    vi.spyOn(adapter, 'updatePrices').mockImplementationOnce(async (item, list, between) => {
+      const start = await until();
+      return send(item, list, async () => {
+        passed += 2 * 60_000;
+        await between?.();
+        left.push(Math.round(((await until()) - start) / 60_000));
+      });
+    });
+    await push(listingId);
+    // Not after 2 minutes, and after 4 for another 5.
+    expect(left).toEqual([0, 4]);
+    expect(await db.listingVariation.count({ where: { listingId, pushStatus: 'PENDING' } })).toBe(0);
+    expect(await until().catch(() => null)).toBeNull();
+  });
+
+  it('can be taken over once it has ended', async () => {
+    await set({ '1GB/4d': '18.00' });
+    const leaseUntil = (ms: number) =>
+      db.listing.update({
+        where: { id: prices.shopee },
+        data: { pushLeasedUntil: new Date(Date.now() + ms) },
+      });
+    await leaseUntil(60_000);
+    await expect(push()).rejects.toBeInstanceOf(RetryLater);
+    await leaseUntil(-1000);
+    await push();
+    expect(await stateOf('1GB/4d')).toEqual(['SYNCED', '18.00', null]);
+    expect(await lease()).toBeNull();
+  });
+});
+
 describe('a push that overlaps', () => {
   it('an edit leaves the price PENDING, and sends the new one after it', async () => {
     await set({ '1GB/4d': '18.00' });
@@ -350,15 +424,45 @@ describe('a marketplace that gives no answer', () => {
     await mocks.scenario(`${nameOf(channel)}.products`, behaviour);
     const error = await push(listing.listingId).catch((failure: unknown) => failure);
     expect(error).toBeInstanceOf(RetryLater);
-    expect((error as RetryLater).delayMs).toBeGreaterThanOrEqual(30_000);
+    expect((error as RetryLater).delayMs).toBeGreaterThanOrEqual(60_000);
     expect(await stateOf('1GB/4d', channel)).toEqual(['PENDING', '17.28', expect.any(String)]);
     expect(await callsTo(channel)).toBe(1);
+    later(61_000);
     await worker.runAllJobs();
     expect(await stateOf('1GB/4d', channel)).toEqual(['SYNCED', '18.00', null]);
     const { pushFailingSince } = await db.listing.findUniqueOrThrow({
       where: { id: listing.listingId },
     });
     expect(pushFailingSince).toBeNull();
+  });
+
+  it('holds back an edit for 60 seconds, as the old price may still take effect', async () => {
+    await set({ '1GB/4d': '18.00' });
+    await mocks.scenario('shopee.products', 'timeout_after_accept');
+    await expect(push()).rejects.toBeInstanceOf(RetryLater);
+    await set({ '1GB/4d': '19.00' });
+    await expect(push()).rejects.toBeInstanceOf(RetryLater);
+    later(50_000);
+    await expect(push()).rejects.toBeInstanceOf(RetryLater);
+    expect(await callsTo('SHOPEE')).toBe(1);
+    vi.restoreAllMocks();
+    later(61_000);
+    await worker.runAllJobs();
+    expect(await callsTo('SHOPEE')).toBe(2);
+    expect(await atMarketplace('1GB/4d')).toBe('19.00');
+    expect(await stateOf('1GB/4d')).toEqual(['SYNCED', '19.00', null]);
+  });
+
+  it('holds back an edit too that came during the call', async () => {
+    await set({ '1GB/4d': '18.00' });
+    await mocks.scenario('shopee.products', 'timeout_after_accept');
+    during('SHOPEE', () => set({ '1GB/4d': '19.00' }));
+    await push();
+    await expect(push()).rejects.toBeInstanceOf(RetryLater);
+    expect(await callsTo('SHOPEE')).toBe(1);
+    later(61_000);
+    await worker.runAllJobs();
+    expect(await stateOf('1GB/4d')).toEqual(['SYNCED', '19.00', null]);
   });
 
   it('keeps what was accepted before', async () => {
@@ -394,7 +498,9 @@ describe('a marketplace that gives no answer', () => {
     expect((await admin.post('/admin/prices/push', { listingId: prices.shopee })).status).toBe(200);
     await mocks.scenario('shopee.products', 'fail');
     // The 24 hours start again.
-    await expect(push()).rejects.toBeInstanceOf(RetryLater);
+    later(26 * HOUR);
+    await expect(push()).rejects.toThrow('HTTP 500');
+    expect((await stateOf('1GB/4d'))[0]).toBe('PENDING');
   });
 
   it('does not count the time that prices were held back', async () => {
@@ -403,19 +509,26 @@ describe('a marketplace that gives no answer', () => {
     await expect(push()).rejects.toBeInstanceOf(RetryLater);
     await db.listing.update({
       where: { id: prices.shopee },
-      data: { limitBreach: true, pushFailingSince: new Date(Date.now() - 48 * HOUR) },
+      data: {
+        limitBreach: true,
+        pushFailingSince: new Date(Date.now() - 48 * HOUR),
+        pushLeasedUntil: null,
+      },
     });
     await set({ '1GB/5d': '22.00' });
-    await expect(push()).rejects.toBeInstanceOf(RetryLater);
+    await expect(push()).rejects.toThrow('HTTP 500');
     expect((await stateOf('1GB/4d'))[0]).toBe('PENDING');
   });
 
-  it('frees the listing if something else goes wrong', async () => {
+  it('frees the listing after 60 seconds if something else goes wrong during the calls', async () => {
     await set({ '1GB/4d': '18.00' });
     const adapter: ChannelAdapter = worker.app.get(ChannelAdapters).of('SHOPEE');
     vi.spyOn(adapter, 'updatePrices').mockRejectedValueOnce(new Error('bug'));
     await expect(push()).rejects.toThrow('bug');
-    expect([await lease(), (await stateOf('1GB/4d'))[0]]).toEqual([null, 'PENDING']);
+    expect((await stateOf('1GB/4d'))[0]).toBe('PENDING');
+    const left = (await lease())!.getTime() - Date.now();
+    expect(left).toBeGreaterThan(50_000);
+    expect(left).toBeLessThanOrEqual(60_000);
   });
 });
 

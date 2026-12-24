@@ -1,0 +1,142 @@
+import { type Channel, money, roundMyr, toText } from '@esim/domain';
+import { Injectable } from '@nestjs/common';
+import { can } from '../auth/permissions.js';
+import { PrismaService } from '../db/prisma.service.js';
+import {
+  type ListingStatus,
+  type ProductType,
+  Prisma,
+  type PushStatus,
+  type Role,
+} from '../generated/prisma/client.js';
+import { pageOf } from '../http/paging.js';
+import { costMyr, LISTED, priceOf, readSetting } from './price-book.js';
+
+export interface PriceFilters {
+  channel: Channel;
+  destination?: string;
+  /** A part of the product's code or name. */
+  search?: string;
+  pushStatus?: PushStatus;
+  overridden?: boolean;
+  /** The last product code of the page before. */
+  cursor?: string;
+  limit: number;
+}
+
+interface PriceRow {
+  productId: string;
+  productCode: string;
+  name: string;
+  destinationId: string;
+  destination: string;
+  type: ProductType;
+  usageDays: number;
+  dataGb: number | null;
+  onSale: boolean;
+  netPriceUsd: string;
+  overrideMyr: string | null;
+  listingId: string | null;
+  title: string;
+  status: ListingStatus;
+  limitBreach: boolean;
+  /** Null if there is no marketplace to send the price to. */
+  pushStatus: PushStatus | null;
+  lastPushedPriceMyr: string | null;
+  pushError: string | null;
+}
+
+/** Only these are sent to a marketplace. */
+const IS_PUSHED = Prisma.sql`v.channel <> 'WEBSITE'
+  AND l.status = ANY(${LISTED}::"ListingStatus"[])`;
+
+/** `%`, `_` and `\` stand for themselves. */
+const containing = (search: string) => `%${search.replace(/[\\%_]/g, '\\$&')}%`;
+
+/** What staff see of prices. */
+@Injectable()
+export class PriceLists {
+  constructor(private readonly db: PrismaService) {}
+
+  /** One row per product, by code. `role` decides about costs. */
+  async list(filters: PriceFilters, role: Role) {
+    const { channel, destination, search, pushStatus, overridden, cursor, limit } = filters;
+    const conditions = [
+      Prisma.sql`true`,
+      ...(destination ? [Prisma.sql`p."destinationId" = ${destination}::uuid`] : []),
+      ...(search
+        ? [
+            Prisma.sql`(p."productCode" ILIKE ${containing(search)}
+              OR p.raw->>'productName' ILIKE ${containing(search)})`,
+          ]
+        : []),
+      ...(pushStatus
+        ? [Prisma.sql`v."pushStatus" = ${pushStatus}::"PushStatus" AND ${IS_PUSHED}`]
+        : []),
+      ...(overridden === undefined
+        ? []
+        : [Prisma.sql`(cp.id IS NOT NULL) = ${overridden}::boolean`]),
+      ...(cursor ? [Prisma.sql`p."productCode" > ${cursor}`] : []),
+    ];
+    const setting = await readSetting(this.db);
+    const rows = await this.db.$queryRaw<PriceRow[]>`
+      SELECT p.id AS "productId", p."productCode",
+        COALESCE(p.raw->>'productName', p."productCode") AS name, d.id AS "destinationId",
+        d.name AS destination, p.type::text AS type, p."usageDays", p."dataGb", p."onSale",
+        p."netPriceUsd"::text, cp."overrideMyr"::text, l.id AS "listingId", l.title,
+        l.status::text AS status, l."limitBreach",
+        CASE WHEN ${IS_PUSHED} THEN v."pushStatus"::text END AS "pushStatus",
+        v."lastPushedPriceMyr"::text, v."pushError"
+      FROM "ProviderProduct" p
+      JOIN "Destination" d ON d.id = p."destinationId"
+      LEFT JOIN "ChannelPrice" cp ON cp."productId" = p.id AND cp.channel = ${channel}::"Channel"
+      LEFT JOIN "ListingVariation" v
+        ON v."productId" = p.id AND v.channel = ${channel}::"Channel" AND v.active
+      LEFT JOIN "Listing" l ON l.id = v."listingId"
+      WHERE ${Prisma.join(conditions, ' AND ')}
+      ORDER BY p."productCode" LIMIT ${limit + 1}`;
+    const seesCosts = can(role, 'profit.view');
+    const page = pageOf(rows, limit, (last) => last.productCode);
+    return {
+      items: page.items.map((row) => {
+        const product = { netPriceUsd: money(row.netPriceUsd) };
+        const price = priceOf(setting, {
+          product,
+          overrideMyr: row.overrideMyr === null ? null : money(row.overrideMyr),
+        });
+        const margin = price.minus(costMyr(product.netPriceUsd, setting.usdMyrRate));
+        return {
+          productId: row.productId,
+          productCode: row.productCode,
+          name: row.name,
+          destination: { id: row.destinationId, name: row.destination },
+          type: row.type,
+          usageDays: row.usageDays,
+          dataGb: row.dataGb,
+          onSale: row.onSale,
+          defaultMyr: toText(priceOf(setting, { product, overrideMyr: null })),
+          overrideMyr: row.overrideMyr,
+          priceMyr: toText(price),
+          listing: row.listingId && {
+            id: row.listingId,
+            title: row.title,
+            status: row.status,
+            limitBreach: row.limitBreach,
+          },
+          push: row.pushStatus && {
+            status: row.pushStatus,
+            lastAcceptedMyr: row.lastPushedPriceMyr,
+            error: row.pushError,
+          },
+          ...(seesCosts && {
+            costUsd: row.netPriceUsd,
+            /** Before the channel's fee. */
+            marginMyr: toText(margin),
+            marginPct: price.isZero() ? null : toText(roundMyr(margin.times(100).dividedBy(price))),
+          }),
+        };
+      }),
+      nextCursor: page.nextCursor,
+    };
+  }
+}

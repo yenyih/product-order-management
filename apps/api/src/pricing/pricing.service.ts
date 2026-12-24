@@ -1,0 +1,418 @@
+import { type Channel, type Decimal, type LimitViolation, money, type PricingRule, toText } from '@esim/domain';
+import { HttpStatus, Injectable, Module } from '@nestjs/common';
+import { AuditModule } from '../audit/audit.module.js';
+import { AuditService } from '../audit/audit.service.js';
+import { Clock, ClockModule } from '../clock.js';
+import { PrismaService } from '../db/prisma.service.js';
+import type { Tx } from '../db/transaction.js';
+import { ApiError } from '../http/api-error.js';
+import { check, notFound } from '../http/refusal.js';
+import { OutboxModule } from '../outbox/outbox.module.js';
+import { OutboxService } from '../outbox/outbox.service.js';
+import {
+  brokenLimits,
+  type BrokenLimit,
+  changedPrices,
+  costMyr,
+  LISTED,
+  lockListed,
+  lockListedWith,
+  lockPricing,
+  newlyBroken,
+  type PriceBook,
+  type PricedVariation,
+  priceOf,
+  readPriceBook,
+  withOverrides,
+} from './price-book.js';
+
+export interface PriceChange {
+  productId: string;
+  /** Null removes the override. */
+  overrideMyr: string | null;
+}
+
+export interface ChannelSettings {
+  estimatedFeePct: string;
+  /** Null means no limit. */
+  maxVariations: number | null;
+  maxPriceRatio: string | null;
+}
+
+export interface SettingsPreview {
+  /** How many prices in listings would change. */
+  changed: Record<Channel, number>;
+  /** Why it would be refused. */
+  violations: BrokenLimit[];
+}
+
+/** A price under what the eSIM costs us. */
+interface Loss {
+  channel: Channel;
+  productId: string;
+  productCode: string;
+  price: Decimal;
+  cost: Decimal;
+}
+
+/** Changes what we ask for an eSIM, and keeps every listing within its channel's limits. */
+@Injectable()
+export class PricingService {
+  constructor(
+    private readonly db: PrismaService,
+    private readonly clock: Clock,
+    private readonly audit: AuditService,
+    private readonly outbox: OutboxService,
+  ) {}
+
+  /** All of `changes` or none. Returns how many differ from before. */
+  setOverrides(
+    channel: Channel,
+    changes: PriceChange[],
+    /** `showCosts`: whether an error may say what an eSIM costs us. */
+    { confirmBelowCost, showCosts = false }: { confirmBelowCost: boolean; showCosts?: boolean },
+    actorId: string,
+  ): Promise<{ changed: number }> {
+    // By product id, as every writer of ChannelPrice does.
+    const wanted = new Map(
+      [...changes]
+        .sort((a, b) => (a.productId < b.productId ? -1 : 1))
+        .map(({ productId, overrideMyr }) => [
+          productId,
+          overrideMyr === null ? null : money(overrideMyr),
+        ]),
+    );
+    const productIds = [...wanted.keys()];
+    return this.db.runInTransaction(async (tx) => {
+      await lockPricing(tx);
+      const listingIds = await lockListedWith(tx, channel, productIds);
+      const products = await tx.$queryRaw<
+        { id: string; productCode: string; netPriceUsd: string; overrideMyr: string | null }[]
+      >`
+        SELECT p.id, p."productCode", p."netPriceUsd"::text, cp."overrideMyr"::text
+        FROM "ProviderProduct" p
+        LEFT JOIN "ChannelPrice" cp ON cp."productId" = p.id AND cp.channel = ${channel}::"Channel"
+        WHERE p.id = ANY(${productIds}::uuid[]) ORDER BY p.id`;
+      if (products.length < productIds.length) {
+        throw notFound({ code: 'PRODUCT_NOT_FOUND', message: 'One of the products does not exist' });
+      }
+      const changed = products.filter(({ id, overrideMyr }) => {
+        const next = wanted.get(id)!;
+        if (overrideMyr === null || next === null) return overrideMyr !== null || next !== null;
+        return !next.equals(overrideMyr);
+      });
+      if (changed.length === 0) return { changed: 0 };
+
+      const before = await readPriceBook(tx, listingIds);
+      const after = withOverrides(before, channel, wanted);
+      refuseBroken(newlyBroken(before, after));
+      if (!confirmBelowCost) {
+        const { usdMyrRate } = after.setting;
+        const priced = changed.map(({ id, productCode, netPriceUsd }) => ({
+          channel,
+          productId: id,
+          productCode,
+          price: priceOf(after.setting, {
+            product: { netPriceUsd: money(netPriceUsd) },
+            overrideMyr: wanted.get(id)!,
+          }),
+          cost: costMyr(money(netPriceUsd), usdMyrRate),
+        }));
+        refuseLosses(priced.filter(isLoss), showCosts);
+      }
+
+      const removed = changed.filter(({ id }) => wanted.get(id) === null).map(({ id }) => id);
+      const set = changed.filter(({ id }) => wanted.get(id) !== null);
+      await tx.$executeRaw`
+        DELETE FROM "ChannelPrice"
+        WHERE channel = ${channel}::"Channel" AND "productId" = ANY(${removed}::uuid[])`;
+      await tx.$executeRaw`
+        INSERT INTO "ChannelPrice" (channel, "productId", "overrideMyr", "setById")
+        SELECT ${channel}::"Channel", new.id, new.price::numeric, ${actorId}::uuid
+        FROM unnest(${set.map(({ id }) => id)}::uuid[],
+          ${set.map(({ id }) => toText(wanted.get(id)!))}::text[]) AS new(id, price)
+        ORDER BY new.id
+        ON CONFLICT (channel, "productId") DO UPDATE SET "overrideMyr" = EXCLUDED."overrideMyr",
+          "setById" = EXCLUDED."setById", "updatedAt" = now()`;
+      await this.audit.record(
+        tx,
+        changed.map(({ id, overrideMyr }) => {
+          const next = wanted.get(id)!;
+          return {
+            actorId,
+            action: 'price.override',
+            entity: 'ProviderProduct',
+            entityId: id,
+            before: { channel, overrideMyr },
+            after: { channel, overrideMyr: next && toText(next) },
+          };
+        }),
+      );
+      await this.apply(tx, after, changedPrices(before, after));
+      return { changed: changed.length };
+    });
+  }
+
+  /** The current rule, and what the channels take. */
+  async settings() {
+    const [pricing, channels] = await Promise.all([
+      this.db.pricingSetting.findFirstOrThrow({
+        orderBy: [{ effectiveFrom: 'desc' }, { id: 'desc' }],
+        include: { createdBy: { select: { id: true, name: true } } },
+      }),
+      this.db.channelConfig.findMany({ orderBy: { channel: 'asc' } }),
+    ]);
+    const { id, markup, usdMyrRate, effectiveFrom, createdBy } = pricing;
+    return {
+      pricing: {
+        id,
+        markup: money(markup).toFixed(),
+        usdMyrRate: money(usdMyrRate).toFixed(),
+        effectiveFrom,
+        createdBy,
+      },
+      channels: channels.map(
+        ({ channel, maxTiers, maxVariations, maxPriceRatio, estimatedFeePct }) => ({
+          channel,
+          maxTiers,
+          maxVariations,
+          maxPriceRatio: maxPriceRatio && money(maxPriceRatio).toFixed(),
+          estimatedFeePct: money(estimatedFeePct).toFixed(),
+        }),
+      ),
+    };
+  }
+
+  /** What `saveSettings` would do now. */
+  async previewSettings(rule: PricingRule): Promise<SettingsPreview> {
+    const listed = await this.db.listing.findMany({
+      where: { status: { in: LISTED } },
+      select: { id: true },
+    });
+    const before = await readPriceBook(
+      this.db,
+      listed.map(({ id }) => id),
+    );
+    const after = withRule(before, rule);
+    const changed = new Set(changedPrices(before, after).map(({ id }) => id));
+    const count = (channel: Channel) =>
+      after.listings
+        .filter((listing) => listing.channel === channel)
+        .flatMap(({ variations }) => variations)
+        .filter(({ id }) => changed.has(id)).length;
+    return {
+      changed: { WEBSITE: count('WEBSITE'), SHOPEE: count('SHOPEE'), LAZADA: count('LAZADA') },
+      violations: newlyBroken(before, after),
+    };
+  }
+
+  /** `basedOn` is the setting that staff saw. Returns the id of the one that applies now. */
+  saveSettings(
+    rule: PricingRule,
+    { basedOn, confirmBelowCost }: { basedOn: string; confirmBelowCost: boolean },
+    actorId: string,
+  ): Promise<{ id: string }> {
+    return this.db.runInTransaction(async (tx) => {
+      await lockPricing(tx);
+      const listingIds = await lockListed(tx);
+      const before = await readPriceBook(tx, listingIds);
+      const { setting } = before;
+      check(
+        setting.id === basedOn
+          ? null
+          : {
+              code: 'SETTINGS_CHANGED',
+              message: 'Someone else has changed the settings meanwhile. Look at them again',
+            },
+      );
+      const after = withRule(before, rule);
+      const isSame = (['markup', 'usdMyrRate'] as const).every((name) =>
+        setting[name].equals(after.setting[name]),
+      );
+      if (isSame) return { id: setting.id };
+      refuseBroken(newlyBroken(before, after));
+      if (!confirmBelowCost) {
+        if (after.setting.markup.lessThan('1')) {
+          throw new ApiError(HttpStatus.CONFLICT, {
+            code: 'BELOW_COST',
+            message: 'With a markup under 1, every default price is below cost. Confirm it',
+          });
+        }
+        refuseLosses(await newLosses(tx, setting, after.setting), true);
+      }
+      const { id } = await tx.pricingSetting.create({
+        data: {
+          markup: after.setting.markup.toFixed(),
+          usdMyrRate: after.setting.usdMyrRate.toFixed(),
+          effectiveFrom: await this.clock.now(tx),
+          createdById: actorId,
+        },
+        select: { id: true },
+      });
+      await this.audit.record(tx, [
+        {
+          actorId,
+          action: 'settings.pricing',
+          entity: 'PricingSetting',
+          entityId: id,
+          before: textsOf(setting),
+          after: textsOf(after.setting),
+        },
+      ]);
+      await this.apply(tx, after, changedPrices(before, after));
+      return { id };
+    });
+  }
+
+  /** What a channel charges and allows. */
+  saveChannel(channel: Channel, wanted: ChannelSettings, actorId: string): Promise<void> {
+    return this.db.runInTransaction(async (tx) => {
+      await lockPricing(tx);
+      const before = await readPriceBook(tx, await lockListed(tx, channel));
+      const { maxVariations, maxPriceRatio, estimatedFeePct } =
+        await tx.channelConfig.findUniqueOrThrow({ where: { channel } });
+      const old: ChannelSettings = {
+        estimatedFeePct: money(estimatedFeePct).toFixed(),
+        maxVariations,
+        maxPriceRatio: maxPriceRatio && money(maxPriceRatio).toFixed(),
+      };
+      const isSame = (Object.keys(old) as (keyof ChannelSettings)[]).every(
+        (name) => old[name] === wanted[name],
+      );
+      if (isSame) return;
+      const limits = {
+        ...before.limits[channel],
+        maxVariations: wanted.maxVariations,
+        maxPriceRatio: wanted.maxPriceRatio === null ? null : money(wanted.maxPriceRatio),
+      };
+      const after: PriceBook = { ...before, limits: { ...before.limits, [channel]: limits } };
+      refuseBroken(newlyBroken(before, after));
+      await tx.channelConfig.update({ where: { channel }, data: wanted });
+      await this.audit.record(tx, [
+        {
+          actorId,
+          action: 'settings.channel',
+          entity: 'ChannelConfig',
+          entityId: channel,
+          before: old,
+          after: wanted,
+        },
+      ]);
+      await this.apply(tx, after, []);
+    });
+  }
+
+  /**
+   * Saves what new prices or limits mean for the listings in `after`, which are locked: whether each
+   * one is in breach, which prices the marketplaces don't have yet, and the jobs that send them.
+   * Nothing is queued for a listing in breach. Once it no longer is, that brings what was held back.
+   */
+  private async apply(tx: Tx, after: PriceBook, changed: PricedVariation[]): Promise<void> {
+    const breached = after.listings.filter((each) => brokenLimits(after, each).length > 0);
+    const isBreached = new Set(breached.map(({ id }) => id));
+    const flagged = after.listings.filter(({ id, limitBreach }) => limitBreach !== isBreached.has(id));
+    await tx.$executeRaw`
+      UPDATE "Listing" SET "limitBreach" = NOT "limitBreach", "updatedAt" = now()
+      WHERE id = ANY(${flagged.map(({ id }) => id)}::uuid[])`;
+
+    const isChanged = new Set(changed.map(({ id }) => id));
+    const onMarketplace = after.listings.filter(({ channel }) => channel !== 'WEBSITE');
+    const unsent = onMarketplace.flatMap(({ variations }) =>
+      variations.filter(({ id }) => isChanged.has(id)),
+    );
+    // Also if the marketplace accepted this very price last: another one may be on its way there.
+    await tx.$executeRaw`
+      UPDATE "ListingVariation" SET "pushStatus" = 'PENDING', "pushError" = NULL, "updatedAt" = now()
+      WHERE id = ANY(${unsent.map(({ id }) => id)}::uuid[])`;
+
+    const toPush = onMarketplace.filter(
+      ({ id, status, limitBreach, variations }) =>
+        status === 'LIVE' &&
+        !isBreached.has(id) &&
+        (limitBreach || variations.some((variation) => isChanged.has(variation.id))),
+    );
+    await this.outbox.add(
+      tx,
+      toPush.map(({ id }) => ({ type: 'listing.prices_changed', entityId: id })),
+    );
+  }
+}
+
+const withRule = (book: PriceBook, rule: PricingRule): PriceBook => ({
+  ...book,
+  setting: { id: book.setting.id, markup: money(rule.markup), usdMyrRate: money(rule.usdMyrRate) },
+});
+
+const textsOf = ({ markup, usdMyrRate }: { markup: Decimal; usdMyrRate: Decimal }) => ({
+  markup: markup.toFixed(),
+  usdMyrRate: usdMyrRate.toFixed(),
+});
+
+const isLoss = ({ price, cost }: Loss) => price.lessThan(cost);
+
+/** The overrides that cover the cost under the old rule, but not under the new one. */
+async function newLosses(
+  tx: Tx,
+  old: { usdMyrRate: Decimal },
+  next: { usdMyrRate: Decimal },
+): Promise<Loss[]> {
+  const rows = await tx.$queryRaw<
+    {
+      channel: Channel;
+      productId: string;
+      productCode: string;
+      overrideMyr: string;
+      netPriceUsd: string;
+    }[]
+  >`
+    SELECT cp.channel::text AS channel, cp."productId", p."productCode", cp."overrideMyr"::text,
+      p."netPriceUsd"::text
+    FROM "ChannelPrice" cp JOIN "ProviderProduct" p ON p.id = cp."productId"
+    ORDER BY cp.channel, p."productCode"`;
+  return rows
+    .map(({ overrideMyr, netPriceUsd, ...row }) => ({
+      ...row,
+      price: money(overrideMyr),
+      cost: costMyr(money(netPriceUsd), next.usdMyrRate),
+      oldCost: costMyr(money(netPriceUsd), old.usdMyrRate),
+    }))
+    .filter((row) => isLoss(row) && !row.price.lessThan(row.oldCost));
+}
+
+function refuseLosses(losses: Loss[], showCosts: boolean): void {
+  if (losses.length === 0) return;
+  throw new ApiError(HttpStatus.CONFLICT, {
+    code: 'BELOW_COST',
+    message: 'These prices are below what the eSIMs cost. Confirm them',
+    details: losses.map(({ channel, productId, productCode, price, cost }) => ({
+      channel,
+      productId,
+      productCode,
+      priceMyr: toText(price),
+      ...(showCosts && { costMyr: toText(cost) }),
+    })),
+  });
+}
+
+const MESSAGES: Partial<Record<LimitViolation['code'], string>> = {
+  PRICE_RATIO: 'The highest price of a listing would be too far above its lowest',
+  TOO_MANY_VARIATIONS: 'A listing has more variations than that',
+};
+
+function refuseBroken(broken: BrokenLimit[]): void {
+  const [first] = broken;
+  if (!first) return;
+  const { code, message } = first.violation;
+  throw new ApiError(HttpStatus.CONFLICT, {
+    code,
+    message: MESSAGES[code] ?? message,
+    details: broken,
+  });
+}
+
+@Module({
+  imports: [ClockModule, AuditModule, OutboxModule],
+  providers: [PricingService],
+  exports: [PricingService],
+})
+export class PricingModule {}

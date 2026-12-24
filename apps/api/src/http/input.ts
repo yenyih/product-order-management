@@ -33,3 +33,17 @@ export const amount = z
     abort: true,
   })
   .transform((value) => toText(money(value)));
+
+/** A rate or a percentage in that range, as text with at most 6 decimals. */
+export const rate = (min: string, max: string) =>
+  z
+    .string()
+    .regex(/^\d{1,6}(\.\d{1,6})?$/, {
+      error: 'Use text with at most 6 decimals, such as "4.05"',
+      abort: true,
+    })
+    .refine(
+      (value) => money(value).greaterThanOrEqualTo(min) && money(value).lessThanOrEqualTo(max),
+      `Use a number from ${min} to ${max}`,
+    )
+    .transform((value) => money(value).toFixed());

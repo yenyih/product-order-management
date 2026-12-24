@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import type { INestApplication } from '@nestjs/common';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 import { Redis } from 'ioredis';
 import pg from 'pg';
 import { inject } from 'vitest';
 import { AppModule } from '../../src/app.module.js';
 import { PrismaService } from '../../src/db/prisma.service.js';
+import { limitBodies } from '../../src/http/body-limit.js';
 
 export interface TestApp {
   app: INestApplication;
@@ -50,7 +52,9 @@ export async function startTestApp(env: NodeJS.ProcessEnv = {}): Promise<TestApp
   Object.assign(process.env, { DATABASE_URL: databaseUrl, VALKEY_URL: valkeyUrl }, env);
 
   const module = await Test.createTestingModule({ imports: [AppModule] }).compile();
-  const app = await module.createNestApplication().init();
+  const app = module.createNestApplication<NestExpressApplication>();
+  limitBodies(app);
+  await app.init();
 
   return { app, db: app.get(PrismaService), valkeyUrl, close: () => app.close() };
 }

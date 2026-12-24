@@ -298,6 +298,34 @@ describe('POST /webhooks/provider', () => {
     expect(await db.inboundEvent.count()).toBe(2);
   });
 
+  it.each([
+    [10_000, 100],
+    [20_000, 1000],
+  ])('refuses a body made costly by a %i-character key in %i KB at once', async (keyLength, kilobytes) => {
+    const ones = Array(kilobytes * 512 - keyLength).fill(1).join();
+    const replies = ['x', 'a'.repeat(32)].map(async (sign) => {
+      const start = performance.now();
+      const { status } = await post(`{"sign":"${sign}","${'k'.repeat(keyLength)}":[${ones}]}`);
+      return { status, isQuick: performance.now() - start < 1000 };
+    });
+    expect(await Promise.all(replies)).toEqual(Array(2).fill({ status: 401, isQuick: true }));
+    expect(await db.inboundEvent.count()).toBe(0);
+  });
+
+  it('takes bodies up to 1 MB, and no other route does', async () => {
+    const event = (bytes: number) => ({ code: '0000', data: { eventType: 9, note: 'n'.repeat(bytes) } });
+    await push(event(1_000_000));
+    expect((await post(signed(event(1_100_000)))).status).toBe(413);
+    const order = (bytes: number) =>
+      fetch(webhookUrl.replace('/webhooks/provider', '/v1/orders'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': process.env.WEBSITE_API_KEY! },
+        body: JSON.stringify({ note: 'n'.repeat(bytes) }),
+      }).then(({ status }) => status);
+    expect(await order(90_000)).toBe(400);
+    expect(await order(110_000)).toBe(413);
+  });
+
   it('replies while Valkey is down', async () => {
     const { DATABASE_URL, VALKEY_URL } = process.env;
     const offline = await startTestApp({ VALKEY_URL: 'redis://127.0.0.1:1' });

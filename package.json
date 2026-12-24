@@ -4,7 +4,7 @@
   "type": "module",
   "packageManager": "pnpm@8.15.5",
   "engines": {
-    "node": ">=22.22"
+    "node": ">=24.22.3 <25"
   },
   "scripts": {
     "dev": "pnpm build && pnpm -r --parallel run dev",
@@ -16,7 +16,7 @@
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
-    "@types/node": "22.20.8",
+    "@types/node": "24.19.5",
     "eslint": "10.17.0",
     "typescript": "5.9.3",
     "typescript-eslint": "8.77.0"

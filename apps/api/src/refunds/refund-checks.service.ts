@@ -5,12 +5,12 @@ import { Clock, ClockModule } from '../clock.js';
 import { lockOrders } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
-import type { UsageAtRequest } from '../generated/prisma/client.js';
+import { Prisma, type UsageAtRequest } from '../generated/prisma/client.js';
 import { check, notFound } from '../http/refusal.js';
 import { ProviderClient } from '../provider/provider.client.js';
 import { ProviderModule } from '../provider/provider.module.js';
 import { ProviderError, type ProviderOrder } from '../provider/provider.types.js';
-import { readRefundOrder } from './refund-order.js';
+import { lockRefundOrder, readRefundOrder } from './refund-order.js';
 import { refuseChecking } from './refund-rules.js';
 
 /** Calls to the provider at once. Each eSIM takes three, and it allows 50 a second. */
@@ -19,6 +19,7 @@ const AT_ONCE = 5;
 /** The eSIM of one line. */
 interface Esim {
   lineId: string;
+  unitId: string;
   usageDueAt: Date | null;
   terminationDueAt: Date | null;
   channelOrderNo: string;
@@ -29,6 +30,7 @@ interface Esim {
 
 interface Usage {
   lineId: string;
+  unitId: string;
   usage: UsageAtRequest;
   profileState: string | null;
   usedMb: string | null;
@@ -40,11 +42,15 @@ interface Usage {
 /** What a refund needs from the provider. */
 export type Question = 'usage' | 'termination';
 
-/** What the provider left open, and since when it is asked. */
+/** What the provider left open about one eSIM, and since when it is asked. */
+export interface OpenLine {
+  lineId: string;
+  dueAt: Date;
+  error: ProviderError;
+}
 export interface Unanswered {
   question: Question;
-  error: ProviderError;
-  since: Date;
+  lines: OpenLine[];
 }
 
 /** As in the column `terminationResult`, which also has FAILED. */
@@ -80,7 +86,7 @@ export class RefundChecks {
   async checkDueUsage(refundId: string): Promise<Unanswered | null> {
     const due = (await this.esimsOf(refundId)).filter((esim) => esim.usageDueAt !== null);
     const answers = await this.askAndSave(refundId, due, null);
-    return unanswered('usage', answers, due.map((esim) => esim.usageDueAt!));
+    return unanswered('usage', answers, due.map(({ lineId, usageDueAt }) => ({ lineId, dueAt: usageDueAt! })));
   }
 
   /**
@@ -117,20 +123,41 @@ export class RefundChecks {
       const lines = saved.filter(({ result }) => result !== null);
       if (lines.length > 0) await this.record(tx, orderId, 'terminate', { refundId, lines }, null);
     });
-    return unanswered('termination', answers, due.map((esim) => esim.terminationDueAt!));
+    return unanswered(
+      'termination',
+      answers,
+      due.map(({ lineId, terminationDueAt }) => ({ lineId, dueAt: terminationDueAt! })),
+    );
   }
 
-  /** Without an answer the usage stays UNKNOWN, until staff ask, and the termination has FAILED. */
-  async giveUp(refundId: string, question: Question): Promise<void> {
-    await (question === 'usage'
-      ? this.db.refundLine.updateMany({
-          where: { refundId, usageDueAt: { not: null } },
-          data: { usageDueAt: null },
-        })
-      : this.db.refundLine.updateMany({
-          where: { refundId, terminationDueAt: { not: null } },
-          data: { terminationDueAt: null, terminationResult: 'FAILED' },
-        }));
+  /**
+   * Without an answer the usage stays UNKNOWN, until staff ask, and the termination has FAILED. A
+   * line that was answered or became due again since is left alone.
+   */
+  async giveUp(refundId: string, question: Question, lines: OpenLine[]): Promise<void> {
+    await this.db.runInTransaction(async (tx) => {
+      const { orderId } = await tx.refund.findUniqueOrThrow({
+        where: { id: refundId },
+        select: { orderId: true },
+      });
+      await lockRefundOrder(tx, orderId);
+      const rows = JSON.stringify(lines.map(({ lineId, dueAt }) => ({ lineId, dueAt })));
+      const given = Prisma.sql`jsonb_to_recordset(${rows}::jsonb) AS given(
+        "lineId" uuid, "dueAt" timestamptz)`;
+      const saved = await (question === 'usage'
+        ? tx.$queryRaw<{ id: string }[]>`
+            UPDATE "RefundLine" l SET "usageDueAt" = NULL, "updatedAt" = now()
+            FROM ${given} WHERE l.id = given."lineId" AND l."usageDueAt" = given."dueAt"
+            RETURNING l.id`
+        : tx.$queryRaw<{ id: string }[]>`
+            UPDATE "RefundLine" l SET "terminationDueAt" = NULL, "terminationResult" = 'FAILED',
+              "updatedAt" = now()
+            FROM ${given} WHERE l.id = given."lineId" AND l."terminationDueAt" = given."dueAt"
+            RETURNING l.id`);
+      if (saved.length === 0) return;
+      const lineIds = saved.map(({ id }) => id);
+      await this.record(tx, orderId, 'give_up', { refundId, question, lineIds }, null);
+    });
   }
 
   /** Throws ProviderError. */
@@ -160,7 +187,7 @@ export class RefundChecks {
 
   private async esimsOf(refundId: string): Promise<Esim[]> {
     return this.db.$queryRaw<Esim[]>`
-      SELECT l.id AS "lineId", l."usageDueAt", l."terminationDueAt", p."channelOrderNo",
+      SELECT l.id AS "lineId", l."unitId", l."usageDueAt", l."terminationDueAt", p."channelOrderNo",
              p."providerOrderNo", p.iccid, p."activatedAt"
       FROM "RefundLine" l JOIN "EsimPurchase" p ON p."unitId" = l."unitId"
       WHERE l."refundId" = ${refundId}::uuid AND l.active AND p.status = 'SUCCEEDED'
@@ -180,26 +207,29 @@ export class RefundChecks {
     await this.db.runInTransaction(async (tx) => {
       const orderId = await lockOrderOf(tx, refundId);
       const rows = answers.map(({ error, ...answer }) => ({ ...answer, isOpen: error !== null }));
-      // Once the refund is decided, what it was decided on stays.
-      const saved = await tx.$executeRaw`
+      // Once the refund is decided, what it was decided on stays. So does what a later check has
+      // found, and the line may be about another unit by now.
+      const saved = await tx.$queryRaw<{ lineId: string; usage: UsageAtRequest }[]>`
         UPDATE "RefundLine" l SET "usageAtRequest" = new.usage,
           "usageCheckedAt" = ${checkedAt}::timestamptz, "profileState" = new."profileState",
           "usedMb" = new."usedMb", "totalMb" = new."totalMb",
           "usageDueAt" = CASE WHEN new."isOpen" THEN l."usageDueAt" END, "updatedAt" = now()
         FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS new(
-          "lineId" uuid, usage "UsageAtRequest", "profileState" text, "usedMb" text,
+          "lineId" uuid, "unitId" uuid, usage "UsageAtRequest", "profileState" text, "usedMb" text,
           "totalMb" text, "isOpen" boolean), "Refund" r
-        WHERE l.id = new."lineId" AND r.id = l."refundId" AND l.active
-          AND (r.status = 'REQUESTED' OR l."usageDueAt" IS NOT NULL)`;
-      if (saved === 0) return;
-      const lines = answers.map(({ lineId, usage }) => ({ lineId, usage }));
+        WHERE l.id = new."lineId" AND l."unitId" = new."unitId" AND r.id = l."refundId" AND l.active
+          AND (r.status = 'REQUESTED' OR l."usageDueAt" IS NOT NULL)
+          AND (l."usageCheckedAt" IS NULL OR l."usageCheckedAt" <= ${checkedAt}::timestamptz)
+        RETURNING l.id AS "lineId", l."usageAtRequest"::text AS usage`;
+      if (saved.length === 0) return;
+      const lines = saved.sort((a, b) => (a.lineId < b.lineId ? -1 : 1));
       await this.record(tx, orderId, 'check_usage', { refundId, lines }, actorId);
     });
     return answers;
   }
 
   private async usageOf(esim: Esim): Promise<Usage> {
-    const { lineId, channelOrderNo, providerOrderNo, iccid, activatedAt } = esim;
+    const { lineId, unitId, channelOrderNo, providerOrderNo, iccid, activatedAt } = esim;
     const [order, profile, data] = await Promise.all([
       answerOf(this.provider.findOrder(channelOrderNo)),
       answerOf(this.provider.getProfile(iccid)),
@@ -210,6 +240,7 @@ export class RefundChecks {
     const error = isUsed ? null : problemOf(order, profile);
     return {
       lineId,
+      unitId,
       usage: isUsed ? 'USED' : error ? 'UNKNOWN' : 'NOT_ACTIVATED',
       profileState: profile instanceof ProviderError ? null : profile.state,
       usedMb: hasData ? data.usedMb : null,
@@ -219,15 +250,17 @@ export class RefundChecks {
   }
 }
 
-/** Null if every answer came. */
+/** Null if every answer came. `due` is in the order of `answers`. */
 function unanswered(
   question: Question,
   answers: { error: ProviderError | null }[],
-  dueAt: Date[],
+  due: Omit<OpenLine, 'error'>[],
 ): Unanswered | null {
-  const error = answers.find((answer) => answer.error)?.error;
-  if (!error) return null;
-  return { question, error, since: new Date(Math.min(...dueAt.map((time) => time.getTime()))) };
+  const lines = due.flatMap((line, index) => {
+    const { error } = answers[index]!;
+    return error ? [{ ...line, error }] : [];
+  });
+  return lines.length > 0 ? { question, lines } : null;
 }
 
 async function lockOrderOf(tx: Tx, refundId: string): Promise<string> {

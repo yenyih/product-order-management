@@ -6,6 +6,7 @@ import { forgetFailedTries } from '../fulfilment/deliveries.js';
 import { refreshOrder } from '../fulfilment/purchase-attention.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import { announceFulfilled } from '../orders/fulfilled.js';
+import { hasUnknownItem, neverBought } from '../orders/held-units.js';
 import type { AttentionReason, NewReason } from '../orders/order-status.js';
 import { insertUnits } from '../orders/order-units.js';
 import type { OutboxEventInput } from '../outbox/events.js';
@@ -38,6 +39,12 @@ export class RefundKeyTakenError extends Error {
   override name = 'RefundKeyTakenError';
 }
 
+/** What the order's codes about refunds say. */
+export interface SavedRefunds {
+  isCancellationOpen: boolean;
+  needsUnit: boolean;
+}
+
 type NewRefund = Omit<Prisma.RefundUncheckedCreateInput, 'orderId' | 'channel'>;
 type NewLine = Pick<LineState, 'orderItemId' | 'unitId' | 'buyerRefundMyr'>;
 
@@ -48,8 +55,10 @@ type NewLine = Pick<LineState, 'orderItemId' | 'unitId' | 'buyerRefundMyr'>;
 export class RefundWork {
   /** Each refund, line and unit as it is in the database. */
   private readonly stored = new Map<string, string>();
-  private readonly entries: Pick<AuditEntry, 'action' | 'before' | 'after'>[] = [];
+  private readonly entries: Pick<AuditEntry, 'actorId' | 'action' | 'before' | 'after'>[] = [];
   private readonly emptied: string[] = [];
+  /** Whether units were held at the payment, so that nothing was bought for them. */
+  private readonly wasUndecided: boolean;
   /** Lines that a job has to ask the provider about. */
   private readonly toAsk = new Set<LineState>();
 
@@ -61,6 +70,7 @@ export class RefundWork {
     private readonly actorId: string | null,
   ) {
     this.remember([...order.refunds, ...order.lines, ...order.units]);
+    this.wasUndecided = neverBought(order).length > 0;
   }
 
   /** Null if there is no such order. `actorId` is null when no member of staff acts. */
@@ -75,9 +85,19 @@ export class RefundWork {
     return new RefundWork(tx, services, order, await services.clock.now(tx), actorId);
   }
 
-  /** Goes into the audit log when the work is saved, under the order. */
-  record(refundId: string | null, action: string, after: object, before: object | null = null): void {
+  /**
+   * Goes into the audit log when the work is saved, under the order. `actorId` is null for what the
+   * code decides by itself, whoever made it do so.
+   */
+  record(
+    refundId: string | null,
+    action: string,
+    after: object,
+    before: object | null = null,
+    actorId = this.actorId,
+  ): void {
     this.entries.push({
+      actorId,
       action: `refund.${action}`,
       before,
       after: refundId === null ? after : { refundId, ...after },
@@ -155,8 +175,23 @@ export class RefundWork {
     });
   }
 
-  /** Splits what the marketplace reports for an item over its lines. */
-  splitAmount(lines: LineState[], amount: string): void {
+  /** The lines are only about their item again. What was asked about their units goes too. */
+  unnameUnits(lines: LineState[]): void {
+    for (const line of lines) {
+      Object.assign(line, {
+        unitId: null,
+        usageAtRequest: 'UNKNOWN',
+        usageCheckedAt: null,
+        usageDueAt: null,
+        profileState: null,
+        usedMb: null,
+        totalMb: null,
+      } satisfies Partial<LineState>);
+    }
+  }
+
+  /** Splits what the marketplace reports for `count` units of an item, of which these are lines. */
+  splitAmount(lines: LineState[], amount: string, count: number): void {
     const inOrder = [...lines].sort(
       (a, b) =>
         (unitOf(this.order, a)?.unitIndex ?? 0) - (unitOf(this.order, b)?.unitIndex ?? 0) ||
@@ -164,7 +199,7 @@ export class RefundWork {
     );
     const parts = allocate(
       money(amount),
-      inOrder.map(() => money('1')),
+      Array.from({ length: count }, () => money('1')),
     );
     inOrder.forEach((line, index) => (line.buyerRefundMyr = toText(parts[index]!)));
   }
@@ -180,7 +215,10 @@ export class RefundWork {
       const isOneRefund = new Set(lines.map(({ refundId }) => refundId)).size === 1;
       const isForced =
         lines.length === units.length || units.every(({ status }) => status === 'CANCELLED');
-      if (isOneRefund && isForced) this.nameUnits(lines, units);
+      if (!isOneRefund || !isForced) continue;
+      this.nameUnits(lines, units);
+      const named = lines.map(({ id, unitId }) => ({ lineId: id, unitId }));
+      this.record(lines[0]!.refundId, 'auto_confirm_units', { lines: named }, null, null);
     }
   }
 
@@ -285,8 +323,9 @@ export class RefundWork {
   /**
    * Saves the refunds, lines and units, and audits it, for a caller that refreshes the order.
    * `isCancellationOpen` is what CANCELLED_AFTER_PURCHASE says: a cancelled unit isn't settled.
+   * `needsUnit` is the same for REFUND_NEEDS_UNIT.
    */
-  async saveRefunds(): Promise<{ isCancellationOpen: boolean; released: UnitState[] }> {
+  async saveRefunds(): Promise<SavedRefunds & { released: UnitState[] }> {
     const { tx, order } = this;
     this.nameForcedUnits();
     order.refunds.forEach((refund) => this.apply(refund));
@@ -303,10 +342,9 @@ export class RefundWork {
     }
     this.remember(order.refunds);
     if (this.entries.length > 0) {
-      const { actorId } = this;
       await this.services.audit.record(
         tx,
-        this.entries.map((entry) => ({ actorId, entity: 'Order', entityId: order.id, ...entry })),
+        this.entries.map((entry) => ({ entity: 'Order', entityId: order.id, ...entry })),
       );
     }
     const refundIds = new Set([...this.toAsk].filter((l) => l.active).map((l) => l.refundId));
@@ -316,26 +354,25 @@ export class RefundWork {
         [...refundIds].map((entityId) => ({ type: 'refund.changed', entityId })),
       );
     }
-    return { isCancellationOpen: this.isCancellationOpen(), released };
+    const needsUnit = order.lines.some((line) => line.active && line.unitId === null);
+    return { isCancellationOpen: this.isCancellationOpen(), needsUnit, released };
   }
 
   /** Saves everything, brings the order up to date, and queues what comes next. */
   async save(add: NewReason[] = []): Promise<void> {
     const { tx, order, services } = this;
-    const wasUndecided = this.undecidedUnits();
-    const { isCancellationOpen, released } = await this.saveRefunds();
+    const { isCancellationOpen, needsUnit, released } = await this.saveRefunds();
     if (released.length > 0) await forgetFailedTries(tx, [order.id]);
 
-    const needsUnit = order.lines.some((line) => line.active && line.unitId === null);
     const settled: AttentionReason[] = [];
     if (!needsUnit) settled.push('REFUND_NEEDS_UNIT');
     if (!isCancellationOpen) settled.push('CANCELLED_AFTER_PURCHASE');
     if (!order.units.some((unit) => unit.status === 'ISSUED' && !unit.deliveryHold)) {
       settled.push('NO_BUYER_EMAIL', 'DELIVERY_FAILED');
     }
-    if (!this.hasUnknownItem()) {
+    if (!hasUnknownItem(order)) {
       settled.push('UNKNOWN_SKU');
-      if (wasUndecided && !this.undecidedUnits()) settled.push('FIRST_SEEN_LATE');
+      if (this.wasUndecided && neverBought(order).length === 0) settled.push('FIRST_SEEN_LATE');
     }
     const reasons = [...add];
     if (needsUnit) reasons.push('REFUND_NEEDS_UNIT');
@@ -414,23 +451,6 @@ export class RefundWork {
       .some((refund) => linesOf(order, refund).some((line) => itemOf(order, line).isCancelled));
   }
 
-  /** Units of a paid order that were held at the payment, so that nothing was bought for them. */
-  private undecidedUnits(): number {
-    return this.order.units.filter((unit) => {
-      const before = JSON.parse(this.stored.get(unit.id)!) as UnitState;
-      return before.status === 'PENDING' && before.deliveryHold && unit.purchases.length === 0;
-    }).length;
-  }
-
-  private hasUnknownItem(): boolean {
-    const { items, units } = this.order;
-    return items.some((item) => {
-      if (item.isCancelled || item.productId !== null) return false;
-      const own = units.filter(({ orderItemId }) => orderItemId === item.id);
-      return own.length === 0 || own.some((unit) => !isEnded(unit));
-    });
-  }
-
   private isUnwanted(unit: UnitState): boolean {
     return this.order.items.find(({ id }) => id === unit.orderItemId)!.isCancelled;
   }
@@ -486,14 +506,17 @@ async function updateLines(tx: Tx, lines: LineState[]): Promise<void> {
   await tx.$executeRaw`
     UPDATE "RefundLine" l SET "refundId" = new."refundId", "unitId" = new."unitId",
       active = new.active, "heldUnitIds" = new."heldUnitIds", "appliedAt" = new."appliedAt",
-      "usageDueAt" = new."usageDueAt", "terminationDueAt" = new."terminationDueAt",
-      "buyerRefundMyr" = new."buyerRefundMyr",
+      "usageAtRequest" = new."usageAtRequest", "usageCheckedAt" = new."usageCheckedAt",
+      "usageDueAt" = new."usageDueAt", "profileState" = new."profileState",
+      "usedMb" = new."usedMb", "totalMb" = new."totalMb",
+      "terminationDueAt" = new."terminationDueAt", "buyerRefundMyr" = new."buyerRefundMyr",
       "providerCreditUsd" = new."providerCreditUsd", "creditStatus" = new."creditStatus",
       "creditRecordedById" = new."creditRecordedById", "updatedAt" = now()
     FROM jsonb_to_recordset(${JSON.stringify(lines)}::jsonb) AS new(
       id uuid, "refundId" uuid, "unitId" uuid, active boolean, "heldUnitIds" uuid[],
-      "appliedAt" timestamptz, "usageDueAt" timestamptz, "terminationDueAt" timestamptz,
-      "buyerRefundMyr" numeric,
+      "appliedAt" timestamptz, "usageAtRequest" "UsageAtRequest", "usageCheckedAt" timestamptz,
+      "usageDueAt" timestamptz, "profileState" text, "usedMb" text, "totalMb" text,
+      "terminationDueAt" timestamptz, "buyerRefundMyr" numeric,
       "providerCreditUsd" numeric, "creditStatus" "CreditStatus", "creditRecordedById" uuid)
     WHERE l.id = new.id`;
 }

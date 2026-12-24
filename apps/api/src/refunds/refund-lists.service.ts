@@ -52,6 +52,11 @@ const NEEDS_UNIT = hasLine(Prisma.sql`l."unitId" IS NULL`);
 const WAITS_FOR_CREDIT = hasLine(
   Prisma.sql`l."appliedAt" IS NOT NULL AND l."creditStatus" = 'PENDING'`,
 );
+/** Not while the provider's answer is open: then there is nothing to credit yet. */
+const CAN_RECORD_CREDIT = hasLine(
+  Prisma.sql`l."appliedAt" IS NOT NULL AND l."creditStatus" = 'PENDING' AND EXISTS (
+    SELECT 1 FROM "EsimPurchase" p WHERE p."unitId" = l."unitId" AND p.status = 'SUCCEEDED')`,
+);
 
 /** What someone with this role can do about a refund `r`. */
 function needs(role: Role): Prisma.Sql {
@@ -64,7 +69,7 @@ function needs(role: Role): Prisma.Sql {
       : []),
     ...(can(role, 'refunds.confirm_unit') ? [NEEDS_UNIT] : []),
     ...(can(role, 'refunds.record_credit')
-      ? [Prisma.sql`r.status = 'APPROVED'`, WAITS_FOR_CREDIT]
+      ? [Prisma.sql`r.status = 'APPROVED'`, CAN_RECORD_CREDIT]
       : []),
   ];
   return parts.length === 0 ? Prisma.sql`false` : Prisma.sql`(${Prisma.join(parts, ' OR ')})`;

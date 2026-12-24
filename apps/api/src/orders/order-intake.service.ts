@@ -97,10 +97,15 @@ export class OrderIntakeService {
 
       const reasons: NewReason[] = [];
       const settled: AttentionReason[] = [];
+      const openRefund = async (sentUnitIds: string[]) => {
+        const open = await this.refunds.openForCancellation(tx, orderId, sentUnitIds);
+        if (open.isCancellationOpen) reasons.push('CANCELLED_AFTER_PURCHASE');
+        // The cancellation may have left only one choice.
+        if (open.needsUnit) reasons.push('REFUND_NEEDS_UNIT');
+        else settled.push('REFUND_NEEDS_UNIT');
+      };
       if (cancelled) {
-        if (await this.refunds.openForCancellation(tx, orderId, cancelled.sentUnitIds)) {
-          reasons.push('CANCELLED_AFTER_PURCHASE');
-        }
+        await openRefund(cancelled.sentUnitIds);
         if (!cancelled.hasUnknownSku) settled.push('UNKNOWN_SKU');
         if ((await readyUnits(tx, orderId)).length === 0) {
           settled.push('NO_BUYER_EMAIL', 'DELIVERY_FAILED');
@@ -161,9 +166,7 @@ export class OrderIntakeService {
         moved = true;
         await tx.order.update({ where: { id: orderId }, data: { cancelledAt: new Date() } });
         const { sentUnitIds } = await cancelUnits(tx, orderId);
-        if (await this.refunds.openForCancellation(tx, orderId, sentUnitIds)) {
-          reasons.push('CANCELLED_AFTER_PURCHASE');
-        }
+        await openRefund(sentUnitIds);
         // Every unit is cancelled or on hold now, so none is left to deliver.
         settled.push('NO_BUYER_EMAIL', 'DELIVERY_FAILED');
         const now = await this.clock.now(tx);

@@ -121,6 +121,13 @@ const settle = <T>(check: () => Promise<T>) =>
   );
 const jobs = () => settle(async () => {});
 
+/** Lets a test decide when something goes on. */
+function gate() {
+  let open = () => {};
+  const opened = new Promise<void>((resolve) => (open = resolve));
+  return { opened, open: () => open() };
+}
+
 const website = () => {
   const http = request(testApp.app.getHttpServer());
   const key = { 'x-api-key': process.env.WEBSITE_API_KEY! };
@@ -489,6 +496,14 @@ async function sentOrder(options: { channel?: Channel; quantity?: number } = {})
   await jobs();
   expect(new Set(await statusesOf(order))).toEqual(new Set(['PURCHASING']));
   return order;
+}
+/** Makes a delivered unit one whose purchase was never sent. */
+async function unsend({ id, purchases }: Awaited<ReturnType<typeof unitsOf>>[number]) {
+  await db.esimUnit.update({ where: { id }, data: { status: 'PENDING', deliveredAt: null } });
+  await db.esimPurchase.update({
+    where: { id: purchases[0]!.id },
+    data: { status: 'CREATED', iccid: null, qrCode: null, providerOrderNo: null },
+  });
 }
 /** The provider's answer to a unit's purchase, as its webhook would bring it. */
 async function answer(order: TestOrder, index = 0, code = '0000') {
@@ -902,6 +917,55 @@ describe('the check of the use', () => {
     expect(await sweep()).toBe(0);
   });
 
+  it('is given up per eSIM, 24 hours after each was due', async () => {
+    const order = await deliveredOrder({ channel: 'WEBSITE', quantity: 2 });
+    const units = await unitsOf(order);
+    const { id } = ok(await ask(order, units.map((unit) => unit.id)));
+    const [first, second] = (await refundOf(order)).lines;
+    const dueAt = new Date(second!.usageDueAt!.getTime() + 2 * HOUR);
+    await db.refundLine.update({ where: { id: second!.id }, data: { usageDueAt: dueAt } });
+    shift = 25 * HOUR;
+    await db.outboxEvent.deleteMany();
+    await mocks.scenario('orders', 'fail:2000', 100);
+    const job = () => worker.handlers.handle('refund.changed', id, UNKNOWN_ID);
+    await expect(job()).rejects.toMatchObject({ delayMs: expect.any(Number) });
+    const due = async () => (await refundOf(order)).lines.map(({ usageDueAt }) => usageDueAt);
+    expect(await due()).toEqual([null, dueAt]);
+    expect(await audits('refund.give_up')).toMatchObject([
+      { actorId: null, entityId: order.id, after: { refundId: id, question: 'usage', lineIds: [first!.id] } },
+    ]);
+    shift = 27 * HOUR;
+    await expect(job()).rejects.toThrow('given up');
+    expect(await due()).toEqual([null, null]);
+    expect(await audits('refund.give_up')).toHaveLength(2);
+  });
+
+  it('keeps the answer of the newest one, whichever is saved last', async () => {
+    const order = await deliveredOrder({ channel: 'WEBSITE' });
+    const { id } = await requested(order);
+    const provider = testApp.app.get(ProviderClient);
+    const getUsage = provider.getUsage.bind(provider);
+    const [begun, goOn] = [gate(), gate()];
+    vi.spyOn(provider, 'getUsage').mockImplementationOnce(async (orderNo) => {
+      begun.open();
+      await goOn.opened;
+      return getUsage(orderNo);
+    });
+    const old = act(`refunds/${id}/check-usage`);
+    const older = old.then((reply) => reply);
+    await begun.opened;
+    await mocks.changeStatus((await mocks.orders())[0]!.orderNo, 'activated');
+    shift = MINUTE;
+    ok(await act(`refunds/${id}/check-usage`, {}, operations));
+    const newest = await line(order);
+    expect(newest).toMatchObject({ usageAtRequest: 'USED' });
+    const before = await audits('refund.check_usage');
+    goOn.open();
+    ok(await older);
+    expect(await line(order)).toEqual(newest);
+    expect(await audits('refund.check_usage')).toEqual(before);
+  });
+
   it('is not needed for an eSIM that was never issued', async () => {
     const order = await unsentOrder();
     const { id } = await requested(order);
@@ -1170,6 +1234,22 @@ describe('a refund by the marketplace', () => {
     expect(await line(order)).toMatchObject({ buyerRefundMyr: PRICE });
   });
 
+  it('leaves on record which unit it ended by itself', async () => {
+    const order = await deliveredOrder({ channel: 'SHOPEE' });
+    const { id } = (await tell(order, await report(order, 'REFUNDED')))!;
+    const [unit] = await unitsOf(order);
+    const { id: lineId } = await line(order);
+    expect(await audits('refund.auto_confirm_units')).toMatchObject([
+      {
+        actorId: null,
+        entityId: order.id,
+        after: { refundId: id, lines: [{ lineId, unitId: unit!.id }] },
+      },
+    ]);
+    await tell(order, await report(order, 'REFUNDED'));
+    expect(await audits('refund.auto_confirm_units')).toHaveLength(1);
+  });
+
   it('corrects its amounts, also after the end', async () => {
     const order = await deliveredOrder({ channel: 'LAZADA' });
     const told = await report(order, 'REFUNDED');
@@ -1194,10 +1274,6 @@ describe('a refund by the marketplace', () => {
     expect(await codesOf(order)).toEqual(['UNKNOWN_SKU']);
     const told = await report(order, 'REQUESTED', { items: [{ index: 1, quantity: 2, amount: '18.00' }] });
     await tell(order, told);
-    const item = await db.orderItem.findFirstOrThrow({ where: { productId: null } });
-    const { id: productId } = await db.providerProduct.findFirstOrThrow();
-    const identify = () => act(`orders/${order.id}/items/${item.id}/identify`, { productId });
-    expect(await identify()).toEqual(refused('ORDER_HAS_REFUND'));
     expect(await codesOf(order)).toEqual(['UNKNOWN_SKU']);
     await tell(order, { ...told, status: 'REFUNDED' });
     expect(await statusesOf(order)).toEqual(['DELIVERED', 'CANCELLED', 'CANCELLED']);
@@ -1317,6 +1393,106 @@ describe('a refund that does not say which unit', () => {
     expect(await codesOf(order)).toEqual([]);
   });
 
+  describe('and gets smaller', () => {
+    const report3 = (order: TestOrder) => report(order, 'REQUESTED', { items: [{ quantity: 3 }] });
+    const paid = async (order: TestOrder, id: string, quantity: number) =>
+      tell(order, await report(order, 'REFUNDED', { id, items: [{ quantity, amount: '20.00' }] }));
+
+    it.each([1, 2])('from 3 units to %d asks staff which are meant', async (quantity) => {
+      const order = await deliveredOrder({ channel: 'SHOPEE', quantity: 3 });
+      const told = await report3(order);
+      await tell(order, told);
+      await jobs();
+      expect(await holdsOf(order)).toEqual([true, true, true]);
+      await paid(order, told.externalRefundId, quantity);
+
+      expect(await statusesOf(order)).toEqual(Array(3).fill('DELIVERED'));
+      expect(await holdsOf(order)).toEqual([false, false, false]);
+      expect((await page(order)).units.filter(({ qrCode }) => qrCode)).toHaveLength(3);
+      expect(await codesOf(order)).toEqual(['REFUND_NEEDS_UNIT']);
+      const refund = await refundOf(order);
+      const active = refund.lines.filter((each) => each.active);
+      // Nothing that was found out about the units named before.
+      expect(active).toEqual(
+        Array(quantity).fill(
+          expect.objectContaining({
+            unitId: null,
+            appliedAt: null,
+            usageAtRequest: 'UNKNOWN',
+            usageCheckedAt: null,
+            usageDueAt: null,
+            profileState: null,
+          }),
+        ),
+      );
+      const ids = (await unitsOf(order)).map(({ id }) => id);
+      ok(await confirm(refund.id, ids.slice(3 - quantity)));
+      expect(await statusesOf(order)).toEqual(
+        ids.map((_, index) => (index < 3 - quantity ? 'DELIVERED' : 'REFUNDED')),
+      );
+      expect(await codesOf(order)).toEqual([]);
+    });
+
+    it('holds all that are not delivered until staff confirm', async () => {
+      const order = await unsentOrder({ channel: 'SHOPEE', quantity: 3 });
+      const told = await report3(order);
+      await tell(order, told);
+      await paid(order, told.externalRefundId, 1);
+      expect(await statusesOf(order)).toEqual(Array(3).fill('PENDING'));
+      expect(await holdsOf(order)).toEqual([true, true, true]);
+      expect(await codesOf(order)).toEqual(['REFUND_NEEDS_UNIT']);
+      const ids = (await unitsOf(order)).map(({ id }) => id);
+      ok(await confirm((await refundOf(order)).id, [ids[1]!]));
+      await settle(async () =>
+        expect(await statusesOf(order)).toEqual(['DELIVERED', 'CANCELLED', 'DELIVERED']),
+      );
+    });
+
+    it('asks again after staff had confirmed more units than were paid', async () => {
+      const order = await deliveredOrder({ channel: 'SHOPEE', quantity: 3 });
+      const told = await report(order, 'REQUESTED', { items: [{ quantity: 2 }] });
+      const { id } = (await tell(order, told))!;
+      const ids = (await unitsOf(order)).map((unit) => unit.id);
+      ok(await confirm(id, [ids[0]!, ids[2]!]));
+      await paid(order, told.externalRefundId, 1);
+      expect(await statusesOf(order)).toEqual(Array(3).fill('DELIVERED'));
+      expect(await codesOf(order)).toEqual(['REFUND_NEEDS_UNIT']);
+      ok(await confirm(id, [ids[2]!]));
+      expect(await statusesOf(order)).toEqual(['DELIVERED', 'DELIVERED', 'REFUNDED']);
+      expect(await line(order)).toMatchObject({ unitId: ids[2], buyerRefundMyr: '20.00' });
+    });
+  });
+
+  it.each(['order', 'item'])('needs no unit any more once its %s is cancelled unsent', async (what) => {
+    const items = ['1', '2'].map((externalLineId, index) => ({
+      externalLineId,
+      sku: skuOf('SHOPEE'),
+      title: '',
+      unitPriceMyr: money(PRICE),
+      quantity: 2 - index,
+    }));
+    const order = await unsentOrder({ channel: 'SHOPEE', items });
+    await tell(order, await report(order, 'REFUNDED'));
+    expect(await codesOf(order)).toEqual(['REFUND_NEEDS_UNIT']);
+    await intake().upsert(
+      what === 'order'
+        ? { ...order.received, paymentState: 'CANCELLED' }
+        : { ...order.received, items: [items[1]!], cancelledLineIds: ['1'] },
+    );
+    expect(await refundOf(order)).toMatchObject({ status: 'CLOSED', lines: [{ unitId: expect.any(String) }] });
+    expect(await codesOf(order)).toEqual([]);
+  });
+
+  it('still needs its unit after a cancellation that leaves a choice', async () => {
+    const order = await deliveredOrder({ channel: 'SHOPEE', quantity: 2 });
+    // The second one was never sent.
+    await unsend((await unitsOf(order))[1]!);
+    await tell(order, await report(order, 'REQUESTED'));
+    await db.order.update({ where: { id: order.id }, data: { attentionReason: null } });
+    await intake().upsert({ ...(await received(order)), paymentState: 'CANCELLED' });
+    expect(await codesOf(order)).toContain('REFUND_NEEDS_UNIT');
+  });
+
   it('knows the units when all of them are refunded', async () => {
     const { order } = await mixed();
     await tell(order, await report(order, 'REFUNDED', { items: [{ quantity: 3, amount: '51.84' }] }));
@@ -1326,6 +1502,258 @@ describe('a refund that does not say which unit', () => {
       'PENDING',
       'PENDING',
     ]);
+  });
+});
+
+describe('a refund blocks only the units it covers', () => {
+  const product = () =>
+    db.providerProduct.findUniqueOrThrow({ where: { productCode: PRODUCT_CODE } });
+  const items = (...skus: [sku: string, quantity: number][]) =>
+    skus.map(([sku, quantity], index) => ({
+      externalLineId: String(index + 1),
+      sku,
+      title: '',
+      unitPriceMyr: money(PRICE),
+      quantity,
+    }));
+  const identify = async (order: TestOrder, externalLineId = '1') => {
+    const item = await db.orderItem.findFirstOrThrow({ where: { orderId: order.id, externalLineId } });
+    const { id: productId } = await product();
+    return act(`orders/${order.id}/items/${item.id}/identify`, { productId }, operations);
+  };
+  const buy = (order: TestOrder) => act(`orders/${order.id}/buy-held-units`, {}, operations);
+  const attention = async (order: TestOrder) =>
+    (await admin.get(`/admin/orders/${order.id}`)).body.attention as {
+      code: string;
+      facts: { id: string }[];
+      actions: string[];
+    }[];
+  const close = async (order: TestOrder) => {
+    const factIds = (await attention(order)).flatMap(({ facts }) => facts.map(({ id }) => id));
+    return act(`orders/${order.id}/close-held-units`, { reason: 'Served by hand', factIds }, operations);
+  };
+  const confirm = (id: string, unitIds: string[]) =>
+    act(`refunds/${id}/confirm-units`, { unitIds }, operations);
+  const purchasesOf = async (order: TestOrder) =>
+    (await unitsOf(order)).map(({ purchases }) => purchases.map(({ status }) => status));
+  /** Three units, first seen late, with a refund of one of them. */
+  const late = async () => {
+    const order = await unsentOrder({ channel: 'SHOPEE', quantity: 3, isLate: true });
+    const told = await report(order, 'REQUESTED');
+    const { id } = (await tell(order, told))!;
+    return { order, told, id, unitIds: (await unitsOf(order)).map((unit) => unit.id) };
+  };
+
+  it('all of the item until staff say which is meant, and then the others go on', async () => {
+    const order = await unsentOrder({ channel: 'SHOPEE', quantity: 3 });
+    const told = await report(order, 'REQUESTED');
+    const { id } = (await tell(order, told))!;
+    await jobs();
+    expect(await statusesOf(order)).toEqual(Array(3).fill('PENDING'));
+    ok(await confirm(id, [(await unitsOf(order))[1]!.id]));
+    await settle(async () =>
+      expect(await statusesOf(order)).toEqual(['DELIVERED', 'PENDING', 'DELIVERED']),
+    );
+    await tell(order, { ...told, status: 'WITHDRAWN' });
+    await settle(async () => expect(await statusesOf(order)).toEqual(Array(3).fill('DELIVERED')));
+    expect(await codesOf(order)).toEqual([]);
+  });
+
+  it('in an order first seen late, whose other units staff buy', async () => {
+    const { order, told, id, unitIds } = await late();
+    // Any of them may be meant.
+    expect(await buy(order)).toEqual(refused('ORDER_HAS_REFUND'));
+    expect(await close(order)).toEqual(refused('ORDER_HAS_REFUND'));
+    expect((await attention(order)).map(({ actions }) => actions)).toEqual([[], []]);
+    ok(await confirm(id, [unitIds[0]!]));
+    ok(await buy(order));
+    expect(await purchasesOf(order)).toEqual([[], ['CREATED'], ['CREATED']]);
+    expect(await holdsOf(order)).toEqual([true, false, false]);
+    expect(await attention(order)).toMatchObject([{ code: 'FIRST_SEEN_LATE', actions: [] }]);
+    expect(await buy(order)).toEqual(refused('ORDER_HAS_REFUND'));
+
+    // Back with staff, who can still decide about it.
+    await tell(order, { ...told, status: 'WITHDRAWN' });
+    expect(await holdsOf(order)).toEqual([true, false, false]);
+    expect(await attention(order)).toMatchObject([
+      { code: 'FIRST_SEEN_LATE', actions: ['buy-held-units', 'close-held-units'] },
+    ]);
+    ok(await buy(order));
+    expect(await codesOf(order)).toEqual([]);
+    await settle(async () => expect(await statusesOf(order)).toEqual(Array(3).fill('DELIVERED')));
+  });
+
+  it('also when staff close the others without buying', async () => {
+    const { order, told, id, unitIds } = await late();
+    ok(await confirm(id, [unitIds[0]!]));
+    ok(await close(order));
+    expect(await statusesOf(order)).toEqual(['PENDING', 'CANCELLED', 'CANCELLED']);
+    expect(await attention(order)).toMatchObject([{ code: 'FIRST_SEEN_LATE', actions: [] }]);
+    await tell(order, { ...told, status: 'REJECTED' });
+    expect(await attention(order)).toMatchObject([
+      { code: 'FIRST_SEEN_LATE', actions: ['buy-held-units', 'close-held-units'] },
+    ]);
+    ok(await close(order));
+    expect(await orderOf(order)).toMatchObject({ status: 'CANCELLED', attentionReason: null });
+  });
+
+  it('and a late order is settled with it once the rest is bought', async () => {
+    const { order, told, id, unitIds } = await late();
+    ok(await confirm(id, [unitIds[0]!]));
+    ok(await buy(order));
+    await tell(order, { ...told, status: 'REFUNDED' });
+    expect(await statusesOf(order)).toEqual(['CANCELLED', 'PENDING', 'PENDING']);
+    expect(await codesOf(order)).toEqual([]);
+  });
+
+  it('keeps a changed order open while one of them is held', async () => {
+    const unpaid = await unsentOrder({
+      channel: 'SHOPEE',
+      quantity: 2,
+      paymentState: 'UNPAID',
+      paidAt: null,
+    });
+    const told = await report(unpaid, 'REQUESTED');
+    const { id } = (await tell(unpaid, told))!;
+    ok(await confirm(id, [(await unitsOf(unpaid))[0]!.id]));
+    await intake().upsert({
+      ...unpaid.received,
+      paymentState: 'PAID',
+      paidAt: new Date(),
+      items: items([skuOf('SHOPEE'), 3]),
+    });
+    ok(await buy(unpaid));
+    const [changed] = await attention(unpaid);
+    expect(changed).toMatchObject({ code: 'ORDER_CHANGED', actions: [] });
+    const codes = [{ code: 'ORDER_CHANGED', factIds: changed!.facts.map((fact) => fact.id) }];
+    expect(await act(`orders/${unpaid.id}/acknowledge`, { codes })).toEqual(refused('CODE_NEEDS_WORK'));
+    await tell(unpaid, { ...told, status: 'REFUNDED' });
+    ok(await act(`orders/${unpaid.id}/acknowledge`, { codes }));
+    expect(await codesOf(unpaid)).toEqual([]);
+  });
+
+  describe('of an item with an unknown SKU', () => {
+    /** Unit 1 of 3 is in an open refund. */
+    const identified = async (data: Partial<NormalisedOrder> = {}) => {
+      const order = await unsentOrder({ channel: 'SHOPEE', items: items(['NEW-1', 3]), ...data });
+      const told = await report(order, 'REQUESTED');
+      const { id } = (await tell(order, told))!;
+      expect(await identify(order)).toEqual(refused('ORDER_HAS_REFUND'));
+      ok(await confirm(id, [(await unitsOf(order))[0]!.id]));
+      const { purchaseIds } = ok(await identify(order)) as unknown as { purchaseIds: string[] };
+      return { order, told, id, purchaseIds };
+    };
+
+    it('is bought with the others, but not sent before the refund is withdrawn', async () => {
+      const { order, told, purchaseIds } = await identified();
+      expect(purchaseIds).toHaveLength(3);
+      const [covered] = (await unitsOf(order))[0]!.purchases;
+      expect(await events('purchase.requested')).not.toContain(covered!.id);
+      expect(await codesOf(order)).toEqual([]);
+      await settle(async () =>
+        expect(await statusesOf(order)).toEqual(['PENDING', 'DELIVERED', 'DELIVERED']),
+      );
+      expect(await holdsOf(order)).toEqual([true, false, false]);
+      expect(await mocks.orders()).toHaveLength(2);
+      await tell(order, { ...told, status: 'WITHDRAWN' });
+      expect(await events('purchase.requested')).toContain(covered!.id);
+      await settle(async () => expect(await statusesOf(order)).toEqual(Array(3).fill('DELIVERED')));
+    });
+
+    it('is cancelled with its purchase once the refund is completed', async () => {
+      const { order, told } = await identified();
+      await tell(order, { ...told, status: 'REFUNDED' });
+      await settle(async () =>
+        expect(await statusesOf(order)).toEqual(['CANCELLED', 'DELIVERED', 'DELIVERED']),
+      );
+      expect(await purchasesOf(order)).toEqual([['CANCELLED'], ['SUCCEEDED'], ['SUCCEEDED']]);
+      expect(await refundOf(order)).toMatchObject({ status: 'CLOSED' });
+      expect(await mocks.orders()).toHaveLength(2);
+    });
+
+    it('waits for staff in a late order, also after the refund is withdrawn', async () => {
+      const { order, told, purchaseIds } = await identified({ isLate: true });
+      expect(purchaseIds).toEqual([]);
+      expect(await holdsOf(order)).toEqual([true, true, true]);
+      ok(await buy(order));
+      expect(await purchasesOf(order)).toEqual([[], ['CREATED'], ['CREATED']]);
+      await tell(order, { ...told, status: 'WITHDRAWN' });
+      expect(await holdsOf(order)).toEqual([true, false, false]);
+      expect(await codesOf(order)).toEqual(['FIRST_SEEN_LATE']);
+      ok(await buy(order));
+      await settle(async () => expect(await statusesOf(order)).toEqual(Array(3).fill('DELIVERED')));
+      expect(await codesOf(order)).toEqual([]);
+    });
+
+    it('does not keep another item from being bought', async () => {
+      const order = await unsentOrder({
+        channel: 'SHOPEE',
+        items: items(['NEW-1', 1], ['NEW-2', 1]),
+      });
+      await tell(order, await report(order, 'REQUESTED'));
+      expect(await holdsOf(order)).toEqual([true]);
+      ok(await identify(order, '2'));
+      expect(await holdsOf(order)).toEqual([true, false]);
+      expect(await purchasesOf(order)).toEqual([[], ['CREATED']]);
+      expect(await codesOf(order)).toEqual(['UNKNOWN_SKU']);
+    });
+
+    it('nor in a late order that staff have decided to buy', async () => {
+      const order = await unsentOrder({
+        channel: 'SHOPEE',
+        isLate: true,
+        items: items([skuOf('SHOPEE'), 1], ['NEW-2', 1], ['NEW-3', 1]),
+      });
+      const told = await report(order, 'REQUESTED', { items: [{ index: 1 }] });
+      await tell(order, told);
+      ok(await buy(order));
+      ok(await identify(order, '3'));
+      expect(await holdsOf(order)).toEqual([false, true, false]);
+      expect(await purchasesOf(order)).toEqual([['CREATED'], [], ['CREATED']]);
+      await tell(order, { ...told, status: 'REFUNDED' });
+      expect(await codesOf(order)).toEqual([]);
+    });
+
+    it('is not closed without buying', async () => {
+      const order = await unsentOrder({ channel: 'SHOPEE', items: items(['NEW-1', 1]) });
+      const told = await report(order, 'REQUESTED');
+      await tell(order, told);
+      expect(await close(order)).toEqual(refused('ORDER_HAS_REFUND'));
+      await tell(order, { ...told, status: 'WITHDRAWN' });
+      ok(await identify(order));
+      await settle(async () => expect(await statusesOf(order)).toEqual(['DELIVERED']));
+    });
+  });
+
+  it('whichever of buying and the refund comes first', async () => {
+    const outcomes = await runInTurn(10, async (round) => {
+      const sku = skuOf('SHOPEE');
+      const order = await unsentOrder({
+        channel: 'SHOPEE',
+        isLate: true,
+        items: items([sku, 1], [sku, 1], [sku, 1]),
+      });
+      const told = await report(order, round % 4 < 2 ? 'REFUNDED' : 'REQUESTED');
+      const refund = () => tell(order, told);
+      const [bought] = round % 2
+        ? await Promise.all([buy(order), refund()])
+        : (await Promise.all([refund(), buy(order)])).reverse();
+      ok(bought as Awaited<ReturnType<typeof buy>>);
+      await jobs();
+      const before = await statusesOf(order);
+      await tell(order, { ...told, status: 'REFUNDED' });
+      await jobs();
+      return [before.slice(1), before[0] === 'DELIVERED', await statusesOf(order), await codesOf(order)];
+    });
+    expect(outcomes).toEqual(
+      Array(10).fill([
+        ['DELIVERED', 'DELIVERED'],
+        false,
+        ['CANCELLED', 'DELIVERED', 'DELIVERED'],
+        [],
+      ]),
+    );
+    expect(await mocks.orders()).toHaveLength(20);
   });
 });
 
@@ -1415,6 +1843,102 @@ describe('an order cancelled after we had bought', () => {
     await approve(own.id);
     expect(await codesOf(order)).toEqual([]);
     expect(await db.refundLine.count()).toBe(3);
+  });
+
+  describe('that an admin has settled in part', () => {
+    /** Shopee refunds both units. We had bought only the first, and an admin has settled it. */
+    const settledInPart = async () => {
+      const order = await deliveredOrder({ channel: 'SHOPEE', quantity: 2 });
+      const [first, second] = await unitsOf(order);
+      await unsend(second!);
+      await intake().upsert({ ...(await received(order)), paymentState: 'CANCELLED' });
+      await jobs();
+      const { id } = await refundOf(order);
+      ok(await approve(id, '10.00'));
+      const own = await refundOf(order);
+      expect(own).toMatchObject({ status: 'BUYER_REFUNDED', lines: [{ unitId: first!.id }] });
+      const told = await report(order, 'REQUESTED', { items: [{ quantity: 2, amount: '30.00' }] });
+      await tell(order, told);
+      return { order, own, told, unitIds: [first!.id, second!.id] };
+    };
+    const byKey = async (order: TestOrder) => {
+      const refunds = await refundsOf(order);
+      return {
+        ours: refunds.filter(({ externalRefundId }) => externalRefundId === null),
+        theirs: refunds.filter(({ externalRefundId }) => externalRefundId !== null),
+      };
+    };
+
+    it('keeps that, and the marketplace asks for the rest only', async () => {
+      const { order, own, told, unitIds } = await settledInPart();
+      const check = async () => {
+        const { ours, theirs } = await byKey(order);
+        expect(ours).toEqual([own]);
+        expect(theirs).toMatchObject([
+          { status: 'REQUESTED', externalRefundId: told.externalRefundId, lines: [{ unitId: unitIds[1] }] },
+        ]);
+      };
+      await check();
+      await tell(order, told);
+      await check();
+      expect(await codesOf(order)).toEqual([]);
+    });
+
+    it.each(['REJECTED', 'WITHDRAWN'] as const)('keeps it also once the rest is %s', async (status) => {
+      const { order, own, told } = await settledInPart();
+      await tell(order, { ...told, status });
+      const { ours, theirs } = await byKey(order);
+      expect(ours).toEqual([own]);
+      expect(theirs).toMatchObject([{ status, lines: [{ active: false }] }]);
+      expect(await statusesOf(order)).toEqual(['REFUNDED', 'CANCELLED']);
+      expect(await codesOf(order)).toEqual(['REFUND_CONFLICT']);
+    });
+
+    it('joins the refund of the marketplace once that is paid', async () => {
+      const { order, own, told, unitIds } = await settledInPart();
+      await tell(order, { ...told, status: 'REFUNDED' });
+      const refund = await refundOf(order);
+      expect(refund).toMatchObject({ status: 'BUYER_REFUNDED', externalRefundId: told.externalRefundId });
+      expect(refund.lines.map(({ unitId }) => unitId).sort()).toEqual([...unitIds].sort());
+      expect(refund.lines.map(({ buyerRefundMyr }) => buyerRefundMyr!.toFixed(2))).toEqual(['15.00', '15.00']);
+      const first = refund.lines.find(({ unitId }) => unitId === unitIds[0])!;
+      expect(first).toMatchObject({ id: own.lines[0]!.id, appliedAt: own.lines[0]!.appliedAt });
+      expect(await codesOf(order)).toEqual([]);
+      ok(await credit(first.id, '1.00'));
+      expect((await refundOf(order)).status).toBe('CLOSED');
+    });
+
+    it('flags a rejection that it hears of first', async () => {
+      const order = await cancelled('LAZADA');
+      const own = await refundOf(order);
+      ok(await approve(own.id));
+      await tell(order, await report(order, 'REJECTED'));
+      const { ours, theirs } = await byKey(order);
+      expect(ours).toMatchObject([{ id: own.id, status: 'BUYER_REFUNDED' }]);
+      expect(theirs).toMatchObject([{ status: 'REJECTED', lines: [] }]);
+      expect(await codesOf(order)).toEqual(['REFUND_CONFLICT']);
+    });
+
+    it('takes over the id only of what the marketplace names', async () => {
+      const order = await cancelled('LAZADA', 2);
+      const own = await refundOf(order);
+      ok(await approve(own.id, '5.00'));
+      const units = await unitsOf(order);
+      const [a, b] = [
+        await report(order, 'REQUESTED', { items: [{ index: 0 }] }),
+        await report(order, 'REQUESTED', { items: [{ index: 1 }] }),
+      ];
+      await tell(order, a);
+      await tell(order, b);
+      const refunds = await refundsOf(order);
+      expect(refunds.map(({ status, decidedById }) => [status, decidedById])).toEqual(
+        Array(2).fill(['BUYER_REFUNDED', admin.user.id]),
+      );
+      const unitOf = (told: NormalisedRefund) =>
+        refunds.find(({ externalRefundId }) => externalRefundId === told.externalRefundId)!.lines[0]!.unitId;
+      expect([unitOf(a), unitOf(b)]).toEqual(units.map(({ id }) => id));
+      expect(await codesOf(order)).toEqual([]);
+    });
   });
 
   it('opens none for units in a marketplace refund, and one if that is off', async () => {
@@ -1669,6 +2193,33 @@ describe('ending a refunded eSIM at the provider', () => {
     expect((await worker.app.get(Sweeper).runOnce()).refunds).toBe(0);
   });
 
+  it('is given up only for the eSIM that was due for 24 hours', async () => {
+    const order = await deliveredOrder({ channel: 'SHOPEE', quantity: 2 });
+    await activate(0);
+    await activate(1);
+    await jobs();
+    const { id } = (await tell(
+      order,
+      await report(order, 'REFUNDED', { items: [{ quantity: 2, amount: '34.56' }] }),
+    ))!;
+    const [first, second] = (await refundOf(order)).lines;
+    const dueAt = new Date(Date.now() + 25 * HOUR);
+    await db.refundLine.update({ where: { id: second!.id }, data: { terminationDueAt: dueAt } });
+    shift = 25 * HOUR + MINUTE;
+    await db.outboxEvent.deleteMany();
+    await mocks.scenario('terminate', 'fail:2000', 100);
+    expect(await job(id)).toMatchObject({ delayMs: expect.any(Number) });
+    const results = async () =>
+      (await refundOf(order)).lines.map((each) => [each.terminationResult, each.terminationDueAt]);
+    expect(await results()).toEqual([
+      ['FAILED', null],
+      [null, dueAt],
+    ]);
+    expect(await audits('refund.give_up')).toMatchObject([
+      { entityId: order.id, after: { refundId: id, question: 'termination', lineIds: [first!.id] } },
+    ]);
+  });
+
   it('counts once, whichever of two jobs answers last', async () => {
     const order = await deliveredOrder({ channel: 'SHOPEE' });
     await activate();
@@ -1830,6 +2381,15 @@ describe('the back office', () => {
     expect(second.nextCursor).toBeNull();
     const { count } = await countQueries(() => list());
     expect((await countQueries(() => list({ limit: 1 }))).count).toBe(count);
+  });
+
+  it('leaves out credits that can not be recorded yet', async () => {
+    const order = await sentOrder({ channel: 'LAZADA' });
+    const { id } = (await tell(order, await report(order, 'REFUNDED')))!;
+    expect(await credit((await line(order)).id, '0')).toEqual(refused('PURCHASE_NOT_SETTLED'));
+    expect(await ids({ needsMe: 'true' }, finance)).toEqual([]);
+    await answer(order);
+    expect(await ids({ needsMe: 'true' }, finance)).toEqual([id]);
   });
 
   it('says what is possible now, and why the rest is not', async () => {

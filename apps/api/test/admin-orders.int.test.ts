@@ -396,6 +396,16 @@ describe('retrying a failed purchase', () => {
   });
 });
 
+/** Opens a refund that covers this unit, or if none is given, any unit of the item. */
+const openRefund = async (orderId: string, orderItemId: string, unitId: string | null = null) => {
+  const { id: refundId } = await db.refund.create({
+    data: { orderId, channel: 'SHOPEE', reason: 'test' },
+  });
+  await db.refundLine.create({
+    data: { refundId, orderId, orderItemId, unitId, creditStatus: 'PENDING' },
+  });
+};
+
 describe('buying held units', () => {
   const late = (data: Partial<NormalisedOrder> = {}) =>
     takeIn(order({ isLate: true, items: [line('1', sku, 2)], ...data }));
@@ -431,9 +441,11 @@ describe('buying held units', () => {
     const unpaid = order({ paymentState: 'UNPAID', paidAt: null });
     const id = await takeIn(unpaid);
     // Money has moved, so the stored contents can't be replaced.
-    await db.refund.create({ data: { orderId: id, channel: 'SHOPEE', reason: 'test' } });
+    const [unit] = await unitsOf(id);
+    await openRefund(id, unit!.orderItemId, unit!.id);
     await takeIn({ ...unpaid, paymentState: 'PAID', paidAt: new Date(), items: [line('1', sku, 3)] });
     expect(await act(`orders/${id}/buy-held-units`)).toEqual(refused('ORDER_HAS_REFUND'));
+    await db.refundLine.deleteMany();
     await db.refund.deleteMany();
     expect(await attention(id)).toEqual({ ORDER_CHANGED: ['buy-held-units', 'close-held-units'] });
     expect(await acknowledge(id, 'ORDER_CHANGED')).toEqual(
@@ -663,8 +675,10 @@ describe('identifying an item', () => {
     );
     await takeIn({ ...received, items: received.items.slice(0, 2), cancelledLineIds: ['3'] });
     expect(await identify(id, '3')).toEqual(refused('ITEM_CANCELLED'));
-    await db.refund.create({ data: { orderId: id, channel: 'SHOPEE', reason: 'test' } });
+    await openRefund(id, (await itemOf(id)).id);
     expect(await identify(id)).toEqual(refused('ORDER_HAS_REFUND'));
+    await db.refundLine.deleteMany();
+    await db.refund.deleteMany();
     await takeIn({ ...received, paymentState: 'CANCELLED' });
     expect(await identify(id)).toEqual(refused('ORDER_CANCELLED'));
     // Nothing is left to do for it then.

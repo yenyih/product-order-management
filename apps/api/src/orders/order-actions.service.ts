@@ -12,10 +12,16 @@ import type { OutboxEventInput } from '../outbox/events.js';
 import { OutboxService } from '../outbox/outbox.service.js';
 import { announceFulfilled } from './fulfilled.js';
 import {
+  hasUnknownItem,
+  heldForStaff,
+  isCovered,
+  neverBought,
+  undecided,
+} from './held-units.js';
+import {
   canAcknowledge,
   failedAndUnwanted,
-  hasUnknownItem,
-  neverBought,
+  heldStateOf,
   ORDER_STATE,
   type OrderState,
   readyUnits,
@@ -46,6 +52,8 @@ const NOT_ON_SALE: Refusal = {
 /** Why units are held when an order is paid. */
 const HELD_CODES: AttentionReason[] = ['FIRST_SEEN_LATE', 'ORDER_CHANGED'];
 
+const idsOf = (rows: { id: string }[]) => rows.map(({ id }) => id);
+
 /** Throws if one of `codes` has an open fact that isn't among those `seen`. */
 async function checkNothingNew(
   tx: Tx,
@@ -63,6 +71,20 @@ async function checkNothingNew(
     message: 'This has changed, look again',
     details: codes.filter((code) => unseen.some((fact) => fact.code === code)),
   });
+}
+
+/**
+ * Whether staff still have to decide if this paid order is bought, so that new units have to wait
+ * too. What only a refund holds says nothing about that.
+ */
+function isUndecided(order: OrderState): boolean {
+  const state = heldStateOf(order);
+  const reasons = reasonsOf(order.attentionReason);
+  // Nothing is bought for a late order before staff decide it. The code outlives that decision while
+  // a refund covers some of its units.
+  const isLate =
+    reasons.includes('FIRST_SEEN_LATE') && state.units.every((unit) => unit.purchases.length === 0);
+  return isLate || reasons.includes('ORDER_CHANGED') || heldForStaff(state).length > 0;
 }
 
 const eventsFor = (type: OutboxEventInput['type'], ids: string[]): OutboxEventInput[] =>
@@ -91,17 +113,22 @@ export class OrderActions {
     private readonly links: OrderPageLinks,
   ) {}
 
-  /** Buys what was held back when the order was paid, by the rules of a paid order that comes in. */
+  /**
+   * Buys what was held back when the order was paid, by the rules of a paid order that comes in. Not
+   * what a refund covers: that stays on hold, and keeps the code in case the refund is off.
+   */
   buyHeldUnits(orderId: string, actorId: string): Promise<{ purchaseIds: string[] }> {
     return this.run(orderId, actorId, async (tx, order, done) => {
       check(refuseBuying(order));
-      const unitIds = neverBought(order);
+      const state = heldStateOf(order);
+      const unitIds = idsOf(undecided(state));
+      const isLast = neverBought(state).length === unitIds.length;
       const purchaseIds = await insertPurchases(tx, orderId, order, unitIds);
       await tx.esimUnit.updateMany({
         where: { id: { in: unitIds } },
         data: { deliveryHold: false },
       });
-      await refreshOrderStatus(tx, orderId, { remove: ['FIRST_SEEN_LATE'] });
+      await refreshOrderStatus(tx, orderId, { remove: isLast ? ['FIRST_SEEN_LATE'] : [] });
       await this.outbox.add(tx, [
         ...eventsFor('purchase.requested', purchaseIds),
         { type: 'finance.stale', entityId: orderId },
@@ -113,8 +140,9 @@ export class OrderActions {
 
   /**
    * Cancels what was held back when the order was paid, as someone has served the buyer without us.
-   * An unknown item keeps the codes: units that it gets later must be held too. `factIds` are those
-   * that staff were shown about the held units.
+   * An unknown item keeps the codes: units that it gets later must be held too. So does a unit that
+   * a refund covers, which is left alone. `factIds` are those that staff were shown about the held
+   * units.
    */
   closeHeldUnits(
     orderId: string,
@@ -124,12 +152,14 @@ export class OrderActions {
     return this.run(orderId, actorId, async (tx, order, done) => {
       check(refuseClosing(order));
       await checkNothingNew(tx, orderId, HELD_CODES, seen);
-      const unitIds = neverBought(order);
+      const state = heldStateOf(order);
+      const unitIds = idsOf(undecided(state));
       await tx.esimUnit.updateMany({
         where: { id: { in: unitIds } },
         data: { status: 'CANCELLED' },
       });
-      const settled = hasUnknownItem(order) ? [] : HELD_CODES;
+      const isLast = neverBought(state).length === unitIds.length && !hasUnknownItem(state);
+      const settled = isLast ? HELD_CODES : [];
       const codes = reasonsOf(order.attentionReason).filter((code) => settled.includes(code));
       const now = await this.clock.now(tx);
       const factIds = await acknowledgeReasons(tx, orderId, codes, { actorId, now });
@@ -147,7 +177,8 @@ export class OrderActions {
   /**
    * Gives an item with an unknown SKU its product. It then gets its units, and is bought, as if the
    * SKU had been known from the start: not before the order is paid, and held if staff still have
-   * to decide about the order.
+   * to decide about the order. A unit that a refund covers gets its purchase too, but that waits
+   * for the refund: it is sent if the refund is off, and cancelled if the refund is completed.
    */
   identifyItem(
     orderId: string,
@@ -173,28 +204,36 @@ export class OrderActions {
         where: { orderItemId: itemId },
         select: { id: true },
       });
-      const unitIds = units.map(({ id }) => id);
-      const reasons = reasonsOf(order.attentionReason);
-      const isUndecided =
-        neverBought(order).length > 0 ||
-        reasons.includes('FIRST_SEEN_LATE') ||
-        reasons.includes('ORDER_CHANGED');
-      let purchaseIds: string[] = [];
-      if (order.paidAt && isUndecided) {
+      const unitIds = idsOf(units);
+      const state = heldStateOf(order);
+      const covered = idsOf(
+        state.units.filter((unit) => unit.orderItemId === itemId && isCovered(state, unit)),
+      );
+      let toSend: string[] = [];
+      let waiting: string[] = [];
+      if (order.paidAt && isUndecided(order)) {
         await tx.esimUnit.updateMany({
-          where: { id: { in: unitIds } },
+          where: { id: { in: unitIds }, status: 'PENDING' },
           data: { deliveryHold: true },
         });
+        // Staff have to decide about these too, so a refund that is off must not release them.
+        await tx.refundLine.updateMany({
+          where: { unitId: { in: covered }, active: true },
+          data: { heldUnitIds: [] },
+        });
       } else if (order.paidAt) {
-        purchaseIds = await insertPurchases(tx, orderId, order, unitIds);
+        const free = unitIds.filter((id) => !covered.includes(id));
+        toSend = await insertPurchases(tx, orderId, order, free);
+        waiting = await insertPurchases(tx, orderId, order, covered);
       }
+      const purchaseIds = [...toSend, ...waiting];
       const isLast = !hasUnknownItem({
-        ...order,
-        items: order.items.filter(({ id }) => id !== itemId),
+        ...state,
+        items: state.items.filter(({ id }) => id !== itemId),
       });
       await refreshOrderStatus(tx, orderId, { remove: isLast ? ['UNKNOWN_SKU'] : [] });
       await this.outbox.add(tx, [
-        ...eventsFor('purchase.requested', purchaseIds),
+        ...eventsFor('purchase.requested', toSend),
         { type: 'finance.stale', entityId: orderId },
       ]);
       const { sku } = item;

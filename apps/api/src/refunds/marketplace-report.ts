@@ -11,6 +11,15 @@ interface Wanted {
   quantity: number;
   amountMyr: string;
 }
+/** The units of it that the refund has no line for yet, by where their lines come from. */
+interface Part extends Wanted {
+  /** Lines of our own refund that an admin has settled. */
+  settled: LineState[];
+  /** Other lines of our own refund. */
+  open: LineState[];
+  /** How many more lines it takes. */
+  missing: number;
+}
 
 const isOff = (status: string): status is 'REJECTED' | 'WITHDRAWN' =>
   status === 'REJECTED' || status === 'WITHDRAWN';
@@ -41,30 +50,34 @@ export async function applyReport(
     known.reportedAt = readAt;
     return { refund: known };
   }
+  const parts = wanted.map((each) => partOf(order, known, each));
   if (isOff(status)) {
+    // What an admin has settled stays so, whatever the marketplace says.
+    const isSettled = parts.some(({ settled }) => settled.length > 0);
     const refund = known ?? (await work.addRefund({ ...firstSeen(work, report), status }));
     work.drop(linesOf(order, refund));
     Object.assign(refund, { status, reportedAt: readAt, decidedAt: work.now });
     work.record(refund.id, status.toLowerCase(), {});
-    return { refund };
+    return { refund, ...(isSettled && { conflict }) };
   }
 
-  const missing = wanted.map(({ item, quantity }) => {
-    const has = known ? linesOf(order, known).filter((line) => line.orderItemId === item.id) : [];
-    return { item, count: Math.max(quantity - has.length, 0) };
-  });
-  const adopted = missing.flatMap(({ item, count }) => ownLines(order, item, count));
-  const added = missing.flatMap(({ item, count }) => {
-    const left = count - adopted.filter((line) => line.orderItemId === item.id).length;
-    return Array.from({ length: left }, () => item);
-  });
-  const fits = missing.every(({ item }) => {
+  const added = parts.flatMap(({ item, missing }) => Array.from({ length: missing }, () => item));
+  const fits = parts.every(({ item, missing }) => {
     const active = order.lines.filter((line) => line.active && line.orderItemId === item.id);
-    return active.length + added.filter((each) => each === item).length <= item.quantity;
+    return active.length + missing <= item.quantity;
   });
   if (!fits) return { refund: known ?? null, conflict };
 
-  const refund = known ?? (await refundFor(work, report, adopted, added.length > 0));
+  const settled = parts.flatMap((part) => part.settled);
+  const open = parts.flatMap((part) => part.open);
+  // Only a refund that is paid may have settled lines. Until this one is, those stay in ours, unless
+  // it is about nothing else: then it is settled too.
+  const isAllSettled = !known && settled.length > 0 && open.length + added.length === 0;
+  const adopted = status === 'REFUNDED' || isAllSettled ? [...settled, ...open] : open;
+  const refund = known ?? (await refundFor(work, report, adopted, isAllSettled));
+  const isJoined = adopted.some((line) => line.refundId !== refund.id) || added.length > 0;
+  // The credits of the lines that join it may be open. If they aren't, it is closed again.
+  if (isJoined && refund.status === 'CLOSED') refund.status = 'BUYER_REFUNDED';
   moveLines(work, refund, adopted);
   await work.addMissingUnits(added.map(({ id }) => id));
   await work.addLines(
@@ -73,9 +86,11 @@ export async function applyReport(
   );
   if (known) dropRefused(work, refund, wanted, status);
   const before = JSON.stringify(amountsOf(order, refund));
-  for (const { item, amountMyr } of wanted) {
+  for (const { item, amountMyr, settled: own } of parts) {
     const lines = linesOf(order, refund).filter((line) => line.orderItemId === item.id);
-    work.splitAmount(lines, amountMyr);
+    // The amount is also for the lines that stay in our refund, which keep their own.
+    const elsewhere = own.filter((line) => line.refundId !== refund.id).length;
+    work.splitAmount(lines, amountMyr, lines.length + elsewhere);
   }
   refund.reportedAt = readAt;
   if (status === 'REFUNDED' && refund.status === 'REQUESTED') {
@@ -123,7 +138,7 @@ function isPossible(
 ): boolean {
   if (isOff(known.status)) return isOff(status);
   const lines = linesOf(order, known);
-  if (known.status === 'REQUESTED') return !isOff(status) || !lines.some((l) => l.appliedAt);
+  if (known.status === 'REQUESTED') return true;
   if (status === 'REFUNDED') {
     const isSame = ({ item, quantity }: Wanted) =>
       lines.filter((line) => line.orderItemId === item.id).length === quantity;
@@ -138,49 +153,62 @@ const firstSeen = ({ order }: RefundWork, { externalRefundId }: NormalisedRefund
   reason: `Reported by ${order.channel === 'SHOPEE' ? 'Shopee' : 'Lazada'}`,
 });
 
-/**
- * Up to `count` lines of an item from the refund that we opened when it was cancelled. All its units
- * are off anyway, so if there are more, the least used ones are taken.
- */
-function ownLines(order: RefundOrder, item: ItemState, count: number): LineState[] {
+/** What an admin has settled counts first, as the marketplace may just not know of it yet. */
+function partOf(order: RefundOrder, known: RefundState | undefined, wanted: Wanted): Part {
+  const { item, quantity } = wanted;
+  const has = known ? linesOf(order, known).filter((line) => line.orderItemId === item.id) : [];
+  const count = Math.max(quantity - has.length, 0);
+  const own = ownLines(order, item);
+  const settled = leastUsed(order, own.filter((line) => line.appliedAt !== null), count);
+  const open = leastUsed(
+    order,
+    own.filter((line) => line.appliedAt === null),
+    count - settled.length,
+  );
+  return { ...wanted, settled, open, missing: count - settled.length - open.length };
+}
+
+/** The lines of an item in refunds that we opened when it was cancelled. All of them name a unit. */
+function ownLines(order: RefundOrder, item: ItemState): LineState[] {
   const own = new Set(
     order.refunds.filter((r) => r.externalRefundId === null && r.requestKey === null).map((r) => r.id),
   );
-  const lines = order.lines.filter(
+  return order.lines.filter(
     (line) => line.active && line.orderItemId === item.id && own.has(line.refundId),
   );
+}
+
+/** Up to `count` of the lines. All units of a cancelled item are off, so any of them would do. */
+function leastUsed(order: RefundOrder, lines: LineState[], count: number): LineState[] {
   const units = order.units.filter(({ id }) => lines.some(({ unitId }) => unitId === id));
   const unitIds = suggestFor(units, count);
   return lines.filter(({ unitId }) => unitIds.includes(unitId!));
 }
 
 /**
- * The refund that the report is about. One that we opened ourselves becomes the marketplace's if
- * both are about the same units. Otherwise it is a new one, which takes over what they share.
+ * The refund that the report is about. One that we opened ourselves becomes the marketplace's, with
+ * its state, if the marketplace is about all of its units. Otherwise it is a new one, which takes
+ * over what they share. `isSettled`: an admin has settled all that the report names.
  */
 async function refundFor(
   work: RefundWork,
   report: NormalisedRefund,
   adopted: LineState[],
-  hasMore: boolean,
+  isSettled: boolean,
 ): Promise<RefundState> {
   const { order } = work;
-  const { externalRefundId } = report;
-  const isWhole = (refund: RefundState) => linesOf(order, refund).every((l) => adopted.includes(l));
   const own = order.refunds.filter(({ id }) => adopted.some(({ refundId }) => refundId === id));
-  const same = own.find((r) => isWhole(r) && (r.status === 'REQUESTED' || !hasMore));
+  const whole = own.filter((refund) => linesOf(order, refund).every((l) => adopted.includes(l)));
+  // A settled one first, so that its lines stay in a refund that is paid.
+  const same = whole.find(({ status }) => status !== 'REQUESTED') ?? whole[0];
   if (same) {
-    same.externalRefundId = externalRefundId;
+    same.externalRefundId = report.externalRefundId;
     return same;
   }
-  const isApplied =
-    adopted.length > 0 &&
-    adopted.every((line) => line.appliedAt !== null) &&
-    (!hasMore || report.status === 'REFUNDED');
   const { decidedById, decidedAt, buyerRefundedAt } = own[0] ?? {};
   return work.addRefund({
     ...firstSeen(work, report),
-    ...(isApplied && { status: 'BUYER_REFUNDED', decidedById, decidedAt, buyerRefundedAt }),
+    ...(isSettled && { status: 'BUYER_REFUNDED', decidedById, decidedAt, buyerRefundedAt }),
   });
 }
 
@@ -199,7 +227,8 @@ function moveLines(work: RefundWork, refund: RefundState, lines: LineState[]): v
 
 /**
  * The marketplace reports fewer units of an item than before. An item it doesn't name at all was
- * refused if the money went back for others, and may still be open before that.
+ * refused if the money went back for others, and may still be open before that. Which of the units it
+ * still means, no one has said: the lines that are left don't name theirs any more.
  */
 function dropRefused(
   work: RefundWork,
@@ -208,15 +237,21 @@ function dropRefused(
   status: NormalisedRefund['status'],
 ): void {
   const { order } = work;
-  const refused = order.items.flatMap((item) => {
-    const quantity = wanted.find((each) => each.item.id === item.id)?.quantity;
-    if (quantity === undefined && status !== 'REFUNDED') return [];
-    return linesOf(order, refund)
-      .filter((line) => line.orderItemId === item.id && !line.appliedAt)
-      .sort((a, b) => Number(b.unitId !== null) - Number(a.unitId !== null))
-      .slice(quantity ?? 0);
-  });
+  const refused: LineState[] = [];
+  const unclear: LineState[] = [];
+  for (const { id: itemId } of order.items) {
+    const quantity = wanted.find(({ item }) => item.id === itemId)?.quantity;
+    if (quantity === undefined && status !== 'REFUNDED') continue;
+    const lines = linesOf(order, refund).filter((line) => line.orderItemId === itemId);
+    const open = lines.filter((line) => line.appliedAt === null);
+    const left = Math.max((quantity ?? 0) - (lines.length - open.length), 0);
+    if (open.length <= left) continue;
+    unclear.push(...open.slice(0, left).filter(({ unitId }) => unitId !== null));
+    refused.push(...open.slice(left));
+  }
   if (refused.length === 0) return;
+  const named = unclear.map(({ id, unitId }) => ({ lineId: id, unitId }));
   work.drop(refused);
-  work.record(refund.id, 'lines_dropped', { lineIds: refused.map(({ id }) => id) });
+  work.unnameUnits(unclear);
+  work.record(refund.id, 'lines_dropped', { lineIds: refused.map(({ id }) => id), unnamed: named });
 }

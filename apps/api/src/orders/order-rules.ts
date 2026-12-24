@@ -3,6 +3,13 @@ import { planRetry } from '../fulfilment/retry-rules.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import type { Refusal } from '../http/refusal.js';
 import { refuseSpareCredit } from '../refunds/refund-rules.js';
+import {
+  hasUnknownItem,
+  hasUnnamedRefund,
+  type HeldState,
+  neverBought,
+  undecided,
+} from './held-units.js';
 import { type AttentionReason, reasonsOf } from './order-status.js';
 
 // What staff may do with an order now. The actions and the order's page both ask these rules, so
@@ -27,7 +34,10 @@ export const ORDER_STATE = {
         where: { active: true },
         select: {
           refundId: true,
+          orderItemId: true,
           unitId: true,
+          active: true,
+          heldUnitIds: true,
           appliedAt: true,
           creditStatus: true,
           terminationResult: true,
@@ -71,22 +81,21 @@ export type OrderState = Prisma.OrderGetPayload<{ select: typeof ORDER_STATE }>;
 type Item = OrderState['items'][number];
 type Unit = Item['units'][number];
 
-/** Nothing more happens to these units. */
-const ENDED: Unit['status'][] = ['CANCELLED', 'REFUNDED'];
-
 const idsOf = (units: Unit[]) => units.map(({ id }) => id);
 const unitsOf = (order: OrderState) => order.items.flatMap(({ units }) => units);
 const has = (order: OrderState, code: AttentionReason) =>
   reasonsOf(order.attentionReason).includes(code);
 
-/** Units that were held when the order was paid, so that nothing was ever bought for them. */
-export const neverBought = ({ items }: OrderState): string[] =>
-  idsOf(
-    items
-      .filter((item) => !item.cancelledAt)
-      .flatMap(({ units }) => units)
-      .filter((u) => u.status === 'PENDING' && u.deliveryHold && u.purchases.length === 0),
-  );
+/** The order as the rules about held units see it. */
+export const heldStateOf = ({ cancelledAt, items, refunds }: OrderState): HeldState => ({
+  items: items.map((item) => ({
+    id: item.id,
+    productId: item.productId,
+    isCancelled: (cancelledAt ?? item.cancelledAt) !== null,
+  })),
+  units: items.flatMap(({ id, units }) => units.map((unit) => ({ ...unit, orderItemId: id }))),
+  lines: refunds.flatMap(({ lines }) => lines),
+});
 
 /** Units whose eSIM may go to the buyer now. */
 export const readyUnits = (order: OrderState): string[] =>
@@ -101,48 +110,45 @@ export const failedAndUnwanted = ({ cancelledAt, items }: OrderState): string[] 
       .filter(({ status }) => status === 'FAILED'),
   );
 
-/** Leaves out an item whose units were all refunded, as nothing is left to buy for it. */
-export const hasUnknownItem = ({ items }: OrderState): boolean =>
-  items.some(
-    ({ cancelledAt, productId, units }) =>
-      !cancelledAt &&
-      productId === null &&
-      (units.length === 0 || units.some(({ status }) => !ENDED.includes(status))),
-  );
-
 const CANCELLED = { code: 'ORDER_CANCELLED', message: 'This order is cancelled' };
 /** One that was rejected or withdrawn doesn't count. */
 export const hasRefund = ({ refunds }: OrderState): boolean =>
   refunds.some(({ status }) => status !== 'REJECTED' && status !== 'WITHDRAWN');
 
 const NOT_PAID = { code: 'ORDER_NOT_PAID', message: 'This order is not paid yet' };
-const HAS_REFUND = {
-  code: 'ORDER_HAS_REFUND',
-  message: 'This order has a refund, so nothing more is bought for it',
-};
 
 /** Null if the action is possible. */
 type Rule = (order: OrderState) => Refusal | null;
 
+/** Null if staff can decide about a held unit. `none` is for when no such unit is left at all. */
+function refuseDeciding(order: OrderState, none: Refusal): Refusal | null {
+  const state = heldStateOf(order);
+  if (undecided(state).length > 0) return null;
+  if (neverBought(state).length === 0) return none;
+  return {
+    code: 'ORDER_HAS_REFUND',
+    message:
+      'A refund covers every unit that is on hold without a purchase. If it does not say which ' +
+      'units it is about, confirm those first',
+  };
+}
+
 export const refuseBuying: Rule = (order) => {
   if (order.cancelledAt) return CANCELLED;
   if (!order.paidAt) return NOT_PAID;
-  if (hasRefund(order)) return HAS_REFUND;
-  if (neverBought(order).length > 0) return null;
-  return {
+  return refuseDeciding(order, {
     code: 'NOTHING_TO_BUY',
     message: 'No unit is on hold without a purchase. Someone may have bought them already',
-  };
+  });
 };
 
 export const refuseClosing: Rule = (order) => {
   if (order.cancelledAt) return CANCELLED;
   if (!order.paidAt) return NOT_PAID;
-  if (neverBought(order).length > 0) return null;
-  return {
+  return refuseDeciding(order, {
     code: 'NOTHING_TO_CLOSE',
     message: 'No unit is on hold without a purchase. Someone may have bought or closed them already',
-  };
+  });
 };
 
 export const refuseIdentifying = (order: OrderState, item: Item): Refusal | null => {
@@ -151,7 +157,11 @@ export const refuseIdentifying = (order: OrderState, item: Item): Refusal | null
   if (item.productId !== null) {
     return { code: 'ITEM_ALREADY_IDENTIFIED', message: 'This item already has another product' };
   }
-  return hasRefund(order) ? HAS_REFUND : null;
+  if (!hasUnnamedRefund(heldStateOf(order), item.id)) return null;
+  return {
+    code: 'ORDER_HAS_REFUND',
+    message: 'A refund of this item does not say which units it is about. Confirm those first',
+  };
 };
 
 export const refuseResending: Rule = (order) => {
@@ -207,10 +217,12 @@ export function canAcknowledge(order: OrderState, code: AttentionReason): boolea
     // Held units would wait for ever, and nothing would show it. An unknown item would be bought as
     // soon as it is identified.
     case 'ORDER_CHANGED':
-    case 'FIRST_SEEN_LATE':
-      return (
-        order.cancelledAt !== null || (neverBought(order).length === 0 && !hasUnknownItem(order))
-      );
+    case 'FIRST_SEEN_LATE': {
+      const state = heldStateOf(order);
+      // Those that a refund covers count too, as it may still be withdrawn.
+      const isSettled = neverBought(state).length === 0 && !hasUnknownItem(state);
+      return order.cancelledAt !== null || isSettled;
+    }
     case 'REFUND_CONFLICT':
     case 'ACTIVATED_AFTER_REFUND':
       return true;

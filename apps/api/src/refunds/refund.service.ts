@@ -28,7 +28,12 @@ import {
   refuseSpareCredit,
   unitOf,
 } from './refund-rules.js';
-import { RefundKeyTakenError, RefundWork, type WorkServices } from './refund-work.js';
+import {
+  RefundKeyTakenError,
+  RefundWork,
+  type SavedRefunds,
+  type WorkServices,
+} from './refund-work.js';
 
 export interface WebsiteRequest {
   /** Makes a repeat of the request safe. */
@@ -170,13 +175,13 @@ export class RefundService {
 
   /**
    * After an order or some of its items were cancelled, in the same transaction. Opens a refund for
-   * what we had asked the provider for: `unitIds`, and all units that aren't cancelled. True if one
-   * is open. The caller refreshes the order's status.
+   * what we had asked the provider for: `unitIds`, and all units that aren't cancelled. The caller
+   * refreshes the order's status, with the codes that follow from what this returns.
    */
-  async openForCancellation(tx: Tx, orderId: string, unitIds: string[]): Promise<boolean> {
+  async openForCancellation(tx: Tx, orderId: string, unitIds: string[]): Promise<SavedRefunds> {
     const work = (await RefundWork.start(tx, this.services, orderId, null))!;
     await work.coverCancelled(unitIds);
-    return (await work.saveRefunds()).isCancellationOpen;
+    return work.saveRefunds();
   }
 
   // ---------------------------------------------------------------- Decisions by staff

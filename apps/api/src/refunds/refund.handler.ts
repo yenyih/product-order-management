@@ -50,22 +50,31 @@ export class RefundHandler implements OnModuleInit {
     throw failure;
   }
 
-  /** What to throw for an open question. It is given up after 24 hours. */
+  /** What to throw for an open question. It is given up after 24 hours, for each eSIM by itself. */
   private async failure(
     refundId: string,
     left: Unanswered | null,
   ): Promise<RetryLater | UnrecoverableError | null> {
     if (!left) return null;
-    const { question, error, since } = left;
+    const { question, lines } = left;
     const now = await this.clock.now(this.db);
-    const failure = tryLater(error, now.getTime() - since.getTime());
-    if (failure instanceof UnrecoverableError) {
-      await this.checks.giveUp(refundId, question);
-      this.logger.error(`Refund ${refundId}: gave up on the ${question}: ${error.message}`);
-    } else {
-      this.logger.warn(`Refund ${refundId}: the ${question} has to wait: ${error.message}`);
+    const failures = lines.map((line) => ({
+      line,
+      failure: tryLater(line.error, now.getTime() - line.dueAt.getTime()),
+    }));
+    const over = failures.filter(({ failure }) => failure instanceof UnrecoverableError);
+    if (over.length > 0) {
+      await this.checks.giveUp(refundId, question, over.map(({ line }) => line));
+      const { message } = over[0]!.line.error;
+      this.logger.error(`Refund ${refundId}: gave up on the ${question}: ${message}`);
     }
-    return failure;
+    // The one that became due last has waited the least, and is asked about again the soonest.
+    const [next] = failures
+      .filter(({ failure }) => failure instanceof RetryLater)
+      .sort((a, b) => b.line.dueAt.getTime() - a.line.dueAt.getTime());
+    if (!next) return over[0]!.failure;
+    this.logger.warn(`Refund ${refundId}: the ${question} has to wait: ${next.line.error.message}`);
+    return next.failure;
   }
 }
 

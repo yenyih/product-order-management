@@ -5,20 +5,31 @@ import {
   type Destination,
   type ProviderProductInput,
 } from '@esim/domain';
+import { Clock } from '../clock.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
 
 export type SyncResult = { inserted: number; costChanged: number; delisted: number };
+
+export interface WriteOptions {
+  now: Date;
+  /** Every code that the provider lists, also of rows that we couldn't read. */
+  present: string[];
+  /** Whether that is all of them. If not, nothing counts as missing. */
+  isComplete: boolean;
+  /** How long a product has to be missing before it goes off sale. 0 means at once. */
+  delistAfterMs: number;
+}
 
 @Injectable()
 export class CatalogueService {
   constructor(private readonly db: PrismaService) {}
 
   /**
-   * Makes the stored products match `products`, the provider's whole catalogue. A product missing
-   * from it goes off sale but keeps its row, unless it is in `rejectedCodes`: the provider still
-   * lists it, but we couldn't read it. Rows that already match aren't written, so `lastSyncedAt`
-   * is when a sync last changed the product.
+   * For the seed: makes the stored products match `products`, the provider's whole catalogue, at
+   * once. A product missing from it goes off sale but keeps its row, unless it is in
+   * `rejectedCodes`: the provider still lists it, but we couldn't read it. It does nothing about the
+   * prices that follow from new costs: that is what CatalogueSync is for.
    */
   async upsertProducts(
     products: ProviderProductInput[],
@@ -28,14 +39,38 @@ export class CatalogueService {
       throw new Error('The catalogue is empty: refusing to take every product off sale');
     }
     return this.db.runInTransaction(async (tx) => {
-      // One sync at a time, so the costs read below can't be out of date when they are replaced.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('catalogue-sync'))`;
-      await addDestinations(tx);
-      const { inserted, costChanged } = await writeProducts(tx, products);
-      const present = [...products.map((product) => product.productCode), ...rejectedCodes];
-      const delisted = await delist(tx, present);
+      const { inserted, costChanged, delisted } = await this.write(tx, products, {
+        now: await new Clock().now(tx),
+        present: [...products.map((product) => product.productCode), ...rejectedCodes],
+        isComplete: true,
+        delistAfterMs: 0,
+      });
       return { inserted, costChanged, delisted };
     });
+  }
+
+  /**
+   * Saves the products, in the caller's transaction. Rows that already match aren't written, so
+   * `lastSyncedAt` is when a sync last changed the product. `repriced` holds the ids of those with a
+   * new cost.
+   */
+  async write(
+    tx: Tx,
+    products: ProviderProductInput[],
+    { now, present, isComplete, delistAfterMs }: WriteOptions,
+  ): Promise<SyncResult & { repriced: string[] }> {
+    // One sync at a time, so the costs read below can't be out of date when they are replaced.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('catalogue-sync'))`;
+    await addDestinations(tx);
+    const { inserted, repriced } = await writeProducts(tx, products);
+    await tx.$executeRaw`
+      UPDATE "ProviderProduct" SET "missingSince" = NULL, "updatedAt" = now()
+      WHERE "missingSince" IS NOT NULL AND "productCode" = ANY(${present}::text[])`;
+    const cutoff = new Date(now.getTime() - delistAfterMs);
+    // Also if it finds nothing, so a sync always sends the same statements.
+    const gone = await lockMissing(tx, present, isComplete, cutoff);
+    const delisted = await delist(tx, gone, now, cutoff);
+    return { inserted, costChanged: repriced.length, delisted, repriced };
   }
 }
 
@@ -50,27 +85,45 @@ async function addDestinations(tx: Tx): Promise<void> {
   });
 }
 
-/** Takes every product not in `present` off sale, locking them in id order first. */
-async function delist(tx: Tx, present: string[]): Promise<number> {
+/** The products on sale that are not in `present`, without those that have to wait for longer. */
+async function lockMissing(
+  tx: Tx,
+  present: string[],
+  isComplete: boolean,
+  cutoff: Date,
+): Promise<string[]> {
   const rows = await tx.$queryRaw<{ id: string }[]>`
     SELECT id FROM "ProviderProduct"
-    WHERE "onSale" AND "productCode" <> ALL(${present}::text[])
+    WHERE ${isComplete}::boolean AND "onSale" AND "productCode" <> ALL(${present}::text[])
+      AND ("missingSince" IS NULL OR "missingSince" <= ${cutoff}::timestamptz)
     ORDER BY id FOR UPDATE`;
-  // Runs even with nothing to do, so a sync always sends the same statements.
-  return tx.$executeRaw`
-    UPDATE "ProviderProduct" SET "onSale" = false, "updatedAt" = now()
-    WHERE id = ANY(${rows.map((row) => row.id)}::uuid[])`;
+  return rows.map((row) => row.id);
+}
+
+/**
+ * Notes since when these products are missing, and takes those off sale that are since `cutoff` or
+ * before. Returns how many that were.
+ */
+async function delist(tx: Tx, ids: string[], now: Date, cutoff: Date): Promise<number> {
+  const missing = await tx.$queryRaw<{ onSale: boolean }[]>`
+    UPDATE "ProviderProduct" SET
+      "missingSince" = COALESCE("missingSince", ${now}::timestamptz),
+      "onSale" = COALESCE("missingSince", ${now}::timestamptz) > ${cutoff}::timestamptz,
+      "updatedAt" = now()
+    WHERE id = ANY(${ids}::uuid[])
+    RETURNING "onSale"`;
+  return missing.filter(({ onSale }) => !onSale).length;
 }
 
 /** Inserts new products, updates changed ones and records their cost changes. */
 async function writeProducts(
   tx: Tx,
   products: ProviderProductInput[],
-): Promise<Omit<SyncResult, 'delisted'>> {
+): Promise<{ inserted: number; repriced: string[] }> {
   const column = <T>(value: (product: ProviderProductInput) => T) => products.map(value);
 
   // `old` sees the table as it was before this statement. Rows are written in code order.
-  const [counts] = await tx.$queryRaw<[Omit<SyncResult, 'delisted'>]>`
+  const [written] = await tx.$queryRaw<[{ inserted: number; repriced: string[] }]>`
     WITH input AS (
       SELECT * FROM unnest(
         ${column((p) => p.productCode)}::text[],
@@ -122,12 +175,12 @@ async function writeProducts(
       SELECT w.id, o."netPriceUsd", w."netPriceUsd"
       FROM written w JOIN old o USING ("productCode")
       WHERE w."netPriceUsd" <> o."netPriceUsd"
-      RETURNING id
+      RETURNING "productId"
     )
     SELECT
       (SELECT count(*) FROM written w
         WHERE NOT EXISTS (SELECT 1 FROM old o WHERE o."productCode" = w."productCode")
       )::int AS inserted,
-      (SELECT count(*) FROM repriced)::int AS "costChanged"`;
-  return counts;
+      ARRAY(SELECT "productId"::text FROM repriced) AS repriced`;
+  return written;
 }

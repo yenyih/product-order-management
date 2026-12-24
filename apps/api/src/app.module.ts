@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { APP_FILTER } from '@nestjs/core';
 import { AuditListModule } from './audit/audit.module.js';
 import { AuthModule } from './auth/auth.module.js';
+import { AdminCatalogueModule } from './catalogue/admin-catalogue.controller.js';
 import { AdminFetchesModule } from './channels/admin-fetches.controller.js';
 import { DbModule } from './db/db.module.js';
 import { OrderPageModule } from './fulfilment/order-page.controller.js';
@@ -36,6 +37,7 @@ import { ProviderWebhookModule } from './webhooks/provider-webhook.controller.js
     AdminRefundsModule,
     AdminFetchesModule,
     AdminPricesModule,
+    AdminCatalogueModule,
     ReportsModule,
   ],
   controllers: [HealthController],

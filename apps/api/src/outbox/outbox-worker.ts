@@ -1,4 +1,5 @@
 import { Injectable, Logger, type OnModuleDestroy } from '@nestjs/common';
+import { CatalogueSync } from '../catalogue/catalogue-sync.service.js';
 import { MarketplacePoller, POLL_SOURCES } from '../channels/poller.js';
 import { ReconcileService } from '../fulfilment/reconcile.service.js';
 import { Cleanup } from './cleanup.js';
@@ -30,6 +31,7 @@ export class OutboxWorker implements OnModuleDestroy {
     private readonly handlers: OutboxHandlers,
     private readonly reconcile: ReconcileService,
     private readonly poller: MarketplacePoller,
+    private readonly catalogue: CatalogueSync,
   ) {}
 
   /**
@@ -59,6 +61,8 @@ export class OutboxWorker implements OnModuleDestroy {
           this.poller.poll(source),
         ),
       ),
+      // It keeps in the database when the next run is due, so that a restart doesn't start one.
+      startTimer('catalogue sync', 5 * MINUTE_MS, () => this.catalogue.runIfDue()),
       startTimer('cleanup', 60 * MINUTE_MS, () => this.cleanup.runOnce()),
     ];
   }

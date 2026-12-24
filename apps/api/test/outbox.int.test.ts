@@ -5,6 +5,7 @@ import { Logger } from '@nestjs/common';
 import { UnrecoverableError } from 'bullmq';
 import { Redis } from 'ioredis';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, inject, it, vi } from 'vitest';
+import { CatalogueSync } from '../src/catalogue/catalogue-sync.service.js';
 import { FetchHandler } from '../src/channels/fetch.handler.js';
 import { FulfilledHandler } from '../src/channels/fulfilled.handler.js';
 import { MarketplacePoller, POLL_SOURCES } from '../src/channels/poller.js';
@@ -54,6 +55,7 @@ beforeEach(async () => {
   await valkey.flushdb();
   // It has nobody to ask here, and would log that.
   vi.spyOn(MarketplacePoller.prototype, 'poll').mockResolvedValue(false);
+  vi.spyOn(CatalogueSync.prototype, 'runIfDue').mockResolvedValue();
   worker = await startWorker();
 });
 
@@ -556,6 +558,12 @@ describe('OutboxWorker', () => {
     const reconcile = vi.spyOn(worker.app.get(ReconcileService), 'runOnce');
     worker.app.get(OutboxWorker).start();
     await vi.waitFor(() => expect(reconcile).toHaveBeenCalledTimes(1));
+  });
+
+  it('looks whether the catalogue has to be read', async () => {
+    muteLogger('warn');
+    worker.app.get(OutboxWorker).start();
+    await vi.waitFor(() => expect(CatalogueSync.prototype.runIfDue).toHaveBeenCalledTimes(1));
   });
 
   it('polls the marketplaces, and at once again while there is more to catch up on', async () => {

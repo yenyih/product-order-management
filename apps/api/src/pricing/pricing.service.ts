@@ -341,6 +341,28 @@ export class PricingService {
     });
   }
 
+  /** For whoever changes costs. Before that, in the same transaction: listings come first. */
+  async lockAll(tx: Tx): Promise<void> {
+    await lockPricing(tx);
+    await lockListed(tx);
+  }
+
+  /**
+   * Saves what new costs of these products mean for the listings. Call `lockAll` first. A cost can't
+   * be refused: a listing that breaks a limit with it is flagged, and its prices are held back.
+   */
+  async onCostChange(tx: Tx, productIds: string[]): Promise<void> {
+    // All of them, although only some have new prices. They are locked already.
+    const book = await readPriceBook(tx, await lockListed(tx));
+    const isRepriced = new Set(productIds);
+    const changed = book.listings.flatMap(({ variations }) =>
+      variations.filter(
+        ({ productId, overrideMyr }) => overrideMyr === null && isRepriced.has(productId),
+      ),
+    );
+    await this.apply(tx, book, changed);
+  }
+
   /**
    * Saves what new prices or limits mean for the listings in `after`, which are locked: whether each
    * one is in breach, which prices the marketplaces don't have yet, and the jobs that send them.

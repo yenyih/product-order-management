@@ -60,8 +60,12 @@ export async function seedPrices(db: PrismaService) {
         data: { maxVariations: 50, maxPriceRatio: '7' },
       });
       await db.$executeRaw`
-        UPDATE "ProviderProduct" SET "onSale" = true, "netPriceUsd" = (raw->>'netPrice')::numeric`;
-      await db.$executeRaw`UPDATE "Listing" SET status = 'LIVE', "limitBreach" = false`;
+        UPDATE "ProviderProduct" SET "onSale" = true, "missingSince" = NULL, raw = row,
+          "netPriceUsd" = (row->>'netPrice')::numeric
+        FROM jsonb_array_elements(${JSON.stringify(catalogueJson.data.list)}::jsonb) AS row
+        WHERE "productCode" = row->>'productCode'`;
+      await db.$executeRaw`UPDATE "Listing" SET status = 'LIVE', "limitBreach" = false,
+        "pushLeasedUntil" = NULL, "pushFailingSince" = NULL`;
       await db.$executeRaw`
         UPDATE "ListingVariation" v SET "pushStatus" = 'SYNCED', "pushError" = NULL, active = true,
           "lastPushedPriceMyr" = round(p."netPriceUsd" * 6, 2),

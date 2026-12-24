@@ -273,7 +273,7 @@ const unpushedListings = (lastEventBefore: Date) => Prisma.sql`
     AND l."externalItemId" IS NOT NULL
     AND EXISTS (
       SELECT 1 FROM "ListingVariation" v
-      WHERE v."listingId" = l.id AND v."pushStatus" = 'PENDING' AND v."pushStatus" <> 'SYNCED'
+      WHERE v."listingId" = l.id AND v."pushStatus" = 'PENDING'
         AND v.active AND v."externalSkuId" IS NOT NULL)
     AND NOT EXISTS (
       SELECT 1 FROM "OutboxEvent" recent

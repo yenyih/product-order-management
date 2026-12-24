@@ -1,5 +1,5 @@
 import { Module } from '@nestjs/common';
-import { CatalogueModule } from './catalogue/catalogue.module.js';
+import { CatalogueSyncModule } from './catalogue/admin-catalogue.controller.js';
 import { ChannelJobsModule } from './channels/channel-jobs.module.js';
 import { DbModule } from './db/db.module.js';
 import { FinanceJobsModule } from './finance/finance.handler.js';
@@ -22,7 +22,7 @@ import { InboundModule } from './webhooks/inbound.handler.js';
     DbModule.forRoot({ statementTimeoutMs: 30_000 }),
     ValkeyModule,
     OutboxModule,
-    CatalogueModule,
+    CatalogueSyncModule,
     FulfilmentModule,
     InboundModule,
     ChannelJobsModule,

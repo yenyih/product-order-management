@@ -86,6 +86,8 @@ model ProviderProduct {
   cardType      String?
   /// False once the provider stops listing it. The row stays because orders refer to it.
   onSale        Boolean     @default(true)
+  /// Since the first sync that didn't find it. The second takes it off sale. Null once it is back.
+  missingSince  DateTime?   @db.Timestamptz(3)
   raw           Json
   lastSyncedAt  DateTime    @default(now()) @db.Timestamptz(3)
   createdAt     DateTime    @default(now()) @db.Timestamptz(3)
@@ -796,6 +798,8 @@ model SyncCursor {
   lastPolledAt DateTime  @db.Timestamptz(3)
   /// One worker polls a source at a time, and only it may move the cursor.
   leasedUntil  DateTime? @db.Timestamptz(3)
+  /// Only for the catalogue: when the last run started, if it failed.
+  failedAt     DateTime? @db.Timestamptz(3)
   createdAt    DateTime  @default(now()) @db.Timestamptz(3)
   updatedAt    DateTime  @default(now()) @updatedAt @db.Timestamptz(3)
 }

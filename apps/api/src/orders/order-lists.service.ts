@@ -2,6 +2,7 @@ import { type Channel, toText } from '@esim/domain';
 import { HttpStatus, Injectable } from '@nestjs/common';
 import { can } from '../auth/permissions.js';
 import { PrismaService } from '../db/prisma.service.js';
+import { itemFinanceView, orderFinanceView } from '../finance/finance-view.js';
 import { type OrderStatus, Prisma, type Role } from '../generated/prisma/client.js';
 import { ApiError } from '../http/api-error.js';
 import { encodeCursor, type Page, pageOf, type TimeCursor } from '../http/paging.js';
@@ -183,6 +184,10 @@ export class OrderLists {
         message: 'No such order',
       });
     }
+    // Not even as empty fields for those who may not see it.
+    const finances = withCosts
+      ? await this.db.orderItemFinance.findMany({ where: { orderId }, orderBy: { orderItemId: 'asc' } })
+      : null;
     const allowed = (actions: OrderAction[]) =>
       actions.filter((action) => can(role, permissionOf(action)));
     return {
@@ -193,7 +198,10 @@ export class OrderLists {
       buyerName: order.buyerName,
       buyerEmail: order.correctedEmail ?? order.buyerEmail,
       grossMyr: toText(order.grossMyr),
-      ...(withCosts && { usdMyrRate: order.usdMyrRate.toString() }),
+      ...(finances && {
+        usdMyrRate: order.usdMyrRate.toString(),
+        finance: orderFinanceView(finances, order.usdMyrRate),
+      }),
       orderedAt: order.orderedAt,
       paidAt: order.paidAt,
       cancelledAt: order.cancelledAt,
@@ -219,6 +227,9 @@ export class OrderLists {
         priceIsEstimate: item.priceIsEstimate,
         quantity: item.quantity,
         cancelledAt: item.cancelledAt,
+        ...(finances && {
+          finance: itemFinanceView(finances.find(({ orderItemId }) => orderItemId === item.id)),
+        }),
         actions: allowed(itemActions(order, item)),
         units: item.units.map((unit) => ({
           id: unit.id,

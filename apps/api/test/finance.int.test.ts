@@ -1,13 +1,14 @@
+import { money, toText } from '@esim/domain';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PrismaService } from '../src/db/prisma.service.js';
 import { lockOrders } from '../src/db/bulk.js';
 import { FinanceService } from '../src/finance/finance.service.js';
 import { endedUnitFact } from '../src/fulfilment/purchase-attention.js';
-import type { Channel, Prisma } from '../src/generated/prisma/client.js';
+import type { Channel, Prisma, Role } from '../src/generated/prisma/client.js';
 import { startTestApp, type TestApp } from './helpers/containers.js';
 import { countQueries } from './helpers/count-queries.js';
 import { createOrder, createProduct, createPurchase } from './helpers/factories.js';
-import { createUser } from './helpers/staff.js';
+import { createUser, signIn } from './helpers/staff.js';
 import { startTestWorker, type TestWorker } from './helpers/worker.js';
 
 let testApp: TestApp;
@@ -578,5 +579,93 @@ describe('recomputing', () => {
     const ids = (await Promise.all(Array.from({ length: 10 }, () => sell()))).map(({ id }) => id);
     await Promise.all([ids, ids.toReversed(), ids, ids.toReversed()].map((each) => finance().recompute(each)));
     expect(await db.orderItemFinance.count()).toBe(10);
+  });
+});
+
+describe('the order page of staff', () => {
+  const FIELDS = /finance|earned|profit|costMyr|creditMyr|settlement/i;
+  const page = async (role: Role, order: { id: string }) => {
+    const staff = await signIn(testApp.app, db, role);
+    const { status, body } = await staff.get(`/admin/orders/${order.id}`);
+    expect(status).toBe(200);
+    return body;
+  };
+
+  it('explains an estimate, and what the order waits for', async () => {
+    const order = await sell({ quantity: 3, unit: { status: 'ISSUED' } });
+    await refund(order, { status: 'BUYER_REFUNDED', line: { creditStatus: 'PENDING' } });
+    await calculate(order);
+    const { finance: total, items } = await page('FINANCE', order);
+    const amounts = {
+      earnedMyr: '29.38',
+      costMyr: '34.56',
+      providerCreditMyr: '0.00',
+      buyerRefundMyr: '17.28',
+      profitMyr: '-5.18',
+    };
+    expect(total).toEqual({
+      ...amounts,
+      state: 'ESTIMATED',
+      computedAt: expect.any(String),
+      sources: {
+        earned: { from: 'ESTIMATE', feePct: '10' },
+        cost: { from: 'PURCHASES', usdMyrRate: '4' },
+        providerCredit: { from: 'PROVIDER_CREDITS', usdMyrRate: '4' },
+        buyerRefund: { from: 'REFUNDS', isSubtracted: true },
+        profit: { from: 'EARNED_MINUS_COST_PLUS_CREDIT' },
+      },
+      waitsFor: ['SETTLEMENT_NOT_FINAL', 'UNIT_OPEN', 'CREDIT_PENDING'].map((code) => ({
+        code,
+        explanation: expect.stringMatching(/\w+\.$/),
+      })),
+    });
+    expect(items[0].finance).toEqual({ ...amounts, state: 'ESTIMATED' });
+  });
+
+  it('adds the items up, and names the settlement that they come from', async () => {
+    const order = await sell({ usdMyrRate: '4.123457' });
+    await addItem(order, '30.01');
+    const readAt = new Date('2026-12-01T00:00:00Z');
+    await settle(order, '33.33', { readAt });
+    await calculate(order);
+    const { finance: total, items } = await page('ADMIN', order);
+    expect(total).toMatchObject({
+      state: 'FINAL',
+      earnedMyr: '33.33',
+      waitsFor: [],
+      sources: {
+        earned: { from: 'SETTLEMENT', readAt: readAt.toISOString() },
+        buyerRefund: { from: 'REFUNDS', isSubtracted: false },
+      },
+    });
+    for (const name of ['earnedMyr', 'costMyr', 'profitMyr']) {
+      const parts = items.map((item: { finance: Record<string, string> }) => money(item.finance[name]!));
+      expect(total[name]).toBe(toText(parts[0].plus(parts[1])));
+    }
+  });
+
+  it('says that the website was paid, less the fee', async () => {
+    const order = await sell({ channel: 'WEBSITE' });
+    await calculate(order);
+    expect((await page('FINANCE', order)).finance).toMatchObject({
+      state: 'FINAL',
+      sources: { earned: { from: 'PAYMENT', feePct: '0' }, buyerRefund: { isSubtracted: true } },
+    });
+  });
+
+  it('has nothing yet for an order that is not paid or not calculated', async () => {
+    const order = await sell({ paidAt: null });
+    const { finance: total, items } = await page('ADMIN', order);
+    expect([total, items[0].finance]).toEqual([null, null]);
+  });
+
+  it('shows none of it to who may not see profit', async () => {
+    const order = await sell();
+    await calculate(order);
+    expect(Object.keys(await page('ADMIN', order))).toContain('finance');
+    const { items, ...rest } = await page('OPERATIONS', order);
+    const keys = [rest, items[0], items[0].units[0], items[0].units[0].purchases[0]].flatMap(Object.keys);
+    expect(keys.filter((key) => FIELDS.test(key) || key === 'usdMyrRate' || key === 'costUsd')).toEqual([]);
+    expect(JSON.stringify([rest, items])).not.toMatch(FIELDS);
   });
 });

@@ -17,6 +17,9 @@ export const time = z.iso
 
 export const id = z.uuid();
 
+/** A yes or no in a query. */
+export const flag = z.enum(['true', 'false']).transform((value) => value === 'true');
+
 /** Ids of things to act on together. */
 export const distinctIds = z
   .array(id)

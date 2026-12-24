@@ -1,6 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { type CatalogueProduct, buildListings, parseCatalogue } from './grouping.js';
+import {
+  type CatalogueProduct,
+  buildListings,
+  compareDataLabels,
+  compareDayLabels,
+  dayText,
+  parseCatalogue,
+} from './grouping.js';
 import { type Channel, DEFAULT_LIMITS, validateListing } from './limits.js';
 import { money, toText } from './money.js';
 
@@ -36,6 +43,23 @@ const raw = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 const parse = (...list: unknown[]) => parseCatalogue({ code: '0000', data: { list } });
+
+describe('the order of options', () => {
+  it('goes by size, with Unlimited last', () => {
+    const labels = ['Unlimited', '10GB', '2GB', '100GB', '1GB'];
+    expect(labels.sort(compareDataLabels)).toEqual(['1GB', '2GB', '10GB', '100GB', 'Unlimited']);
+  });
+
+  it('goes by the number of days', () => {
+    const labels = [30, 2, 10, 1].map(dayText);
+    expect(labels.sort(compareDayLabels)).toEqual(['1 Day', '2 Days', '10 Days', '30 Days']);
+  });
+
+  it('puts labels without a number last', () => {
+    expect(['Any', '3GB', '1GB'].sort(compareDataLabels)).toEqual(['1GB', '3GB', 'Any']);
+    expect(['Any', '3 Days'].sort(compareDayLabels)).toEqual(['3 Days', 'Any']);
+  });
+});
 
 describe('parseCatalogue', () => {
   it('reads all 570 products', () => {

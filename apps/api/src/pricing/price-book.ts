@@ -102,7 +102,7 @@ export async function readSetting(tx: Tx): Promise<Setting> {
   return { id: row.id, markup: money(row.markup), usdMyrRate: money(row.usdMyrRate) };
 }
 
-async function readLimits(tx: Tx): Promise<Record<Channel, ChannelLimits>> {
+export async function readLimits(tx: Tx): Promise<Record<Channel, ChannelLimits>> {
   const rows = await tx.channelConfig.findMany();
   return Object.fromEntries(
     rows.map(({ channel, maxTiers, maxVariations, maxPriceRatio }) => [
@@ -164,6 +164,10 @@ async function readListings(tx: Tx, ids: string[]): Promise<PricedListing[]> {
   return [...listings.values()];
 }
 
+/** As the options of listings name it. */
+export const dataLabelOf = (dataGb: number | null) =>
+  dataGb === null ? 'Unlimited' : `${dataGb}GB`;
+
 const variationOf = (row: VariationRow): PricedVariation => ({
   id: row.id,
   sku: row.sku,
@@ -176,7 +180,7 @@ const variationOf = (row: VariationRow): PricedVariation => ({
     destination: row.productDestination,
     type: row.type,
     usageDays: row.usageDays,
-    dataLabel: row.dataGb === null ? 'Unlimited' : `${row.dataGb}GB`,
+    dataLabel: dataLabelOf(row.dataGb),
     netPriceUsd: money(row.netPriceUsd),
   },
   option1: row.option1,

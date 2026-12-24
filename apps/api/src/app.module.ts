@@ -8,6 +8,8 @@ import { DbModule } from './db/db.module.js';
 import { OrderPageModule } from './fulfilment/order-page.controller.js';
 import { HealthController } from './health.controller.js';
 import { ApiErrorFilter } from './http/api-error.js';
+import { AdminListingsModule } from './listings/listings.controller.js';
+import { ShopListingsModule } from './listings/shop-listings.controller.js';
 import { LoggingModule } from './logging/logging.module.js';
 import { AdminOrdersModule } from './orders/admin-orders.controller.js';
 import { WebsiteOrdersModule } from './orders/website-orders.controller.js';
@@ -38,6 +40,8 @@ import { ProviderWebhookModule } from './webhooks/provider-webhook.controller.js
     AdminFetchesModule,
     AdminPricesModule,
     AdminCatalogueModule,
+    AdminListingsModule,
+    ShopListingsModule,
     ReportsModule,
   ],
   controllers: [HealthController],

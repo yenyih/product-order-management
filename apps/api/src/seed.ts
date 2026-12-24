@@ -6,6 +6,7 @@ import {
   DEFAULT_LIMITS,
   type ProviderProductInput,
   buildListings,
+  compareDayLabels,
   money,
   parseCatalogue,
   splitCatalogue,
@@ -81,7 +82,6 @@ async function seedListings(tx: Tx, catalogue: CatalogueProduct[]) {
   const destinationIds = new Map(destinations.map((d) => [d.code, d.id]));
   const products = await tx.providerProduct.findMany({ select: { id: true, productCode: true } });
   const productIds = new Map(products.map((p) => [p.productCode, p.id]));
-  const usageDays = new Map(catalogue.map((p) => [p.productCode, p.usageDays]));
   const drafts = CHANNEL_NAMES.flatMap((channel) => buildListings(channel, catalogue, PRICING));
 
   // A title is unique within a channel, which is how the new ids are matched to their drafts.
@@ -112,10 +112,8 @@ async function seedListings(tx: Tx, catalogue: CatalogueProduct[]) {
   const options = await tx.listingOption.createManyAndReturn({
     data: withIds.flatMap(({ listingId, variations }) => {
       // Data sizes already come in order. Days restart for each size, so they are sorted.
-      const byDays = [...variations].sort(
-        (a, b) => usageDays.get(a.productCode)! - usageDays.get(b.productCode)!,
-      );
-      const tiers = [variations.map((v) => v.option1), byDays.map((v) => v.option2)];
+      const days = variations.map((v) => v.option2).sort(compareDayLabels);
+      const tiers = [variations.map((v) => v.option1), days];
       return tiers.flatMap((labels, tier) =>
         [...new Set(labels)].map((label, position) => ({
           listingId,
@@ -131,6 +129,7 @@ async function seedListings(tx: Tx, catalogue: CatalogueProduct[]) {
     JSON.stringify([listingId, tier, label]);
   const optionIds = new Map(options.map((o) => [optionKey(o.listingId, o.tier, o.label), o.id]));
 
+  const publishedAt = new Date();
   await tx.listingVariation.createMany({
     data: withIds.flatMap(({ listingId, channel, variations }) => {
       const { external } = CHANNELS[channel];
@@ -144,6 +143,7 @@ async function seedListings(tx: Tx, catalogue: CatalogueProduct[]) {
         sku: `${prefix}-${productCode}`,
         externalSkuId: external ? `${prefix}-SKU-${productCode}` : null,
         pushStatus: 'SYNCED' as const,
+        publishedAt,
         lastPushedPriceMyr: priceMyr.toFixed(2),
       }));
     }),

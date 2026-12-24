@@ -35,3 +35,6 @@ export function pageOf<T>(rows: T[], limit: number, cursorOf: (last: T) => strin
   const items = rows.slice(0, limit);
   return { items, nextCursor: rows.length > limit ? cursorOf(items.at(-1)!) : null };
 }
+
+/** The pattern for texts that hold `search`. In it, `%`, `_` and `\` stand for themselves. */
+export const containing = (search: string) => `%${search.replace(/[\\%_]/g, '\\$&')}%`;

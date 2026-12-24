@@ -336,6 +336,7 @@ describe('checks', () => {
     ['ProviderProduct', '"isUnlimited" = true', 'ProviderProduct_isUnlimited_check'],
     ['ProviderProduct', '"dataGb" = NULL', 'ProviderProduct_isUnlimited_check'],
     ['ListingVariation', '"option2Id" = "option1Id"', 'ListingVariation_options_check'],
+    ['ListingVariation', '"removedAt" = now()', 'ListingVariation_removedAt_check'],
   ])('refuses %s with %s', async (table, change, constraint) => {
     await createListing(db);
     await createPurchase(db, (await createOrder(db)).units[0]!.id);
@@ -502,7 +503,9 @@ describe('indexes', () => {
         "EsimPurchase_unitId_live_key ("unitId") (status <> ALL (ARRAY['FAILED'::"PurchaseStatus", 'SURPLUS'::"PurchaseStatus", 'CANCELLED'::"PurchaseStatus"]))",
         "EsimUnit_status_updatedAt_open_idx (status, "updatedAt") (status = ANY (ARRAY['PENDING'::"UnitStatus", 'PURCHASING'::"UnitStatus", 'ISSUED'::"UnitStatus"]))",
         "InboundEvent_createdAt_unprocessed_idx ("createdAt") ("processedAt" IS NULL)",
+        "ListingOption_listingId_tier_position_current_key ("listingId", tier, "position") ("removedAt" IS NULL)",
         "ListingVariation_channel_productId_active_key (channel, "productId") active",
+        "ListingVariation_listingId_options_current_key ("listingId", "option1Id", "option2Id") ("removedAt" IS NULL)",
         "ListingVariation_listingId_unsynced_idx ("listingId") ("pushStatus" <> 'SYNCED'::"PushStatus")",
         "MarketplaceFetch_id_failed_idx (id) (status = 'FAILED'::"FetchStatus")",
         "MarketplaceFetch_requestedAt_pending_idx ("requestedAt") (status = 'PENDING'::"FetchStatus")",

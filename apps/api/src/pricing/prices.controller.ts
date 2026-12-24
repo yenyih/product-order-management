@@ -16,7 +16,7 @@ import { CurrentUser, RequirePermission } from '../auth/session.guard.js';
 import type { CurrentStaff } from '../auth/session.service.js';
 import { Channel, PushStatus } from '../generated/prisma/client.js';
 import { parseInput } from '../http/api-error.js';
-import { amount, id, text } from '../http/input.js';
+import { amount, flag, id, text } from '../http/input.js';
 import { limit } from '../http/paging.js';
 import { PriceLists } from './price-lists.service.js';
 import { PricingModule, PricingService } from './pricing.service.js';
@@ -25,18 +25,14 @@ import { SettingsController } from './settings.controller.js';
 /** As many as there are products. */
 const MAX_CHANGES = 570;
 
-const flag = z
-  .enum(['true', 'false'])
-  .transform((value) => value === 'true')
-  .optional();
 const listQuery = z.strictObject({
   channel: z.enum(Channel),
   destination: id.optional(),
   search: z.string().trim().pipe(text(100)).optional(),
   pushStatus: z.enum(PushStatus).optional(),
-  overridden: flag,
-  belowCost: flag,
-  breach: flag,
+  overridden: flag.optional(),
+  belowCost: flag.optional(),
+  breach: flag.optional(),
   cursor: text(200).optional(),
   limit,
 });

@@ -161,26 +161,29 @@ model Listing {
   @@index([channel, status, id])
 }
 
+/// Partial index: unique (listingId, tier, position) while removedAt is null.
 model ListingOption {
-  id        String   @id @default(dbgenerated("uuid_v7()")) @db.Uuid
-  listingId String   @db.Uuid
-  tier      Int      @db.SmallInt
+  id        String    @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  listingId String    @db.Uuid
+  tier      Int       @db.SmallInt
   label     String
   position  Int
-  createdAt DateTime @default(now()) @db.Timestamptz(3)
-  updatedAt DateTime @default(now()) @updatedAt @db.Timestamptz(3)
+  /// No longer offered. The row stays while a variation that was published has this option.
+  removedAt DateTime? @db.Timestamptz(3)
+  createdAt DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime  @default(now()) @updatedAt @db.Timestamptz(3)
 
   listing        Listing            @relation(fields: [listingId], references: [id], onDelete: Cascade)
   asFirstOption  ListingVariation[] @relation("option1")
   asSecondOption ListingVariation[] @relation("option2")
 
   @@unique([listingId, tier, label])
-  @@unique([listingId, tier, position])
   @@unique([id, listingId]) // FK target
 }
 
 /// Partial indexes: unique (channel, productId) while active, so a product is sold in one place
-/// per channel; (listingId) while pushStatus isn't SYNCED.
+/// per channel; (listingId) while pushStatus isn't SYNCED; unique (listingId, option1Id, option2Id)
+/// while removedAt is null.
 model ListingVariation {
   id                 String     @id @default(dbgenerated("uuid_v7()")) @db.Uuid
   listingId          String     @db.Uuid
@@ -193,7 +196,12 @@ model ListingVariation {
   option2Id          String     @db.Uuid
   sku                String     @unique
   externalSkuId      String?
+  /// Only while its listing is PUBLISHING or LIVE. Orders for others still find their product.
   active             Boolean    @default(true)
+  /// Since when buyers may have seen it. From then on it is never deleted, as orders refer to it.
+  publishedAt        DateTime?  @db.Timestamptz(3)
+  /// Taken out of the listing after it was published. Adding the product again uses this row.
+  removedAt          DateTime?  @db.Timestamptz(3)
   /// The last price the marketplace accepted.
   lastPushedPriceMyr Decimal?   @db.Decimal(12, 2)
   pushStatus         PushStatus @default(PENDING)
@@ -209,7 +217,7 @@ model ListingVariation {
   option2    ListingOption   @relation("option2", fields: [option2Id, listingId], references: [id, listingId], onDelete: NoAction, onUpdate: NoAction)
   orderItems OrderItem[]
 
-  @@unique([listingId, option1Id, option2Id])
+  @@unique([listingId, productId])
   @@unique([id, productId]) // FK target
   @@index([productId])
   @@index([option1Id])
@@ -615,31 +623,31 @@ model RefundLine {
 /// payment. The amounts are in SettlementEntry. Lock the order before changing it.
 /// Partial index: (nextReadAt) while it is set.
 model OrderSettlement {
-  id              String    @id @default(dbgenerated("uuid_v7()")) @db.Uuid
-  orderId         String    @unique @db.Uuid
+  id             String    @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  orderId        String    @unique @db.Uuid
   /// The figure is all that the marketplace will ever pay, by the rules in settlement-rules.ts. A
   /// refund or cancellation ends that.
-  isFinal         Boolean   @default(false)
+  isFinal        Boolean   @default(false)
   /// When the last read that worked was started.
-  readAt          DateTime? @db.Timestamptz(3)
+  readAt         DateTime? @db.Timestamptz(3)
   /// When the first of the last reads, that all had the same total, was started.
-  sameTotalSince  DateTime? @db.Timestamptz(3)
+  sameTotalSince DateTime? @db.Timestamptz(3)
   /// Null when nothing is left to read, or when we gave up. A read moves it a few minutes ahead
   /// first, so that no other one starts meanwhile.
-  nextReadAt      DateTime? @db.Timestamptz(3)
+  nextReadAt     DateTime? @db.Timestamptz(3)
   /// The next read is one more than the time limit allows, as the figure was complete but new. There
   /// is only one of those.
-  isExtraRead     Boolean   @default(false)
+  isExtraRead    Boolean   @default(false)
   /// Reads that failed since the last one that worked, and when the first of them was started.
-  failedReads     Int       @default(0)
-  failingSince    DateTime? @db.Timestamptz(3)
+  failedReads    Int       @default(0)
+  failingSince   DateTime? @db.Timestamptz(3)
   /// They have failed for 24 hours, so it is tried once a day. The log has a warning about it.
-  isTriedDaily    Boolean   @default(false)
+  isTriedDaily   Boolean   @default(false)
   /// When the total that buyers got back for this order last changed, or may have: also when staff
   /// acknowledged a REFUND_CONFLICT.
-  refundedAt      DateTime? @db.Timestamptz(3)
-  createdAt       DateTime  @default(now()) @db.Timestamptz(3)
-  updatedAt       DateTime  @default(now()) @updatedAt @db.Timestamptz(3)
+  refundedAt     DateTime? @db.Timestamptz(3)
+  createdAt      DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime  @default(now()) @updatedAt @db.Timestamptz(3)
 
   order Order @relation(fields: [orderId], references: [id], onDelete: Restrict)
 }

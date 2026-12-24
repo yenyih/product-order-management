@@ -9,7 +9,7 @@ import {
   type PushStatus,
   type Role,
 } from '../generated/prisma/client.js';
-import { pageOf } from '../http/paging.js';
+import { containing, pageOf } from '../http/paging.js';
 import { costMyr, LISTED, lossOf, priceOf, readSetting, type Setting } from './price-book.js';
 
 export interface PriceFilters {
@@ -53,9 +53,6 @@ interface PriceRow {
 /** Only these are sent to a marketplace. */
 const IS_PUSHED = Prisma.sql`v.channel <> 'WEBSITE'
   AND l.status = ANY(${LISTED}::"ListingStatus"[])`;
-
-/** `%`, `_` and `\` stand for themselves. */
-const containing = (search: string) => `%${search.replace(/[\\%_]/g, '\\$&')}%`;
 
 /** What staff see of prices. */
 @Injectable()

@@ -28,8 +28,8 @@ export type ListingDraft = {
   destination: Destination;
   type: ProductType;
   title: string;
-  tier1Name: 'Data';
-  tier2Name: 'Days';
+  tier1Name: string;
+  tier2Name: string;
   variations: VariationDraft[];
 };
 
@@ -134,8 +134,19 @@ function presetFor(presets: ListingPreset[], product: CatalogueProduct): Listing
   return match;
 }
 
-/** 'Unlimited' sorts after every size. */
-const dataSize = (label: string) => (label === 'Unlimited' ? Infinity : parseInt(label, 10));
+/** Labels without a number, such as 'Unlimited', come after all others. */
+const byNumber = (a: string, b: string): number => {
+  const [first, second] = [a, b].map((label) => parseInt(label, 10));
+  if (Number.isNaN(first) || Number.isNaN(second)) {
+    return Number(Number.isNaN(first)) - Number(Number.isNaN(second));
+  }
+  return first! - second!;
+};
+
+/** The order to show data options in: '1GB' before '10GB', and 'Unlimited' last. */
+export const compareDataLabels = byNumber;
+/** The order to show day options in, as made by `dayText`. */
+export const compareDayLabels = byNumber;
 
 /** Groups every product into one listing of `channel`. Throws rather than leaving one out. */
 export function buildListings(
@@ -152,7 +163,9 @@ export function buildListings(
       const members = matched
         .filter((m) => m.preset === preset && m.product.destination === destination)
         .map((m) => m.product)
-        .sort((a, b) => dataSize(a.dataLabel) - dataSize(b.dataLabel) || a.usageDays - b.usageDays);
+        .sort(
+          (a, b) => compareDataLabels(a.dataLabel, b.dataLabel) || a.usageDays - b.usageDays,
+        );
       const [first] = members;
       if (!first) return [];
       return {
@@ -160,8 +173,8 @@ export function buildListings(
         destination: first.destination,
         type: preset.type,
         title: preset.title.replace('{destination}', name),
-        tier1Name: 'Data' as const,
-        tier2Name: 'Days' as const,
+        tier1Name: 'Data',
+        tier2Name: 'Days',
         variations: members.map((product) => ({
           productCode: product.productCode,
           option1: product.dataLabel,

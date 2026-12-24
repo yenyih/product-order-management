@@ -98,6 +98,7 @@ export async function createOrder(
     data: {
       orderId: order.id,
       externalLineId: '1',
+      sku: 'TEST-SKU',
       productId,
       titleSnapshot: 'China 1GB/day, 4 days',
       unitPriceMyr: UNIT_PRICE_MYR,

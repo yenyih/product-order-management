@@ -20,6 +20,12 @@ export function addReason(reasons: string | null, reason: AttentionReason): stri
   return reasons.split(',').includes(reason) ? reasons : `${reasons},${reason}`;
 }
 
+/** `Order.attentionReason` without `reason`. */
+export function removeReason(reasons: string | null, reason: AttentionReason): string | null {
+  const left = reasons?.split(',').filter((code) => code !== reason);
+  return left?.join(',') || null;
+}
+
 /** The first rule that fits decides. Cancelled and refunded units don't hold up the others. */
 export function deriveOrderStatus(
   units: UnitStatus[],
@@ -41,12 +47,13 @@ export function deriveOrderStatus(
 /**
  * Saves the status that follows from the order's units and payment. Call it after every change to
  * either, in the same transaction, which must have locked the order before the change: otherwise
- * two changes at once could each miss the other. `newReasons` join the ones already there.
+ * two changes at once could each miss the other. Reasons in `remove` go first, then those in `add`
+ * join the ones left.
  */
 export async function refreshOrderStatus(
   tx: Tx,
   orderId: string,
-  newReasons: AttentionReason[] = [],
+  { add = [], remove = [] }: { add?: AttentionReason[]; remove?: AttentionReason[] } = {},
 ): Promise<void> {
   const order = await tx.order.findUniqueOrThrow({
     where: { id: orderId },
@@ -57,7 +64,8 @@ export async function refreshOrderStatus(
     select: { status: true },
   });
   const paymentState = order.cancelledAt ? 'CANCELLED' : order.paidAt ? 'PAID' : 'UNPAID';
-  const attentionReason = newReasons.reduce<string | null>(addReason, order.attentionReason);
+  const kept = remove.reduce(removeReason, order.attentionReason);
+  const attentionReason = add.reduce<string | null>(addReason, kept);
   const status = deriveOrderStatus(
     units.map((unit) => unit.status),
     paymentState,

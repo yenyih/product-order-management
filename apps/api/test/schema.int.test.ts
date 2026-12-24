@@ -202,9 +202,9 @@ describe('rows that belong together', () => {
       const variation = (await createListing(db)).variations[0]!;
       let line = 1;
       const insert = (variationId: string | null, productId: string | null) => db.$executeRaw`
-        INSERT INTO "OrderItem" ("orderId", "externalLineId", "variationId", "productId",
+        INSERT INTO "OrderItem" ("orderId", "externalLineId", sku, "variationId", "productId",
           "titleSnapshot", "unitPriceMyr", quantity)
-        VALUES (${order.id}::uuid, ${`extra-${line++}`}, ${variationId}::uuid,
+        VALUES (${order.id}::uuid, ${`extra-${line++}`}, 'x', ${variationId}::uuid,
           ${productId}::uuid, 'test', 1, 1)`;
       return { order, variation, insert };
     };

@@ -47,9 +47,10 @@ export class OrderIntakeService {
 
   /**
    * Stores an order, or moves a stored one on to its new payment state. Safe to call with the same
-   * order any number of times, also at once. What was sold never changes after the first call: a
-   * marketplace order that comes back different is flagged for staff, and a website order throws
-   * OrderConflictError.
+   * order any number of times, also at once. An order that comes back different replaces the stored
+   * one until it is paid, so what gets bought is what was paid for. From then on its contents are
+   * frozen: a marketplace order that differs is flagged for staff. A website order that differs
+   * always throws OrderConflictError.
    */
   async upsert(order: NormalisedOrder): Promise<{ orderId: string; created: boolean }> {
     checkOrderNumbersFit(order);
@@ -58,13 +59,18 @@ export class OrderIntakeService {
       const stored = await lockOrder(tx, order);
       const orderId = stored.id;
       const reasons: AttentionReason[] = [];
-      if (created) {
+      let replaced = false;
+      if (!created) {
+        const { differs, hasNewlyKnownSku } = await compare(tx, stored, order);
+        if (differs && order.channel === 'WEBSITE') throw new OrderConflictError();
+        replaced = (differs || hasNewlyKnownSku) && (await canReplace(tx, stored));
+        if (replaced) await removeContents(tx, orderId, order);
+        else if (differs) reasons.push('ORDER_CHANGED');
+      }
+      if (created || replaced) {
         const { hasUnknownSku } = await insertItems(tx, orderId, order);
         if (hasUnknownSku) reasons.push('UNKNOWN_SKU');
         await insertUnits(tx, orderId);
-      } else if (await isDifferent(tx, stored, order)) {
-        if (order.channel === 'WEBSITE') throw new OrderConflictError();
-        reasons.push('ORDER_CHANGED');
       }
 
       let purchaseIds: string[] = [];
@@ -85,7 +91,8 @@ export class OrderIntakeService {
         if (wasSent) reasons.push('CANCELLED_AFTER_PURCHASE');
       }
 
-      if (created || moved) {
+      const changed = created || replaced || moved;
+      if (changed) {
         await this.outbox.add(tx, [
           ...purchaseIds.map(
             (entityId): OutboxEventInput => ({ type: 'purchase.requested', entityId }),
@@ -93,7 +100,11 @@ export class OrderIntakeService {
           { type: 'finance.stale', entityId: orderId },
         ]);
       }
-      if (created || moved || reasons.length > 0) await refreshOrderStatus(tx, orderId, reasons);
+      if (changed || reasons.length > 0) {
+        // The new contents decide again whether a SKU is unknown.
+        const settled: AttentionReason[] = replaced ? ['UNKNOWN_SKU'] : [];
+        await refreshOrderStatus(tx, orderId, { remove: settled, add: reasons });
+      }
       return { orderId, created };
     });
   }
@@ -115,20 +126,24 @@ function checkOrderNumbersFit(order: NormalisedOrder): void {
   }
 }
 
+const grossOf = ({ items }: NormalisedOrder): string =>
+  toText(
+    items.reduce(
+      (sum, item) => sum.plus(money(toText(item.unitPriceMyr)).times(item.quantity)),
+      money('0'),
+    ),
+  );
+
 /**
  * False if the order is already stored. If another transaction is storing it right now, this waits
  * for it to finish.
  */
 async function insertOrder(tx: Tx, order: NormalisedOrder): Promise<boolean> {
-  const gross = order.items.reduce(
-    (sum, item) => sum.plus(money(toText(item.unitPriceMyr)).times(item.quantity)),
-    money('0'),
-  );
   const inserted = await tx.$executeRaw`
     INSERT INTO "Order" (channel, "externalOrderId", "buyerName", "buyerEmail", "grossMyr",
                          "usdMyrRate", "orderedAt")
     SELECT ${order.channel}::"Channel", ${order.externalOrderId}, ${order.buyerName},
-           ${order.buyerEmail}, ${toText(gross)}::numeric, "usdMyrRate",
+           ${order.buyerEmail}, ${grossOf(order)}::numeric, "usdMyrRate",
            ${order.orderedAt}::timestamptz
     FROM "PricingSetting" ORDER BY "effectiveFrom" DESC, id DESC LIMIT 1
     ON CONFLICT (channel, "externalOrderId") DO NOTHING`;
@@ -160,9 +175,9 @@ async function insertItems(
   { channel, items }: NormalisedOrder,
 ): Promise<{ hasUnknownSku: boolean }> {
   const rows = await tx.$queryRaw<{ productId: string | null }[]>`
-    INSERT INTO "OrderItem" ("orderId", "externalLineId", "variationId", "productId",
+    INSERT INTO "OrderItem" ("orderId", "externalLineId", sku, "variationId", "productId",
                              "titleSnapshot", "unitPriceMyr", quantity)
-    SELECT ${orderId}::uuid, i.line_id, v.id, v."productId",
+    SELECT ${orderId}::uuid, i.line_id, i.sku, v.id, v."productId",
            COALESCE(NULLIF(i.title, ''), l.title || ', ' || o1.label || ', ' || o2.label, i.sku),
            i.price::numeric, i.quantity
     FROM unnest(
@@ -249,46 +264,98 @@ async function cancelUnits(tx: Tx, orderId: string): Promise<{ wasSent: boolean 
 
 interface StoredItem {
   externalLineId: string;
+  sku: string;
   unitPriceMyr: string;
   quantity: number;
-  titleSnapshot: string;
-  /** Null when the SKU was unknown. */
-  sku: string | null;
+  /** The SKU was unknown when it was stored, and is on the channel now. */
+  isNewlyKnown: boolean;
 }
 
-/**
- * Whether a repeat sells something else than the stored order. Marketplaces mask and edit buyer
- * details, so those count only for the website, which sends the same request again.
- */
-async function isDifferent(tx: Tx, stored: StoredOrder, order: NormalisedOrder): Promise<boolean> {
+/** Compares what a repeat sells, and to whom, with the stored order. Titles don't count. */
+async function compare(
+  tx: Tx,
+  stored: StoredOrder,
+  order: NormalisedOrder,
+): Promise<{ differs: boolean; hasNewlyKnownSku: boolean }> {
   const items = await tx.$queryRaw<StoredItem[]>`
-    SELECT i."externalLineId", i."unitPriceMyr"::text, i.quantity, i."titleSnapshot", v.sku
-    FROM "OrderItem" i LEFT JOIN "ListingVariation" v ON v.id = i."variationId"
-    WHERE i."orderId" = ${stored.id}::uuid`;
-  if (items.length !== order.items.length) return true;
-
+    SELECT i."externalLineId", i.sku, i."unitPriceMyr"::text, i.quantity,
+           i."productId" IS NULL AND EXISTS (
+             SELECT 1 FROM "ListingVariation" v
+             WHERE v.sku = i.sku AND v.channel = ${order.channel}::"Channel"
+           ) AS "isNewlyKnown"
+    FROM "OrderItem" i WHERE i."orderId" = ${stored.id}::uuid`;
   const byLine = new Map(items.map((item) => [item.externalLineId, item]));
-  const sameItems = order.items.every((item) => {
-    const before = byLine.get(item.externalLineId);
+  const sameItems =
+    items.length === order.items.length &&
+    order.items.every((item) => {
+      const before = byLine.get(item.externalLineId);
+      return (
+        before !== undefined &&
+        before.sku === item.sku &&
+        before.quantity === item.quantity &&
+        before.unitPriceMyr === toText(item.unitPriceMyr)
+      );
+    });
+  return {
+    differs: !sameItems || !isSameBuyer(stored, order),
+    hasNewlyKnownSku: items.some((item) => item.isNewlyKnown),
+  };
+}
+
+function isSameBuyer(stored: StoredOrder, order: NormalisedOrder): boolean {
+  if (order.channel !== 'WEBSITE') {
+    // Marketplaces leave out details they hide, which doesn't mean that the buyer changed.
     return (
-      before !== undefined &&
-      before.quantity === item.quantity &&
-      before.unitPriceMyr === toText(item.unitPriceMyr) &&
-      isSameSku(before, item)
+      (order.buyerName ?? stored.buyerName) === stored.buyerName &&
+      (order.buyerEmail ?? stored.buyerEmail) === stored.buyerEmail
     );
-  });
-  if (!sameItems) return true;
+  }
+  // The website sends the same request again, so all of it has to match.
   return (
-    order.channel === 'WEBSITE' &&
-    (stored.buyerName !== order.buyerName ||
-      stored.buyerEmail !== order.buyerEmail ||
-      stored.orderedAt.getTime() !== order.orderedAt.getTime() ||
-      stored.paidAt?.getTime() !== order.paidAt?.getTime())
+    order.buyerName === stored.buyerName &&
+    order.buyerEmail === stored.buyerEmail &&
+    order.orderedAt.getTime() === stored.orderedAt.getTime() &&
+    order.paidAt?.getTime() === stored.paidAt?.getTime()
   );
 }
 
-/** An unknown SKU was stored only if the channel sent no title, in the title's place. */
-function isSameSku(before: StoredItem, item: NormalisedOrder['items'][number]): boolean {
-  if (before.sku !== null) return before.sku === item.sku;
-  return item.title !== '' || before.titleSnapshot === item.sku;
+/**
+ * Only while no money has moved. A paid order stays as it is even if nothing could be bought for
+ * it, so that a late unpaid version can't undo the paid one.
+ */
+async function canReplace(tx: Tx, stored: StoredOrder): Promise<boolean> {
+  if (stored.paidAt || stored.cancelledAt) return false;
+  const [row] = await tx.$queryRaw<[{ moneyMoved: boolean }]>`
+    SELECT EXISTS (SELECT 1 FROM "Refund" WHERE "orderId" = ${stored.id}::uuid)
+        OR EXISTS (
+          SELECT 1 FROM "EsimPurchase" p
+          JOIN "EsimUnit" u ON u.id = p."unitId" JOIN "OrderItem" i ON i.id = u."orderItemId"
+          WHERE i."orderId" = ${stored.id}::uuid
+        ) AS "moneyMoved"`;
+  return !row.moneyMoved;
+}
+
+/**
+ * Makes room for the items of `order`, and takes over its buyer and total. What a marketplace says
+ * it paid stays, on the order instead of the item. The caller has locked the order.
+ */
+async function removeContents(tx: Tx, orderId: string, order: NormalisedOrder): Promise<void> {
+  const units = await lockOrderUnits(tx, orderId);
+  await tx.$executeRaw`
+    DELETE FROM "OrderItemFinance" WHERE id IN (
+      SELECT id FROM "OrderItemFinance" WHERE "orderId" = ${orderId}::uuid ORDER BY id FOR UPDATE)`;
+  await tx.$executeRaw`
+    UPDATE "SettlementEntry" SET "orderItemId" = NULL, "updatedAt" = now() WHERE id IN (
+      SELECT id FROM "SettlementEntry"
+      WHERE "orderId" = ${orderId}::uuid AND "orderItemId" IS NOT NULL ORDER BY id FOR UPDATE)`;
+  await tx.$executeRaw`
+    DELETE FROM "EsimUnit" WHERE id = ANY(${units.map((unit) => unit.id)}::uuid[])`;
+  await tx.$executeRaw`
+    DELETE FROM "OrderItem" WHERE id IN (
+      SELECT id FROM "OrderItem" WHERE "orderId" = ${orderId}::uuid ORDER BY id FOR UPDATE)`;
+  await tx.$executeRaw`
+    UPDATE "Order" SET "grossMyr" = ${grossOf(order)}::numeric,
+      "buyerName" = COALESCE(${order.buyerName}, "buyerName"),
+      "buyerEmail" = COALESCE(${order.buyerEmail}, "buyerEmail"), "updatedAt" = now()
+    WHERE id = ${orderId}::uuid`;
 }

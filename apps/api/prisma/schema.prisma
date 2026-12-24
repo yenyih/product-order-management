@@ -323,6 +323,8 @@ model OrderItem {
   id             String   @id @default(dbgenerated("uuid_v7()")) @db.Uuid
   orderId        String   @db.Uuid
   externalLineId String
+  /// As the channel sent it, whether we know it or not.
+  sku            String
   /// Both are null when the SKU is unknown. Staff then sort it out. A variation always comes with
   /// its own product.
   variationId    String?  @db.Uuid

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { addReason, deriveOrderStatus, type PaymentState } from './order-status.js';
+import { addReason, deriveOrderStatus, type PaymentState, removeReason } from './order-status.js';
 import type { OrderStatus, UnitStatus } from '../generated/prisma/client.js';
 
 describe('deriveOrderStatus', () => {
@@ -44,4 +44,10 @@ it('adds a reason to earlier ones, once', () => {
   expect(addReason(null, 'UNKNOWN_SKU')).toBe('UNKNOWN_SKU');
   expect(addReason('UNKNOWN_SKU', 'ORDER_CHANGED')).toBe('UNKNOWN_SKU,ORDER_CHANGED');
   expect(addReason('UNKNOWN_SKU,ORDER_CHANGED', 'UNKNOWN_SKU')).toBe('UNKNOWN_SKU,ORDER_CHANGED');
+});
+
+it('removes one reason and keeps the others', () => {
+  expect(removeReason('UNKNOWN_SKU,ORDER_CHANGED', 'UNKNOWN_SKU')).toBe('ORDER_CHANGED');
+  expect(removeReason('UNKNOWN_SKU', 'UNKNOWN_SKU')).toBeNull();
+  expect(removeReason(null, 'UNKNOWN_SKU')).toBeNull();
 });

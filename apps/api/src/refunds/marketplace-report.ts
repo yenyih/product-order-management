@@ -2,7 +2,7 @@ import { money, toText } from '@esim/domain';
 import type { NormalisedRefund } from '../channels/channel-adapter.js';
 import { type NewReason, raise } from '../orders/order-status.js';
 import type { ItemState, LineState, RefundOrder, RefundState } from './refund-order.js';
-import { linesOf, suggestFor } from './refund-rules.js';
+import { freeUnits, linesOf, suggestFor, unitOf } from './refund-rules.js';
 import type { RefundWork } from './refund-work.js';
 
 /** What the report says about one item. */
@@ -98,6 +98,13 @@ export async function applyReport(
     const elsewhere = own.filter((line) => line.refundId !== refund.id).length;
     work.splitAmount(lines, amountMyr, lines.length + elsewhere);
   }
+  // The marketplace may have paid for what we settled, and not for the units that we take it for. Of
+  // a refund that it paid before, only new units count. One that an admin settled doesn't say if it
+  // was, but the same report is flagged only once.
+  const isNewlyPaid =
+    status === 'REFUNDED' && (refund.status === 'REQUESTED' || refund.decidedById !== null || isGrowing);
+  const isUnsure =
+    isNewlyPaid && wanted.some(({ item }) => ownLines(order, item).some((line) => line.appliedAt));
   refund.reportedAt = readAt;
   if (status === 'REFUNDED' && refund.status === 'REQUESTED') {
     const { now } = work;
@@ -109,7 +116,7 @@ export async function applyReport(
     else if (wasRefused) work.record(refund.id, 'lines_added', { lines });
     else if (JSON.stringify(lines) !== before) work.record(refund.id, 'amounts_changed', { lines });
   }
-  return { refund, ...(wasRefused && { conflict }) };
+  return { refund, ...((wasRefused || isUnsure) && { conflict }) };
 }
 
 const contentsOf = ({ lines }: NormalisedRefund) =>
@@ -153,8 +160,10 @@ function isPossible(
       return paid <= (wanted.find(({ item }) => item.id === id)?.quantity ?? 0);
     });
   }
-  // We settled it before the marketplace did, as the order was cancelled.
-  return status === 'REQUESTED' && known.decidedById !== null;
+  // We settled it before the marketplace did, as the order was cancelled. It may not ask for more.
+  const isAsked = ({ item, quantity }: Wanted) =>
+    quantity <= lines.filter((line) => line.orderItemId === item.id).length;
+  return status === 'REQUESTED' && known.decidedById !== null && wanted.every(isAsked);
 }
 
 const firstSeen = ({ order }: RefundWork, { externalRefundId }: NormalisedRefund) => ({
@@ -237,7 +246,8 @@ function moveLines(work: RefundWork, refund: RefundState, lines: LineState[]): v
 /**
  * The marketplace reports fewer units of an item than before. An item it doesn't name at all was
  * refused if the money went back for others, and may still be open before that. Which of the units it
- * still means, no one has said: the lines that are left don't name theirs any more.
+ * still means, no one has said: the lines that are left don't name theirs any more. Unless none of
+ * them was ever bought, as any will do then.
  */
 function dropRefused(
   work: RefundWork,
@@ -252,10 +262,16 @@ function dropRefused(
     const quantity = wanted.find(({ item }) => item.id === itemId)?.quantity;
     if (quantity === undefined && status !== 'REFUNDED') continue;
     const lines = linesOf(order, refund).filter((line) => line.orderItemId === itemId);
-    const open = lines.filter((line) => line.appliedAt === null);
+    // Those with a unit first, so that it is kept if any will do.
+    const open = lines
+      .filter((line) => line.appliedAt === null)
+      .sort((a, b) => Number(b.unitId !== null) - Number(a.unitId !== null));
     const left = Math.max((quantity ?? 0) - (lines.length - open.length), 0);
     if (open.length <= left) continue;
-    unclear.push(...open.slice(0, left).filter(({ unitId }) => unitId !== null));
+    const named = open.filter(({ unitId }) => unitId !== null);
+    const meant = [...named.map((line) => unitOf(order, line)!), ...freeUnits(order, itemId)];
+    const isClear = meant.every((unit) => unit.status === 'CANCELLED');
+    if (!isClear) unclear.push(...named.slice(0, left));
     refused.push(...open.slice(left));
   }
   if (refused.length === 0) return;

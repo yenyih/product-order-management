@@ -207,6 +207,8 @@ export class RefundService {
       }
       picked.forEach(({ lines, units }) => work.nameUnits(lines, units));
       work.record(refund.id, 'confirm_units', { unitIds });
+      // Of a cancelled order, the units that this one isn't about need a refund of their own.
+      await work.coverCancelled();
     });
   }
 

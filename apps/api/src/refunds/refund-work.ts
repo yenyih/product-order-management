@@ -417,9 +417,24 @@ export class RefundWork {
     return released;
   }
 
+  /**
+   * Units that lines give up are free before others get them: the unique index is checked row by row,
+   * in any order.
+   */
   private async saveLines(): Promise<void> {
     const changed = this.order.lines.filter((line) => this.hasChanged(line));
-    await updateLines(this.tx, changed);
+    const givingUp = changed.filter((line) => {
+      const before = JSON.parse(this.stored.get(line.id)!) as LineState;
+      const isLost = !line.active || line.unitId !== before.unitId;
+      return before.active && before.unitId !== null && isLost;
+    });
+    await updateLines(
+      this.tx,
+      // An applied line always has a unit, so it is applied with the new one.
+      givingUp.map((line) => (line.active ? { ...line, unitId: null, appliedAt: null } : line)),
+    );
+    const rest = changed.filter((line) => !givingUp.includes(line) || (line.active && line.unitId));
+    await updateLines(this.tx, rest);
     this.remember(changed);
   }
 

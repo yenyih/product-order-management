@@ -75,7 +75,7 @@ async function checkNothingNew(
 
 /**
  * Whether staff still have to decide if this paid order is bought, so that new units have to wait
- * too. What only a refund holds says nothing about that.
+ * too. A unit that a refund covers says nothing about that.
  */
 function isUndecided(order: OrderState): boolean {
   const state = heldStateOf(order);
@@ -84,7 +84,7 @@ function isUndecided(order: OrderState): boolean {
   // a refund covers some of its units.
   const isLate =
     reasons.includes('FIRST_SEEN_LATE') && state.units.every((unit) => unit.purchases.length === 0);
-  return isLate || reasons.includes('ORDER_CHANGED') || heldForStaff(state).length > 0;
+  return isLate || reasons.includes('ORDER_CHANGED') || undecided(state).length > 0;
 }
 
 const eventsFor = (type: OutboxEventInput['type'], ids: string[]): OutboxEventInput[] =>
@@ -178,7 +178,8 @@ export class OrderActions {
    * Gives an item with an unknown SKU its product. It then gets its units, and is bought, as if the
    * SKU had been known from the start: not before the order is paid, and held if staff still have
    * to decide about the order. A unit that a refund covers gets its purchase too, but that waits
-   * for the refund: it is sent if the refund is off, and cancelled if the refund is completed.
+   * for the refund: it is sent if the refund is off, and cancelled if the refund is completed. It
+   * gets none if it was held at the payment, as staff decide about it once the refund is off.
    */
   identifyItem(
     orderId: string,
@@ -224,7 +225,9 @@ export class OrderActions {
       } else if (order.paidAt) {
         const free = unitIds.filter((id) => !covered.includes(id));
         toSend = await insertPurchases(tx, orderId, order, free);
-        waiting = await insertPurchases(tx, orderId, order, covered);
+        const forStaff = idsOf(heldForStaff(state));
+        const bought = covered.filter((id) => !forStaff.includes(id));
+        waiting = await insertPurchases(tx, orderId, order, bought);
       }
       const purchaseIds = [...toSend, ...waiting];
       const isLast = !hasUnknownItem({

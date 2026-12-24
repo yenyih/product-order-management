@@ -1,38 +1,95 @@
-import { type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, useId } from 'react';
+import {
+  createContext,
+  type InputHTMLAttributes,
+  type ReactNode,
+  type Ref,
+  type SelectHTMLAttributes,
+  useContext,
+  useId,
+  useLayoutEffect,
+} from 'react';
 
 const BOX =
-  'min-h-9 w-full rounded-md border border-slate-400 bg-white px-2.5 py-1.5 text-base sm:text-sm disabled:bg-slate-100';
+  'min-h-9 w-full rounded-md border border-slate-400 bg-white px-2.5 py-1.5 text-base sm:text-sm ' +
+  'disabled:bg-slate-100 aria-invalid:border-red-700';
+
+/**
+ * What the API found wrong, for the fields around which it is given. A field takes the one for its
+ * `name`, and says that it has, so that it is not listed a second time.
+ */
+export const FieldErrors = createContext<{
+  errors: Map<string, string>;
+  /** Returns how to take it back. */
+  claim: (name: string) => () => void;
+} | null>(null);
+
+function useFieldError(name: string | undefined, given: string | undefined): string | undefined {
+  const fields = useContext(FieldErrors);
+  const claim = fields?.claim;
+  useLayoutEffect(() => (name ? claim?.(name) : undefined), [name, claim]);
+  return given ?? (name ? fields?.errors.get(name) : undefined);
+}
 
 interface FieldProps {
   label: string;
   hint?: ReactNode;
+  /** What is wrong with what is in it. */
+  error?: string;
 }
 
-interface InputProps extends Omit<InputHTMLAttributes<HTMLInputElement>, 'onChange'>, FieldProps {
-  onChange?: (value: string) => void;
-}
-
-/** A label, its input, and a hint under it. */
-export function TextField({ label, hint, onChange, ...input }: InputProps) {
-  const id = useId();
+/** The label above the input, and what is wrong and the hint under it. */
+function Field({
+  id,
+  label,
+  hint,
+  error,
+  children,
+}: FieldProps & { id: string; children: ReactNode }) {
   return (
     <div>
       <label htmlFor={id} className="mb-1 block font-medium">
         {label}
       </label>
-      <input
-        {...input}
-        id={id}
-        className={BOX}
-        aria-describedby={hint ? `${id}-hint` : undefined}
-        onChange={onChange && ((event) => onChange(event.target.value))}
-      />
+      {children}
+      {error && (
+        <p id={`${id}-error`} className="mt-1 text-xs font-medium text-red-800">
+          {error}
+        </p>
+      )}
       {hint && (
         <p id={`${id}-hint`} className="mt-1 text-xs text-muted">
           {hint}
         </p>
       )}
     </div>
+  );
+}
+
+const describedBy = (id: string, { error, hint }: Pick<FieldProps, 'error' | 'hint'>) => ({
+  'aria-invalid': error ? true : undefined,
+  'aria-describedby':
+    [error && `${id}-error`, hint && `${id}-hint`].filter(Boolean).join(' ') || undefined,
+});
+
+interface InputProps extends Omit<InputHTMLAttributes<HTMLInputElement>, 'onChange'>, FieldProps {
+  onChange?: (value: string) => void;
+  ref?: Ref<HTMLInputElement>;
+}
+
+/** A label, its input, and a hint under it. */
+export function TextField({ label, hint, error, onChange, ...input }: InputProps) {
+  const id = useId();
+  const problem = useFieldError(input.name, error);
+  return (
+    <Field id={id} label={label} hint={hint} error={problem}>
+      <input
+        {...input}
+        {...describedBy(id, { error: problem, hint })}
+        id={id}
+        className={BOX}
+        onChange={onChange && ((event) => onChange(event.target.value))}
+      />
+    </Field>
   );
 }
 
@@ -56,15 +113,14 @@ interface SelectProps
   onChange: (value: string) => void;
 }
 
-export function SelectField({ label, hint, options, onChange, ...select }: SelectProps) {
+export function SelectField({ label, hint, error, options, onChange, ...select }: SelectProps) {
   const id = useId();
+  const problem = useFieldError(select.name, error);
   return (
-    <div>
-      <label htmlFor={id} className="mb-1 block font-medium">
-        {label}
-      </label>
+    <Field id={id} label={label} hint={hint} error={problem}>
       <select
         {...select}
+        {...describedBy(id, { error: problem, hint })}
         id={id}
         className={BOX}
         onChange={(event) => onChange(event.target.value)}
@@ -75,7 +131,6 @@ export function SelectField({ label, hint, options, onChange, ...select }: Selec
           </option>
         ))}
       </select>
-      {hint && <p className="mt-1 text-xs text-muted">{hint}</p>}
-    </div>
+    </Field>
   );
 }

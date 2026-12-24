@@ -23,14 +23,19 @@ export const formatTime = (iso: string): string => MALAYSIA.format(new Date(iso)
 
 /**
  * When a day, such as "2026-12-25", starts in Malaysia, as the API takes it. `daysLater` 1 is where
- * it ends. Undefined if it isn't a day.
+ * it ends. Undefined if it isn't a day of the years 2000 to 2099, which are all the API takes.
  */
 export function startOfDay(day: string | undefined, daysLater = 0): string | undefined {
+  if (!day || !isLikelyDay(day)) return undefined;
   const start = new Date(`${day}T00:00:00Z`);
   if (Number.isNaN(start.getTime())) return undefined;
   start.setUTCDate(start.getUTCDate() + daysLater);
-  return `${start.toISOString().slice(0, 10)}T00:00:00+08:00`;
+  const midnight = `${start.toISOString().slice(0, 10)}T00:00:00+08:00`;
+  // The API counts the years in UTC, where the first day of 2000 starts in 1999.
+  return midnight.startsWith('2000-01-01') ? '2000-01-01T08:00:00+08:00' : midnight;
 }
+
+export const isLikelyDay = (day: string): boolean => /^20\d\d-\d\d-\d\d$/.test(day);
 
 /** "1 eSIM", "2 eSIMs". */
 export const count = (number: number, one: string, many = `${one}s`): string =>

@@ -20,6 +20,7 @@ export function DataTable<T extends { id: string }>({
   columns,
   page: { data, error, reload },
   empty,
+  atFields,
 }: {
   /** What the table is, for screen readers. */
   title: string;
@@ -27,13 +28,15 @@ export function DataTable<T extends { id: string }>({
   page: ApiData<Page<T>>;
   /** Shown when there are no rows. */
   empty: ReactNode;
+  /** Parts of an error that a filter above shows. */
+  atFields?: readonly string[];
 }) {
   const { get, hrefWith } = useFilters();
   const rows = data?.items;
   const nextCursor = data?.nextCursor;
   return (
     <div className="space-y-3">
-      {error && <ErrorNote error={error} onReload={reload} />}
+      {error && <ErrorNote error={error} onReload={reload} atFields={atFields} />}
       {!data && !error && <Loading />}
       {rows?.length === 0 && (
         <div className="rounded-lg border border-line bg-white px-4 py-10 text-center text-muted">

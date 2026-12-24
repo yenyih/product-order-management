@@ -12,9 +12,11 @@ import {
   useRef,
   useState,
 } from 'react';
+import { fieldErrors } from '@/lib/codes';
 import { useAction } from '@/lib/use-action';
 import { Button } from './button';
 import { ErrorNote } from './error-note';
+import { FieldErrors } from './field';
 
 interface Actions {
   /** Opens a dialog. It keeps the props it is given now, however the page changes behind it. */
@@ -34,7 +36,11 @@ export function useActions(): Actions {
   return actions;
 }
 
-/** Around everything on a page that can change it: holds the open dialog, and says what was done. */
+/**
+ * Around everything on a page that can change it: holds the open dialog, and says what was done.
+ * When a dialog is closed the focus goes back to what had it when it was opened, or, if that is
+ * gone by then, to what says what was done.
+ */
 export function ActionArea({
   reload,
   children,
@@ -44,10 +50,21 @@ export function ActionArea({
 }) {
   const [dialog, setDialog] = useState<ReactNode>(null);
   const [done, setDone] = useState('');
+  const opener = useRef<Element | null>(null);
+  const status = useRef<HTMLDivElement>(null);
+  // Once the dialog is off the page, as it can't be given the focus from behind it.
+  useEffect(() => {
+    const from = opener.current;
+    if (dialog !== null || from === null) return;
+    opener.current = null;
+    if (from instanceof HTMLElement && from.isConnected) from.focus();
+    else status.current!.focus();
+  }, [dialog]);
   const close = useCallback(() => setDialog(null), []);
   const actions = useMemo(
     () => ({
       open: (next: ReactNode) => {
+        opener.current = document.activeElement;
         setDone('');
         setDialog(next);
       },
@@ -59,7 +76,7 @@ export function ActionArea({
   );
   return (
     <ActionsContext value={actions}>
-      <div role="status" className="sticky top-2 z-10">
+      <div ref={status} role="status" tabIndex={-1} className="sticky top-2 z-10">
         {done && (
           <p className="mb-4 rounded-md border border-green-300 bg-green-50 px-3 py-2 text-green-900 shadow-sm">
             {done}
@@ -72,7 +89,14 @@ export function ActionArea({
   );
 }
 
-interface FormProps {
+/** Where a form reads again after an error, and what it does with what is there now. */
+interface Latest<T> {
+  /** Resolves to nothing if it can't be read. */
+  reload: () => Promise<T | undefined>;
+  use: (data: T) => void;
+}
+
+interface FormProps<T> {
   /** On the button. Say what it does. */
   submit: string;
   /** Returns what to say once it is done. */
@@ -84,15 +108,16 @@ interface FormProps {
   children?: ReactNode;
   onCancel?: () => void;
   onDone?: () => void;
-  /** After an error, with the page's data as it is now. For what was shown and is sent back. */
-  onReloaded?: (data: unknown) => void;
+  /** For what the form has shown and sends back. Without it, the page is just read again. */
+  latest?: Latest<T>;
 }
 
 /**
  * Inputs and the button that sends them. After success the page's data is read again before the
- * button is free. After an error everything stays as it was entered.
+ * button is free. After an error everything stays as it was entered, and what is wrong with a field
+ * is shown at the field whose `name` it has in the request.
  */
-export function ActionForm({
+export function ActionForm<T>({
   submit,
   onSubmit,
   isDangerous = false,
@@ -101,8 +126,8 @@ export function ActionForm({
   children,
   onCancel,
   onDone,
-  onReloaded,
-}: FormProps) {
+  latest,
+}: FormProps<T>) {
   const { reload, say } = useActions();
   const { busy, error, run, forget } = useAction(async () => {
     say('');
@@ -110,10 +135,25 @@ export function ActionForm({
     await reload();
     say(done);
   });
+  const [fields, setFields] = useState<string[]>([]);
+  const claim = useCallback((name: string) => {
+    setFields((names) => [...names, name]);
+    return () => setFields((names) => names.toSpliced(names.indexOf(name), 1));
+  }, []);
+  const fieldContext = useMemo(() => ({ errors: fieldErrors(error), claim }), [error, claim]);
+  // The error stays until the data is there to take its place.
   const lookAgain = async () => {
-    const data = await reload();
-    forget();
-    if (data !== undefined) onReloaded?.(data);
+    if (!latest) {
+      const data = await reload();
+      if (data !== undefined) forget();
+      return data;
+    }
+    const data = await latest.reload();
+    if (data !== undefined) {
+      forget();
+      latest.use(data);
+    }
+    return data;
   };
   const send = async (event: FormEvent) => {
     event.preventDefault();
@@ -122,11 +162,13 @@ export function ActionForm({
   return (
     <form method="post" onSubmit={(event) => void send(event)} className="space-y-4">
       {children && (
-        <fieldset disabled={busy} className="min-w-0 space-y-4">
-          {children}
-        </fieldset>
+        <FieldErrors value={fieldContext}>
+          <fieldset disabled={busy} className="min-w-0 space-y-4">
+            {children}
+          </fieldset>
+        </FieldErrors>
       )}
-      {error !== null && <ErrorNote error={error} onReload={lookAgain} />}
+      {error !== null && <ErrorNote error={error} onReload={lookAgain} atFields={fields} />}
       <div className="flex flex-wrap items-center gap-2">
         <Button
           type="submit"
@@ -147,7 +189,7 @@ export function ActionForm({
 }
 
 /** An `ActionForm` in a dialog. Open it with `useActions().open(<ActionDialog … />)`. */
-export function ActionDialog({ title, ...form }: { title: string } & FormProps) {
+export function ActionDialog<T>({ title, ...form }: { title: string } & FormProps<T>) {
   const { close } = useActions();
   return (
     <Dialog title={title} onClose={close}>

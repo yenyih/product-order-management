@@ -7,7 +7,7 @@ import { FilterBar } from '@/components/filter-bar';
 import { PageHead } from '@/components/panel';
 import { Money, StatusBadge, Time } from '@/components/values';
 import type { Page } from '@/lib/api';
-import { channelName, CHANNELS, REFUND_STATUS } from '@/lib/codes';
+import { channelName, CHANNELS, fieldErrors, optionsOf, REFUND_STATUS } from '@/lib/codes';
 import { type RefundRow, refundsPath } from '@/lib/endpoints/refunds';
 import { useApi } from '@/lib/use-api';
 import { useFilters } from '@/lib/use-filters';
@@ -84,31 +84,27 @@ export function RefundList() {
           label: 'Full order number',
           value: orderNumber,
           onSearch: (text) => set({ orderNumber: text }),
+          error: fieldErrors(refunds.error).get('orderNumber'),
         }}
       >
         <SelectField
           label="Channel"
           value={get('channel') ?? ''}
           onChange={(channel) => set({ channel })}
-          options={[['', 'All'], ...Object.entries(CHANNELS)]}
+          options={optionsOf(CHANNELS, 'All')}
         />
         <SelectField
           label="Status"
           value={get('status') ?? ''}
           onChange={(status) => set({ status })}
-          options={[
-            ['', 'All'],
-            ...Object.entries(REFUND_STATUS).map(([code, [text]]): [string, string] => [
-              code,
-              text,
-            ]),
-          ]}
+          options={optionsOf(REFUND_STATUS, 'All')}
         />
       </FilterBar>
       <DataTable
         title={showsAll ? 'All refunds' : 'Refunds that need you'}
         columns={COLUMNS}
         page={refunds}
+        atFields={['orderNumber']}
         empty={
           showsAll ? (
             isNarrowed ? (

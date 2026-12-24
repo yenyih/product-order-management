@@ -10,40 +10,53 @@ export function FilterBar({
   search,
   children,
 }: {
-  search?: { label: string; value: string; onSearch: (text: string) => void };
+  search?: Search;
   children: ReactNode;
 }) {
   const { clear, isFiltered } = useFilters();
   return (
-    <div className="mb-4 flex flex-wrap items-end gap-3">
-      {/* Starts again with the address, as after "back" or "Clear filters". */}
-      {search && <SearchBox key={search.value} {...search} />}
+    // By their tops, so that what is wrong under one does not move the others.
+    <div className="mb-4 flex flex-wrap items-start gap-3">
+      {search && <SearchBox {...search} />}
       {children}
-      {isFiltered && <Button onClick={clear}>Clear filters</Button>}
+      {isFiltered && (
+        <div className="mt-6">
+          <Button onClick={clear}>Clear filters</Button>
+        </div>
+      )}
     </div>
   );
 }
 
-function SearchBox({
-  label,
-  value,
-  onSearch,
-}: {
+interface Search {
   label: string;
   value: string;
   onSearch: (text: string) => void;
-}) {
+  /** What the API found wrong with what was searched. */
+  error?: string;
+}
+
+function SearchBox({ label, value, onSearch, error }: Search) {
   const [text, setText] = useState(value);
+  // Follows the address, as after "back" or "Clear filters", and stays the same box.
+  const [followed, setFollowed] = useState(value);
+  if (value !== followed) {
+    setFollowed(value);
+    setText(value);
+  }
   const submit = (event: FormEvent) => {
     event.preventDefault();
     onSearch(text.trim());
   };
   return (
-    <form method="post" role="search" onSubmit={submit} className="flex items-end gap-2">
+    <form method="post" role="search" onSubmit={submit} className="flex items-start gap-2">
       <div className="w-60">
-        <TextField label={label} type="search" value={text} onChange={setText} />
+        <TextField label={label} type="search" value={text} onChange={setText} error={error} />
       </div>
-      <Button type="submit">Search</Button>
+      {/* Level with the input, also when there is something under it. */}
+      <div className="mt-6">
+        <Button type="submit">Search</Button>
+      </div>
     </form>
   );
 }

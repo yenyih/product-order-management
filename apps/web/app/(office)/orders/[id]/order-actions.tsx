@@ -14,6 +14,7 @@ import {
   type Order,
   type OrderAction,
   orderCalls,
+  orderPath,
   type Purchase,
   recordSpareCredit,
   retryPurchase,
@@ -21,6 +22,7 @@ import {
 } from '@/lib/endpoints/orders';
 import { count } from '@/lib/format';
 import { useAction } from '@/lib/use-action';
+import { useReload } from '@/lib/use-api';
 
 // The dialogs for what staff can do with an order. Each is opened with the order as it was on the
 // screen, so that what is sent, such as the ids of facts, is what someone has seen.
@@ -84,6 +86,7 @@ function AcknowledgeDialog({ order, attention }: { order: Order; attention: Atte
   const { close } = useActions();
   const [shown, setShown] = useState(attention);
   const { code, explanation } = shown;
+  const reload = useReload<Order>(orderPath(order.id));
   return (
     <ActionDialog
       title={attentionTitle(code)}
@@ -92,10 +95,13 @@ function AcknowledgeDialog({ order, attention }: { order: Order; attention: Atte
         await orderCalls(order.id).acknowledge([{ code, factIds: factIdsOf([shown]) }]);
         return `Settled: “${attentionTitle(code)}”.`;
       }}
-      onReloaded={(data) => {
-        const now = (data as Order).attention.find((each) => each.code === code);
-        if (now) setShown(now);
-        else close();
+      latest={{
+        reload,
+        use: (now) => {
+          const still = now.attention.find((each) => each.code === code);
+          if (still) setShown(still);
+          else close();
+        },
       }}
     >
       <p>{explanation}</p>
@@ -133,6 +139,7 @@ const heldBecause = ({ attention }: Order) =>
 function CloseDialog({ order }: { order: Order }) {
   const [reason, setReason] = useState('');
   const [shown, setShown] = useState(heldBecause(order));
+  const reload = useReload<Order>(orderPath(order.id));
   return (
     <ActionDialog
       title="Close without buying?"
@@ -142,7 +149,7 @@ function CloseDialog({ order }: { order: Order }) {
         const { unitIds } = await orderCalls(order.id).closeHeldUnits(reason, factIdsOf(shown));
         return `${count(unitIds.length, 'eSIM')} closed without buying.`;
       }}
-      onReloaded={(data) => setShown(heldBecause(data as Order))}
+      latest={{ reload, use: (now) => setShown(heldBecause(now)) }}
     >
       {shown.map((attention) => (
         <div key={attention.code}>
@@ -156,6 +163,7 @@ function CloseDialog({ order }: { order: Order }) {
       </p>
       <TextField
         label="Reason"
+        name="reason"
         hint="For the audit log, such as “Served by hand on 24 December”."
         required
         maxLength={500}
@@ -201,6 +209,7 @@ function EmailDialog({ order }: { order: Order }) {
     >
       <TextField
         label="Email"
+        name="email"
         type="email"
         required
         maxLength={254}
@@ -324,6 +333,7 @@ export function SpareCreditDialog({ purchase }: { purchase: Purchase }) {
       </p>
       <AmountField
         label="Provider credit (USD)"
+        name="amountUsd"
         hint="0 if they gave nothing back."
         required
         value={amount}

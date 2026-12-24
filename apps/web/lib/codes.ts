@@ -145,15 +145,34 @@ const PROFILE_STATE: Record<string, string> = {
   Unavailable: 'Withdrawn by the provider',
 };
 
-/** Why a purchase failed: the provider's code, or one of ours. */
-const PURCHASE_FAILURE: Record<string, string> = {
-  NOT_FOUND: 'the provider has no such order',
-  '4001': 'the provider does not know this product',
-  '4002': 'the provider no longer sells this product',
-  '4009': 'the provider has no price for us for this product',
+/**
+ * Why a purchase failed, or what else the provider says when it won't do something: its codes
+ * (docs/provider-api.md), and one of ours. Each says what to do.
+ */
+const PROVIDER_FAILURE: Record<string, string> = {
+  NOT_FOUND: 'the provider has no record of this order. Try buying it again',
+  '0429': 'the provider got too many requests from us. Try again in a few minutes',
+  '1003': 'the provider found our request incomplete or wrong. Report this to whoever runs this system',
+  '2000': 'the provider’s service was not available. Try again later',
+  '2001': 'the provider does not allow our account to do this. Ask the provider',
+  '2003': 'the provider did not accept our access. Try again, and ask the provider if it stays',
+  '2004': 'the provider did not accept our access. Try again, and ask the provider if it stays',
+  '4000': 'the provider had an error. Try again, and ask the provider if it stays',
+  '4001': 'the provider does not know this product. Ask the provider, or refund the buyer',
+  '4002': 'the provider no longer sells this product. Refund the buyer',
+  '4009': 'the provider has no price for us for this product. Ask the provider, then try again',
   '4010': 'our balance at the provider is too low. Top it up, then try again',
-  '4013': 'the provider does not sell this product to us',
-  '5013': 'our account at the provider has no currency set',
+  '4013': 'the provider does not sell this product to us. Ask the provider, or refund the buyer',
+  '4068': 'the provider is still counting the data used. Check again later',
+  '5000': 'the provider could not do it. Try again later, or ask the provider',
+  '5001': 'the provider says that this eSIM and its order do not belong together. Ask the provider',
+  '5002': 'the provider says that it has no such order. Ask the provider',
+  '5003': 'the provider does not allow this in the order’s present state. Ask the provider',
+  '5005': 'the provider cannot report the use of this kind of eSIM. Decide without it',
+  '5013': 'our account at the provider has no currency set. Ask the provider to set it, then try again',
+  '5044': 'the provider has no eSIM card available. Try again later, or refund the buyer',
+  '6001':
+    'the provider cannot end this kind of eSIM. Check with the provider before relying on it being off',
 };
 
 const lookUp = (texts: Record<string, string>, code: string): string =>
@@ -169,7 +188,21 @@ export const terminationText = (result: string) => lookUp(TERMINATION, result);
 export const profileText = (state: string) => lookUp(PROFILE_STATE, state);
 
 export const purchaseFailure = (code: string): string =>
-  Object.hasOwn(PURCHASE_FAILURE, code) ? PURCHASE_FAILURE[code]! : `the provider answered ${code}`;
+  Object.hasOwn(PROVIDER_FAILURE, code)
+    ? PROVIDER_FAILURE[code]!
+    : `the provider could not complete it. Ask the provider what went wrong (${code})`;
+
+/** The options of a select: `any` first, which leaves the filter off. */
+export const optionsOf = (
+  texts: Record<string, string | Label>,
+  any: string,
+): [string, string][] => [
+  ['', any],
+  ...Object.entries(texts).map(([code, text]): [string, string] => [
+    code,
+    typeof text === 'string' ? text : text[0],
+  ]),
+];
 
 /** Why a message wasn't sent. */
 export function deliveryFailure(error: string): string {
@@ -181,12 +214,71 @@ export function deliveryFailure(error: string): string {
   }
   const status = /^MAIL_HTTP_(\d+)$/.exec(code)?.[1];
   if (status) return `the mail service refused it (${status})`;
-  if (code.startsWith('CHAT: ')) return `the marketplace’s chat refused it (${code.slice(6)})`;
+  if (code.startsWith('CHAT: ')) return chatFailure(code.slice(6));
   return code ? `reason: ${code}` : 'no reason given';
 }
 
-/** An error of the API for staff. `lines` say more, such as what is wrong with which field. */
-export function errorText(error: unknown): { text: string; lines: string[] } {
+/** Codes of a marketplace that say it could not do it just now, not that it won't. */
+const PASSING = new Set([
+  'error_server',
+  'error_inner',
+  'error_network',
+  'error_system_busy',
+  'error_limit',
+  'error_rate_limit',
+  'ApiCallLimit',
+]);
+
+/**
+ * The API stores what was wrong with a chat message in one text: an HTTP status, the name of a
+ * failed connection, some words of its own, or else the marketplace's error code.
+ */
+function chatFailure(reason: string): string {
+  if (/timeout|timedout/i.test(reason)) return 'the marketplace’s chat did not answer in time';
+  if (/^(E[A-Z_]+|UND_ERR\w*|TypeError|AbortError)$/.test(reason)) {
+    return 'the marketplace’s chat could not be reached';
+  }
+  if (/^HTTP (5\d\d|429)$/.test(reason) || PASSING.has(reason)) {
+    return `the marketplace’s chat was not working (${reason})`;
+  }
+  if (reason.startsWith('unreadable')) {
+    return 'the answer of the marketplace’s chat could not be read';
+  }
+  if (reason === 'another worker is still renewing it') {
+    return 'our access to the marketplace was being renewed';
+  }
+  if (reason === 'unknown error') return 'something went wrong on the way to the marketplace’s chat';
+  return `the marketplace’s chat refused it (${reason})`;
+}
+
+/** What the API found wrong with each field of the input, by the field's name in the request. */
+export function fieldErrors(error: unknown): Map<string, string> {
+  const fields = new Map<string, string>();
+  for (const { path, message } of problemsOf(error)) {
+    const before = fields.get(path);
+    fields.set(path, before ? `${before}. ${message}` : message);
+  }
+  return fields;
+}
+
+function problemsOf(error: unknown): { path: string; message: string }[] {
+  if (!(error instanceof ApiError) || error.code !== 'INVALID_INPUT') return [];
+  const details: unknown[] = Array.isArray(error.details) ? error.details : [];
+  return details.flatMap((detail) => {
+    const { path, message } = Object(detail) as { path?: unknown; message?: unknown };
+    if (typeof message !== 'string') return [];
+    return [{ path: typeof path === 'string' ? path : '', message }];
+  });
+}
+
+/**
+ * An error of the API for staff. `lines` say more, such as what is wrong with the input, leaving out
+ * what is shown `atFields`.
+ */
+export function errorText(
+  error: unknown,
+  atFields: readonly string[] = [],
+): { text: string; lines: string[] } {
   if (!(error instanceof ApiError)) {
     return { text: 'Something went wrong on this page. Reload it, then try again.', lines: [] };
   }
@@ -202,15 +294,15 @@ export function errorText(error: unknown): { text: string; lines: string[] } {
         lines: attentionIn(parts),
       };
     case 'INVALID_INPUT':
-      return { text: 'Check what you entered.', lines: parts.flatMap(problemIn) };
+      return {
+        text: 'Check what you entered.',
+        lines: problemsOf(error)
+          .filter(({ path }) => !atFields.includes(path))
+          .map(({ message }) => message),
+      };
     default:
       return { text: /[.!?:]$/.test(message) ? message : `${message}.`, lines: [] };
   }
 }
 
 const attentionIn = (codes: unknown[]) => codes.map((code) => attentionTitle(String(code)));
-
-function problemIn(detail: unknown): string[] {
-  const { message } = Object(detail) as { message?: unknown };
-  return typeof message === 'string' ? [message] : [];
-}

@@ -2,6 +2,9 @@
 
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 
+/** In the address, but not filters: the page of a list, and the tab. */
+const NOT_FILTERS = ['cursor', 'view'];
+
 /** The filters of a list, kept in the page's address: so "back" works, and links can be shared. */
 export function useFilters() {
   const router = useRouter();
@@ -21,7 +24,11 @@ export function useFilters() {
     /** A cursor only fits the filters it came with, so the list starts again. */
     set: (changes: Record<string, string | undefined>) =>
       router.push(hrefWith({ ...changes, cursor: undefined })),
-    clear: () => router.push(pathname),
-    isFiltered: [...params.keys()].some((name) => name !== 'cursor'),
+    /** Stays on the tab. */
+    clear: () => {
+      const view = params.get('view');
+      router.push(view ? `${pathname}?${new URLSearchParams({ view })}` : pathname);
+    },
+    isFiltered: [...params.keys()].some((name) => !NOT_FILTERS.includes(name)),
   };
 }

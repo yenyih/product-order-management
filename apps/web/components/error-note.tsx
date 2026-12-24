@@ -12,18 +12,24 @@ import { Button } from './button';
 export function ErrorNote({
   error,
   onReload,
+  atFields,
 }: {
   error: unknown;
+  /** Resolves to nothing if reading failed. */
   onReload?: () => Promise<unknown>;
+  /** Names of the fields that show their own part of the error. */
+  atFields?: readonly string[];
 }) {
   const [busy, setBusy] = useState(false);
-  const { text, lines } = errorText(error);
+  const [hasFailed, setHasFailed] = useState(false);
+  const { text, lines } = errorText(error, atFields);
   const status = error instanceof ApiError ? error.status : null;
   const mayBeOld =
     status !== null && (status === 0 || status === 404 || status === 409 || status >= 500);
   const reload = async () => {
     setBusy(true);
-    await onReload!();
+    setHasFailed(false);
+    setHasFailed((await onReload!()) === undefined);
     setBusy(false);
   };
   return (
@@ -31,11 +37,12 @@ export function ErrorNote({
       <p>{text}</p>
       {lines.length > 0 && (
         <ul className="mt-1 list-disc pl-5">
-          {lines.map((line) => (
-            <li key={line}>{line}</li>
+          {lines.map((line, index) => (
+            <li key={index}>{line}</li>
           ))}
         </ul>
       )}
+      {hasFailed && <p className="mt-1">Reloading did not work. Try again in a moment.</p>}
       {onReload && mayBeOld && (
         <div className="mt-2">
           <Button busy={busy} onClick={() => void reload()}>

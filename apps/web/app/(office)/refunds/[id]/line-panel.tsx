@@ -92,6 +92,7 @@ function CreditForm({ line }: { line: RefundLine }) {
       >
         <AmountField
           label="Provider credit (USD)"
+          name="amountUsd"
           hint={
             <>
               Claim it from the provider first.

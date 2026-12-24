@@ -24,7 +24,13 @@ describe('startOfDay', () => {
     expect(startOfDay('2026-12-31', 1)).toBe('2027-01-01T00:00:00+08:00');
   });
 
-  it.each([undefined, '', 'yesterday', '2026-13-01'])('is nothing for %s', (day) =>
+  it('stays within what the API takes on the first day', () => {
+    expect(startOfDay('2000-01-01')).toBe('2000-01-01T08:00:00+08:00');
+  });
+
+  const notDays = [undefined, '', 'yesterday', '2026-13-01'];
+  const unlikelyDays = ['1999-12-31', '0002-12-24', '20260-01-01'];
+  it.each([...notDays, ...unlikelyDays])('is nothing for %s', (day) =>
     expect(startOfDay(day)).toBeUndefined(),
   );
 });

@@ -97,24 +97,28 @@ function ApproveForm({
         return 'Approved. The buyer can’t see the QR code any more.';
       }}
     >
-      {lines.map((line) => (
+      {lines.map((line, index) => (
         <div key={line.id} role="group" aria-label={unitName(line)}>
           <p className="mb-2 font-medium wrap-anywhere">{unitName(line)}</p>
-          <div className="flex max-w-md flex-wrap items-end gap-2">
+          <div className="flex max-w-md flex-wrap items-start gap-2">
             <div className="min-w-48 flex-1">
               <AmountField
                 label="Refund to the buyer (MYR)"
+                name={`lines.${index}.buyerRefundMyr`}
                 required
                 value={amounts[line.id] ?? ''}
                 onChange={(amount) => onChange(line.id, amount)}
               />
             </div>
             {line.suggestedRefundMyr !== null && (
-              <Button onClick={() => onChange(line.id, line.suggestedRefundMyr!)}>
-                <span>
-                  All of it: <Money value={line.suggestedRefundMyr} currency="MYR" />
-                </span>
-              </Button>
+              // Level with the input, where there is room beside it.
+              <div className="sm:mt-6">
+                <Button onClick={() => onChange(line.id, line.suggestedRefundMyr!)}>
+                  <span>
+                    All of it: <Money value={line.suggestedRefundMyr} currency="MYR" />
+                  </span>
+                </Button>
+              </div>
             )}
           </div>
           <p className="mt-1 text-xs text-muted">
@@ -156,6 +160,7 @@ function RejectDialog({ refund }: { refund: Refund }) {
       <p>The buyer gets no money back, and keeps the eSIMs. This can’t be undone.</p>
       <TextField
         label="Reason"
+        name="reason"
         hint="For your colleagues. The buyer is not told by us."
         required
         maxLength={500}
@@ -186,6 +191,7 @@ function PaidForm({ refund }: { refund: Refund }) {
       <div className="max-w-md">
         <TextField
           label="Payment reference"
+          name="paymentReference"
           hint="From the bank or payment service, so that the payment can be found again."
           required
           maxLength={100}

@@ -2,12 +2,21 @@
 
 import Link from 'next/link';
 import { type Column, DataTable } from '@/components/data-table';
-import { SelectField, TextField } from '@/components/field';
+import { DateField } from '@/components/date-field';
+import { SelectField } from '@/components/field';
 import { FilterBar } from '@/components/filter-bar';
 import { PageHead } from '@/components/panel';
 import { Money, StatusBadge, Time } from '@/components/values';
 import type { Page } from '@/lib/api';
-import { ATTENTION, attentionTitle, channelName, CHANNELS, ORDER_STATUS } from '@/lib/codes';
+import {
+  ATTENTION,
+  attentionTitle,
+  channelName,
+  CHANNELS,
+  fieldErrors,
+  optionsOf,
+  ORDER_STATUS,
+} from '@/lib/codes';
 import { type OrderRow, ordersPath } from '@/lib/endpoints/orders';
 import { startOfDay } from '@/lib/format';
 import { useApi } from '@/lib/use-api';
@@ -62,6 +71,7 @@ export function OrderList() {
       cursor: get('cursor'),
     }),
   );
+  const wrong = fieldErrors(orders.error);
   return (
     <>
       <PageHead title="Orders" />
@@ -70,50 +80,39 @@ export function OrderList() {
           label: 'Full order number or email',
           value: search,
           onSearch: (text) => set({ search: text }),
+          error: wrong.get('buyerEmail') ?? wrong.get('orderNumber'),
         }}
       >
         <SelectField
           label="Channel"
           value={get('channel') ?? ''}
           onChange={(channel) => set({ channel })}
-          options={[['', 'All'], ...Object.entries(CHANNELS)]}
+          options={optionsOf(CHANNELS, 'All')}
         />
         <SelectField
           label="Status"
           value={get('status') ?? ''}
           onChange={(status) => set({ status })}
-          options={[
-            ['', 'All'],
-            ...Object.entries(ORDER_STATUS).map(([code, [text]]): [string, string] => [code, text]),
-          ]}
+          options={optionsOf(ORDER_STATUS, 'All')}
         />
         <div className="w-60">
           <SelectField
             label="What to do"
             value={get('attention') ?? ''}
             onChange={(attention) => set({ attention })}
-            options={[['', 'Anything'], ...Object.entries(ATTENTION)]}
+            options={optionsOf(ATTENTION, 'Anything')}
           />
         </div>
-        <div className="flex gap-3">
-          <TextField
-            label="From"
-            type="date"
-            value={get('from') ?? ''}
-            onChange={(from) => set({ from })}
-          />
-          <TextField
-            label="To"
-            type="date"
-            value={get('to') ?? ''}
-            onChange={(to) => set({ to })}
-          />
+        <div className="flex items-start gap-3">
+          <DateField label="From" value={get('from') ?? ''} onChange={(from) => set({ from })} />
+          <DateField label="To" value={get('to') ?? ''} onChange={(to) => set({ to })} />
         </div>
       </FilterBar>
       <DataTable
         title="Orders"
         columns={COLUMNS}
         page={orders}
+        atFields={['buyerEmail', 'orderNumber']}
         empty={
           isFiltered
             ? 'No order fits these filters. Order numbers and emails have to be complete.'

@@ -131,7 +131,8 @@ function PurchaseRow({ purchase }: { purchase: Purchase }) {
               : `so far, ${purchaseFailure(failureCode)}`),
           purchase.sendCount > 1 && `sent ${count(purchase.sendCount, 'time')}`,
           purchase.providerOrderNo && `provider’s order ${purchase.providerOrderNo}`,
-          costUsd && (
+          // Nothing was paid for a purchase that bought nothing.
+          costUsd && status !== 'FAILED' && status !== 'CANCELLED' && (
             <span key="cost">
               costs <Money value={costUsd} currency="USD" />
             </span>

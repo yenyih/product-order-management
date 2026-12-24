@@ -21,14 +21,13 @@ const NAME = `(?<![\\w-])(?:${SENSITIVE_NAMES.join('|')})`;
 /**
  * Secrets inside text. Each pattern's first group is kept; the rest of the match is hidden. All
  * run in linear time: a match can't start in the middle of a run that an earlier start has read.
+ * They apply in this order.
  */
 const SECRET_TEXT = [
   // An LPA activation code, plain or URL-encoded once or twice.
   /()LPA(?::|%(?:25)?3A)1(?:\$|%(?:25)?24)[^\s"'<>&\\]*/gi,
   // The token in the order page path. ":token" in a route listing is not one.
   /(order-page\/+)(?!:)[^\s"'<>&\\/?#]+/gi,
-  // An email address, "@" or "%40". "pino@10.4.0" in a stack path is not one.
-  /()(?<![\p{L}\p{N}_.+'%-])(?:[\p{L}\p{N}_.+'-]|%(?!40)[\da-f]{2})+(?:@|%40)(?!\d+\.\d)(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}/giu,
   // name: "value", "name":"value" and name="value", then the same in single quotes.
   new RegExp(`(${NAME}["']?\\s*[:=]\\s*")[^"\\\\]*(?:\\\\.[^"\\\\]*)*`, 'gi'),
   new RegExp(`(${NAME}["']?\\s*[:=]\\s*')[^'\\\\]*(?:\\\\.[^'\\\\]*)*`, 'gi'),
@@ -36,6 +35,9 @@ const SECRET_TEXT = [
   new RegExp(`(${NAME}=(?:(?:Bearer|Basic) )?)(?!(?:Bearer|Basic) )[^\\s&,;(){}\\[\\]"'<>\\\\]+`, 'gi'),
   // (name)=(value), as PostgreSQL quotes a row.
   new RegExp(`(\\(${NAME}\\)=\\()[^)]*`, 'gi'),
+  // An email address, "@" or "%40". "pino@10.4.0" in a stack path is not one.
+  // After the names: a password can hold what looks like an address, quote included.
+  /()(?<![\p{L}\p{N}_.+'%-])(?:[\p{L}\p{N}_.+'-]|%(?!40)[\da-f]{2})+(?:@|%40)(?!\d+\.\d)(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}/giu,
 ];
 
 const REDACTED = '[redacted]';

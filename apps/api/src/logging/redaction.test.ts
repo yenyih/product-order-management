@@ -255,6 +255,17 @@ describe('secrets in free text', () => {
     }
   });
 
+  it.each([
+    [`password: 'Abc@my.pw!123'`, `password: '[redacted]'`],
+    [`{ password: "Abc@my.pw!123" }`, `{ password: "[redacted]" }`],
+    [`password=Abc@my.pw!123&a=1`, `password=[redacted]&a=1`],
+    [`Key (password)=(Abc@my.pw!123)`, `Key (password)=([redacted])`],
+    [`token: 'LPA:1$a$b{c}'`, `token: '[redacted]'`],
+    [`token=LPA:1$a$b{c}`, `token=[redacted]`],
+  ])('hides all of a secret that looks like something else: %s', (text, masked) => {
+    expect(maskText(text)).toBe(masked);
+  });
+
   it('hides a whole Authorization value in a query', () => {
     expect(write('authorization=Bearer hide-me')).not.toContain('hide-me');
   });

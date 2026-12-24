@@ -38,9 +38,9 @@ const SUMS = [
 const FIGURES = ['orders', ...SUMS] as const;
 /** Each figure for all rows, and again for those of one state. */
 const PARTS = [
-  { prefix: '', only: Prisma.empty },
-  { prefix: 'estimated', only: Prisma.sql`FILTER (WHERE state = 'ESTIMATED')` },
-  { prefix: 'final', only: Prisma.sql`FILTER (WHERE state = 'FINAL')` },
+  { prefix: '', only: Prisma.sql`true` },
+  { prefix: 'estimated', only: Prisma.sql`state = 'ESTIMATED'` },
+  { prefix: 'final', only: Prisma.sql`state = 'FINAL'` },
 ];
 
 type Figure = (typeof FIGURES)[number];
@@ -66,12 +66,16 @@ export const BEST_SELLER_COLUMNS = [
   'estimatedProfitMyr',
 ] as const;
 
-/** An order counts once in each group that it is in, and once in the totals. */
+/**
+ * An order counts once in each group in which units of it were sold, and once in the totals. The
+ * others still count in the sums: a cancelled order can have cost us money.
+ */
 const PROFIT_AGGREGATES = Prisma.join(
   PARTS.flatMap(({ prefix, only }) => [
-    Prisma.sql`count(DISTINCT "orderId") ${only} AS ${Prisma.raw(`"${nameOf(prefix, 'orders')}"`)}`,
+    Prisma.sql`count(DISTINCT "orderId") FILTER (WHERE ${only} AND "unitsSold" > 0)
+      AS ${Prisma.raw(`"${nameOf(prefix, 'orders')}"`)}`,
     ...SUMS.map(
-      (figure) => Prisma.sql`sum(${Prisma.raw(`"${figure}"`)}) ${only}
+      (figure) => Prisma.sql`sum(${Prisma.raw(`"${figure}"`)}) FILTER (WHERE ${only})
         AS ${Prisma.raw(`"${nameOf(prefix, figure)}"`)}`,
     ),
   ]),

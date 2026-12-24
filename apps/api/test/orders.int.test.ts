@@ -1003,6 +1003,8 @@ describe('an order that changes before it is bought', () => {
         channel: 'SHOPEE',
         earnedMyr: '40',
         profitMyr: '40',
+        unitsSold: 2,
+        unitsRefunded: 0,
         ...zero,
       },
     });

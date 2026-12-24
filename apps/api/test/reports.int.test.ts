@@ -313,7 +313,85 @@ describe('the profit report', () => {
   });
 });
 
+describe('the order counts of the profit report', () => {
+  const cancel = async (order: Awaited<ReturnType<typeof sell>>, itemId?: string) => {
+    const cancelledAt = new Date();
+    if (itemId) await db.orderItem.update({ where: { id: itemId }, data: { cancelledAt } });
+    else await db.order.update({ where: { id: order.id }, data: { cancelledAt } });
+    await recompute(order);
+  };
+  const counts = ({ orders, estimatedOrders, finalOrders }: Record<string, number>) => [
+    orders,
+    estimatedOrders,
+    finalOrders,
+  ];
+
+  it('leave out a cancelled order without money', async () => {
+    await sell();
+    await cancel(await sell({ channel: 'SHOPEE' }));
+    const { rows, totals } = await read('profit', { groupBy: 'channel' });
+    expect(counts(totals)).toEqual([1, 0, 1]);
+    expect(rows.map(counts)).toEqual([
+      [1, 0, 1],
+      [0, 0, 0],
+    ]);
+  });
+
+  it('leave out a cancelled order that was settled at -0.50, whose profit stays', async () => {
+    const order = await sell({ channel: 'SHOPEE' });
+    await db.esimPurchase.deleteMany({ where: { unitId: { in: order.units.map(({ id }) => id) } } });
+    await cancel(order);
+    // As a settlement that charged us for the cancellation leaves it.
+    await db.orderItemFinance.updateMany({
+      where: { orderId: order.id },
+      data: { state: 'FINAL', earnedMyr: '-0.50', costMyr: '0', profitMyr: '-0.50' },
+    });
+    const { totals } = await read('profit');
+    expect(counts(totals)).toEqual([0, 0, 0]);
+    expect(totals).toMatchObject({
+      unitsSold: 0,
+      earnedMyr: '-0.50',
+      profitMyr: '-0.50',
+      finalProfitMyr: '-0.50',
+    });
+  });
+
+  it('count an order only where something of it was sold', async () => {
+    const order = await sell();
+    await addItem(order, japan.id);
+    const { id } = await db.orderItem.findFirstOrThrow({
+      where: { orderId: order.id, productId: japan.id },
+    });
+    await cancel(order, id);
+    const { rows, totals } = await read('profit', { groupBy: 'destination' });
+    expect(rows.map((row: { name: string; orders: number }) => [row.name, row.orders])).toEqual([
+      ['China', 1],
+      ['Japan', 0],
+    ]);
+    expect(totals.orders).toBe(1);
+  });
+
+  it('add up: estimated and final are all', async () => {
+    await sell();
+    await sell({ channel: 'SHOPEE' });
+    await cancel(await sell());
+    await cancel(await sell({ channel: 'SHOPEE' }));
+    const { totals } = await read('profit');
+    expect(counts(totals)).toEqual([2, 1, 1]);
+  });
+});
+
 describe('the refund rate report', () => {
+  it('filters by channel and destination', async () => {
+    await refund(await sell({ quantity: 2 }));
+    await sell({ channel: 'SHOPEE', quantity: 3 });
+    await sell({ productId: japan.id, quantity: 4 });
+    const units = async (query: object) => (await read('refund-rate', query)).totals.unitsSold;
+    expect(await units({ channel: 'SHOPEE' })).toBe(3);
+    expect(await units({ destination: japan.destinationId })).toBe(4);
+    expect(await units({ channel: 'WEBSITE', destination: china.destinationId })).toBe(2);
+  });
+
   it('is 25.00 for 1 of 4 units', async () => {
     await refund(await sell({ quantity: 4 }));
     const row = { unitsSold: 4, unitsRefunded: 1, refundRate: '25.00', buyerRefundMyr: '17.28' };
@@ -388,6 +466,18 @@ describe('the best sellers report', () => {
     expect(first.totals).toEqual(byProfit.totals);
   });
 
+  it('filters by channel and destination', async () => {
+    await sell({ quantity: 2 });
+    await sell({ channel: 'SHOPEE', quantity: 3 });
+    await sell({ productId: japan.id, quantity: 4 });
+    const found = async (query: object) => {
+      const { rows, totals } = await read('best-sellers', query);
+      return [codes(rows), totals.unitsSold];
+    };
+    expect(await found({ channel: 'SHOPEE' })).toEqual([[china.productCode], 3]);
+    expect(await found({ destination: japan.destinationId })).toEqual([[japan.productCode], 4]);
+  });
+
   it('breaks a tie by product code', async () => {
     await sell({ productId: japan.id });
     await sell();
@@ -446,6 +536,15 @@ describe('what the reports take', () => {
     expect([tooLong.status, tooLong.body.code]).toEqual([400, 'INVALID_INPUT']);
     expect((await get(report, { from: DAY, to: '2026-03-09' })).status).toBe(400);
   });
+
+  it.each(['2026-02-30', '2026-3-1', '1999-01-01', 'yesterday'])(
+    'says only that %s is not a date, not that the period is too long',
+    async (from) => {
+      const { body } = await get('profit', { from });
+      expect(body.details.map(({ path }: { path: string }) => path)).toContain('from');
+      expect(body.details.map(({ path }: { path: string }) => path)).not.toContain('to');
+    },
+  );
 
   it.each([
     { from: undefined },

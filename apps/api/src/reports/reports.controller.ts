@@ -34,6 +34,8 @@ const reportQuery = <S extends z.ZodRawShape>(own: S) =>
     .strictObject({ ...filters, ...own })
     .superRefine((input, context) => {
       const { from, to } = input as { from: string; to: string };
+      // Runs for invalid dates too, which have an error already.
+      if (![from, to].every((date) => day.safeParse(date).success)) return;
       const days = dayCount(from, to);
       if (days >= 1 && days <= MAX_DAYS) return;
       const message = days < 1 ? 'Is before from' : `The period has more than ${MAX_DAYS} days`;

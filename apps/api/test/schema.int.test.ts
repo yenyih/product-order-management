@@ -291,9 +291,10 @@ describe('rows that belong together', () => {
     const other = await createOrder(db);
     const insert = (itemId: string, profit: string) => db.$executeRaw`
       INSERT INTO "OrderItemFinance" ("orderItemId", "orderId", "orderDate", channel,
-        "earnedMyr", "costMyr", "providerCreditMyr", "buyerRefundMyr", "profitMyr")
+        "earnedMyr", "costMyr", "providerCreditMyr", "buyerRefundMyr", "profitMyr",
+        "unitsSold", "unitsRefunded")
       VALUES (${itemId}::uuid, ${order.id}::uuid, '2026-01-01', 'SHOPEE',
-        0, 11.52, 4.00, 17.28, ${profit}::numeric)`;
+        0, 11.52, 4.00, 17.28, ${profit}::numeric, 1, 0)`;
 
     await expect(insert(other.item.id, '-7.52')).rejects.toThrow(
       '"OrderItemFinance_orderItemId_orderId_fkey"',
@@ -302,6 +303,21 @@ describe('rows that belong together', () => {
       '"OrderItemFinance_profitMyr_check"',
     );
     await expect(insert(order.item.id, '-7.52')).resolves.toBe(1);
+  });
+});
+
+describe('the unit counts of a profit row', () => {
+  it.each(['unitsSold', 'unitsRefunded'])('%s must be given', async (missing) => {
+    const order = await createOrder(db);
+    const given = missing === 'unitsSold' ? 'unitsRefunded' : 'unitsSold';
+    const insert = db.$executeRawUnsafe(
+      `INSERT INTO "OrderItemFinance" ("orderItemId", "orderId", "orderDate", channel,
+         "earnedMyr", "costMyr", "providerCreditMyr", "buyerRefundMyr", "profitMyr", "${given}")
+       VALUES ($1::uuid, $2::uuid, '2026-01-01', 'SHOPEE', 0, 0, 0, 0, 0, 1)`,
+      order.item.id,
+      order.id,
+    );
+    await expect(insert).rejects.toThrow(/null/i);
   });
 });
 

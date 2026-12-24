@@ -684,9 +684,9 @@ model OrderItemFinance {
   /// added in the migration.
   openReasons       String[]     @default([])
   /// The item's units, without those cancelled that no refund line covers.
-  unitsSold         Int          @default(0)
+  unitsSold         Int
   /// Those with a line in a refund that is APPROVED, BUYER_REFUNDED or CLOSED.
-  unitsRefunded     Int          @default(0)
+  unitsRefunded     Int
   computedAt        DateTime     @default(now()) @db.Timestamptz(3)
   createdAt         DateTime     @default(now()) @db.Timestamptz(3)
   updatedAt         DateTime     @default(now()) @updatedAt @db.Timestamptz(3)

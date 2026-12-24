@@ -116,7 +116,8 @@ if (import.meta.main) {
     secret: env('PROVIDER_SECRET'),
     webhookUrl: process.env.PROVIDER_WEBHOOK_URL,
     webhookDelayMs: Number(process.env.MOCK_WEBHOOK_DELAY_MS ?? '500'),
-    port: Number(process.env.PORT ?? '4000'),
+    // Not PORT: under `pnpm dev` the root .env sets that for the API.
+    port: Number(process.env.MOCKS_PORT ?? '4000'),
     host: '0.0.0.0',
     ...(process.env.MOCK_CATALOGUE_FILE && {
       products: await catalogueRows(process.env.MOCK_CATALOGUE_FILE),

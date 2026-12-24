@@ -20,6 +20,8 @@ const BEHAVIOURS = [
   ...WEBHOOK_BEHAVIOURS,
 ];
 const FAIL = /^fail:\d{4}$/;
+/** For `create`: the order is accepted, and its webhook reports this code. */
+const ISSUE_FAIL = /^issue_fail:(?!0000)\d{4}$/;
 
 export interface Scenario {
   target: string;
@@ -34,10 +36,11 @@ export class Scenarios {
   /** Returns what is wrong with the scenario, if anything. */
   add({ target, behaviour, count = 1 }: Scenario): string | undefined {
     if (!TARGETS.includes(target)) return `target must be one of ${TARGETS.join(', ')}`;
-    if (!BEHAVIOURS.includes(behaviour) && !FAIL.test(behaviour)) {
-      return `behaviour must be one of ${BEHAVIOURS.join(', ')}, fail:<code>`;
+    const issueFail = ISSUE_FAIL.test(behaviour);
+    if (!BEHAVIOURS.includes(behaviour) && !FAIL.test(behaviour) && !issueFail) {
+      return `behaviour must be one of ${BEHAVIOURS.join(', ')}, fail:<code>, issue_fail:<code>`;
     }
-    if (WEBHOOK_BEHAVIOURS.includes(behaviour) && target !== 'create') {
+    if ((WEBHOOK_BEHAVIOURS.includes(behaviour) || issueFail) && target !== 'create') {
       return `${behaviour} only fits the target create`;
     }
     if (!Number.isInteger(count) || count < 1) return 'count must be a whole number from 1';

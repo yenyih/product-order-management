@@ -16,6 +16,7 @@ const DAY_PASS = 'A-0136-ES-AU-ab2-D-13D/60D-1GB';
 interface Event {
   sign: string;
   code: string;
+  timestamp: string;
   data: {
     eventType: number;
     idempotencyKey?: string;
@@ -30,6 +31,8 @@ let receiver: Server;
 let received: Event[];
 /** Replies the receiver gives before it starts to accept. */
 let replies: string[];
+/** Runs as each event arrives, before the receiver replies. */
+let onEvent: () => unknown;
 
 async function start(options: Partial<MockOptions> = {}) {
   await mocks?.close();
@@ -80,10 +83,12 @@ async function issued(key: string, productCode = K7) {
 beforeEach(async () => {
   received = [];
   replies = [];
+  onEvent = () => {};
   receiver = createServer(async (request, response) => {
     let body = '';
     for await (const chunk of request) body += chunk;
     received.push(JSON.parse(body) as Event);
+    await onEvent();
     response.end(replies.shift() ?? SUCCESS);
   }).listen(0, '127.0.0.1');
   await once(receiver, 'listening');
@@ -91,6 +96,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await mocks.close();
   receiver.closeAllConnections();
   receiver.close();
@@ -131,6 +137,8 @@ describe('orders', () => {
     expect(first).toMatchObject({ code: '0000', msg: 'success', subCode: '' });
     expect(again.data).toEqual(first.data);
     expect(await create('a', DAY_PASS)).toMatchObject({ code: '1003' });
+    const renamed = { productCode: K7, channelOrderNo: 'SHP-other', idempotencyKey: 'a' };
+    expect(await api('order/create', renamed)).toMatchObject({ code: '1003' });
     expect((await api('order/orders', { channelOrderNo: 'SHP-a' })).data.list).toHaveLength(1);
   });
 
@@ -194,13 +202,77 @@ describe('webhooks', () => {
     await issued('a');
     await sleep(60);
     expect(received).toHaveLength(count);
-    if (count === 2) expect(received[1]).toEqual(received[0]);
+    if (count === 2) expect(received[1]!.data).toEqual(received[0]!.data);
   });
 
   it('with webhook_before_response, delivers before it replies', async () => {
     await control('_scenario', { target: 'create', behaviour: 'webhook_before_response' });
     await create('a');
     expect(received).toHaveLength(1);
+  });
+
+  /** Moves the clock on after each event, so two pushes can't share a timestamp. */
+  const tickOnEvent = () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    onEvent = () => vi.setSystemTime(Date.now() + 2000);
+  };
+  const expectFreshlySigned = (events: Event[]) => {
+    expect(new Set(events.map((event) => event.timestamp)).size).toBe(events.length);
+    expect(new Set(events.map((event) => event.sign)).size).toBe(events.length);
+    expect(events.every((event) => verifyProvider(event, SECRET))).toBe(true);
+    events.forEach((event) => expect(event.data).toEqual(events[0]!.data));
+  };
+
+  it('stamps and signs every retry and repeat anew', async () => {
+    tickOnEvent();
+    replies = ['no'];
+    await control('_scenario', { target: 'create', behaviour: 'duplicate_webhook' });
+    const { orderNo } = await issued('a');
+    await eventsSoon(3);
+    expectFreshlySigned(received);
+
+    received = [];
+    replies = ['no', 'no'];
+    await control('_orders/status', { orderNo, status: 'installed' });
+    await eventsSoon(3);
+    expectFreshlySigned(received);
+  });
+
+  it('drops the second push of a duplicate when reset during the first', async () => {
+    onEvent = () => (received.length === 1 ? control('_reset') : undefined);
+    await control('_scenario', { target: 'create', behaviour: 'duplicate_webhook' });
+    await create('a');
+    await eventsSoon(1);
+    await sleep(80);
+    expect(received).toHaveLength(1);
+  });
+
+  it.each(['5044', '4010'])('with issue_fail:%s accepts the order, then reports it', async (code) => {
+    await control('_scenario', { target: 'create', behaviour: `issue_fail:${code}` });
+    const created = await create('a');
+    expect(created).toMatchObject({ code: '0000' });
+    await eventsSoon(1);
+    const [event] = received;
+    expect(verifyProvider(event!, SECRET)).toBe(true);
+    expect(event).toMatchObject({
+      code,
+      data: {
+        eventType: 1,
+        idempotencyKey: 'a',
+        orderInfo: { orderNo: created.data.orderNo, channelOrderNo: 'SHP-a' },
+      },
+    });
+    expect(event!.data.orderInfo).not.toHaveProperty('iccid');
+    expect(event!.data.orderInfo).not.toHaveProperty('qrCode');
+
+    const found = await findOrder('SHP-a');
+    expect(found).toMatchObject({ orderNo: created.data.orderNo, profileStatus: 'failed' });
+    expect(found).not.toHaveProperty('qrCode');
+    expect(found).not.toHaveProperty('cardInfo');
+    const { orderNo } = created.data;
+    expect((await control('_orders/status', { orderNo, status: 'installed' })).status).toBe(400);
+    // Nothing was sold, so nothing is charged.
+    expect((await api('account/balance')).data.accountList[0].balance).toBe('100000.00');
   });
 
   it('sends nothing more after a reset', async () => {
@@ -342,6 +414,8 @@ describe('scenarios', () => {
     { target: 'nothing', behaviour: 'success' },
     { target: 'create', behaviour: 'explode' },
     { target: 'usage', behaviour: 'no_webhook' },
+    { target: 'usage', behaviour: 'issue_fail:5044' },
+    { target: 'create', behaviour: 'issue_fail:0000' },
     { target: 'create', behaviour: 'success', count: 0 },
   ])('refuses %o', async (body) => {
     expect((await set(body)).status).toBe(400);

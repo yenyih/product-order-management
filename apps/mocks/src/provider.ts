@@ -60,6 +60,11 @@ export interface Reply {
   data: unknown;
 }
 
+interface WebhookEvent {
+  code: string;
+  data: object;
+}
+
 export type StatusChange = 'installed' | 'activated' | 'used_up';
 
 const SUCCESS_BODY = '{"code":"0000","msg":"success"}';
@@ -217,7 +222,7 @@ export class ProviderMock {
     const sold = this.orders.get(idempotencyKey);
     if (sold) {
       // The same key may only repeat the same request.
-      return sold.product.productCode === productCode
+      return sold.product.productCode === productCode && sold.channelOrderNo === channelOrderNo
         ? ok({ orderNo: sold.orderNo })
         : error('1003');
     }
@@ -251,6 +256,9 @@ export class ProviderMock {
 
   /** Gives the order its eSIM, and tells the client. Resolves after the first push. */
   private async issue(order: Order, behaviour: string): Promise<void> {
+    if (behaviour.startsWith('issue_fail:')) {
+      return this.failIssue(order, behaviour.slice('issue_fail:'.length));
+    }
     const number = order.orderNo.slice(-6);
     order.iccid = `8999${this.instance}${number}`;
     order.imsi = `99999${this.instance.slice(0, 4)}${number}`;
@@ -260,27 +268,33 @@ export class ProviderMock {
     if (behaviour === 'no_webhook') return;
 
     const { orderNo, channelOrderNo, iccid, qrCode, imsi, latestActivationTime } = order;
-    const event = this.signed({
-      eventType: 1,
-      businessType: 'ESIM',
-      idempotencyKey: order.idempotencyKey,
-      orderInfo: {
-        orderNo,
-        channelOrderNo,
-        iccid,
-        qrCode,
-        imsi,
-        msisdn: `99${number}`,
-        latestActivationTime,
-        createdTime: order.createdTime,
-        orderType: orderType(order.product),
-      },
+    const data = createdEvent(order, {
+      orderNo,
+      channelOrderNo,
+      iccid,
+      qrCode,
+      imsi,
+      msisdn: `99${number}`,
+      latestActivationTime,
     });
-    const pushes = behaviour === 'duplicate_webhook' ? 2 : 1;
+    await this.pushCreated(data, '0000', behaviour === 'duplicate_webhook' ? 2 : 1);
+  }
+
+  /** The provider couldn't issue the eSIM: nothing is sold, so nothing is charged. */
+  private async failIssue(order: Order, code: string): Promise<void> {
+    order.profileStatus = 'failed';
+    this.balance = this.balance.plus(fromWireNumber(order.product.netPrice));
+    const { orderNo, channelOrderNo } = order;
+    await this.pushCreated(createdEvent(order, { orderNo, channelOrderNo }), code, 1);
+  }
+
+  private async pushCreated(data: object, code: string, times: 1 | 2): Promise<void> {
+    // Taken once, so a reset during the first push also stops the second.
+    const { signal } = this.running;
     const deadline = Date.now() + CREATE_RETRY_FOR_MS;
     const retry = () => (Date.now() < deadline ? this.options.webhookRetryMs : undefined);
-    await this.push(event, retry);
-    if (pushes === 2) await this.push(event, retry);
+    await this.push({ code, data }, retry, signal);
+    if (times === 2) await this.push({ code, data }, retry, signal);
   }
 
   private apply(order: Order, status: StatusChange): void {
@@ -328,26 +342,31 @@ export class ProviderMock {
   }
 
   private sendStatusEvent(eventType: 4 | 5, change: object): void {
-    const event = this.signed({ eventType, businessType: 'ESIM', data: [change] });
+    const event = { code: '0000', data: { eventType, businessType: 'ESIM', data: [change] } };
     const delays = [...this.options.eventRetryDelaysMs];
-    void this.push(event, () => delays.shift());
+    void this.push(event, () => delays.shift(), this.running.signal);
   }
 
-  private signed(data: object): string {
-    const body = { code: '0000', msg: 'success', timestamp: utc(), data };
+  private signed({ code, data }: WebhookEvent): string {
+    const msg = code === '0000' ? 'success' : 'mock error';
+    const body = { code, msg, timestamp: utc(), data };
     return JSON.stringify({ ...body, sign: signProvider(body, this.options.secret) });
   }
 
   /** Pushes until the exact success body comes back, or `nextDelay` gives up. */
-  private async push(event: string, nextDelay: () => number | undefined): Promise<void> {
+  private async push(
+    event: WebhookEvent,
+    nextDelay: () => number | undefined,
+    signal: AbortSignal,
+  ): Promise<void> {
     const { webhookUrl } = this.options;
-    const { signal } = this.running;
-    if (!webhookUrl) return;
+    if (!webhookUrl || signal.aborted) return;
     try {
       const response = await fetch(webhookUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json;charset=UTF-8' },
-        body: event,
+        // Stamped and signed for this push, as repeats and retries differ in both.
+        body: this.signed(event),
         signal: AbortSignal.any([signal, AbortSignal.timeout(WEBHOOK_TIMEOUT_MS)]),
       });
       const text = await response.text();
@@ -356,7 +375,7 @@ export class ProviderMock {
       // Not reachable or too slow: retried like any other failure.
     }
     const delay = signal.aborted ? undefined : nextDelay();
-    if (delay !== undefined) this.later(delay, () => this.push(event, nextDelay));
+    if (delay !== undefined) this.later(delay, () => this.push(event, nextDelay, signal));
   }
 
   private later(ms: number, run: () => Promise<void>): void {
@@ -446,6 +465,14 @@ export class ProviderMock {
     });
   }
 }
+
+/** The data of an order created event (provider-api.md 7.2). */
+const createdEvent = (order: Order, orderInfo: object) => ({
+  eventType: 1,
+  businessType: 'ESIM',
+  idempotencyKey: order.idempotencyKey,
+  orderInfo: { ...orderInfo, createdTime: order.createdTime, orderType: orderType(order.product) },
+});
 
 /** Only data plans have a total for the whole period. */
 const totalMb = ({ productType, dataTotal }: CatalogueRow) =>

@@ -4,7 +4,11 @@ export type CreateResult =
   | { kind: 'ACCEPTED'; providerOrderNo: string }
   /** The outcome is unknown: send the same idempotencyKey again. */
   | { kind: 'RETRY'; reason: string }
-  /** The provider clearly refused, so a new purchase with a new key is safe. */
+  /**
+   * The provider refused this request. A new purchase with a new key is safe, except after a
+   * resend that followed an unknown outcome: look the order up first, as an earlier try may have
+   * bought it.
+   */
   | { kind: 'FAILED'; code: string };
 
 /** An order as the provider holds it. Its eSIM fields are missing until it has been issued. */

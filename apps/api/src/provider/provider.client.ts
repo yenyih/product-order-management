@@ -34,7 +34,10 @@ const SUCCESS = '0000';
 /** The wrapper around every business error: the subCode says which one. */
 const BUSINESS_ERROR = '5000';
 const TOKEN_REFUSED = ['2003', '2004'];
-/** The only answers to order/create that prove nothing was bought. */
+/**
+ * The only answers by which order/create refuses to sell: this request bought nothing. On a resend
+ * after an unknown outcome an earlier try may have, so the caller must look the order up first.
+ */
 const REFUSED_SUBCODES = ['4001', '4009', '4010', '4013', '5013'];
 const PAGE_SIZE = 100;
 
@@ -129,7 +132,10 @@ export class ProviderClient {
     };
   }
 
-  /** Throws unless it got every page, so part of a list never passes for the whole catalogue. */
+  /**
+   * Throws when a page fails or the pages don't add up to `total`. A change between pages that
+   * leaves `total` the same can go unseen, unless it puts a product on two pages.
+   */
   async listProducts(): Promise<ProviderProductList> {
     const rows = await this.productRows(1, [], new Set());
     return splitCatalogue({ data: { list: rows } });
@@ -263,11 +269,13 @@ export class ProviderClient {
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(this.config.timeoutMs),
       });
-      if (!response.ok) {
-        await response.body?.cancel();
+      // Outside 2xx the body only counts when it refuses the token: nothing else in it is trusted.
+      const json: unknown = await response.json().catch((error: unknown) => {
+        if (response.ok) throw error;
+      });
+      if (!response.ok && !(isObject(json) && TOKEN_REFUSED.includes(asCode(json.code)))) {
         throw new ProviderError(method, `HTTP ${response.status}`);
       }
-      const json: unknown = await response.json();
       if (!isObject(json) || !asCode(json.code)) {
         throw new ProviderError(method, 'unreadable response');
       }

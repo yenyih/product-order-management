@@ -163,6 +163,26 @@ describe('with a stub provider', () => {
     expect(stub.calls[3]!.authorization).toBe('Bearer token-2');
   });
 
+  it.each([
+    [401, '2003'],
+    [500, '2004'],
+  ])('on HTTP %i with %s gets a new token and resends once', async (status, code) => {
+    stub.reply(({ authorization }) =>
+      authorization === 'Bearer token-1'
+        ? { status, body: refused(code) }
+        : { body: ok({ orderNo: 'PV1' }) },
+    );
+    expect(await create()).toEqual({ kind: 'ACCEPTED', providerOrderNo: 'PV1' });
+    expect(stub.calls).toHaveLength(4);
+    expect(stub.calls[3]!.body).toEqual(stub.calls[1]!.body);
+  });
+
+  it('retries when a non-2xx reply refuses the new token too', async () => {
+    stub.reply(() => ({ status: 401, body: refused('2003') }));
+    expect(await create()).toEqual({ kind: 'RETRY', reason: 'code 2003' });
+    expect(stub.calls).toHaveLength(4);
+  });
+
   it('retries when the new token is refused too', async () => {
     stub.reply(() => ({ body: refused('2003') }));
     expect(await create()).toEqual({ kind: 'RETRY', reason: 'code 2003' });
@@ -348,11 +368,17 @@ describe('with the provider mock', () => {
     await mock.scenario('create', 'fail:4010');
     await client.createOrder(order('b'));
     const { accessTokenEncrypted } = await storedToken();
+    // Reads back the token the mock issued, without asking for another.
+    const accessToken = await new TokenStore(db).accessToken(() =>
+      Promise.reject(new Error('the stored token should do')),
+    );
+    expect(accessToken).toMatch(/^[0-9a-f]{32}$/);
 
     expect(lines).toContainEqual(expect.stringMatching(/^order\/create code 0000 \d+ ms$/));
     expect(lines).toContainEqual(expect.stringMatching(/^order\/create code 5000 subCode 4010 \d+ ms$/));
     expect(lines.every((line) => /^[\w/]+ [\w ]+ \d+ ms$/.test(line))).toBe(true);
-    for (const secret of [process.env.PROVIDER_SECRET!, found.qrCode!, accessTokenEncrypted]) {
+    const secrets = [process.env.PROVIDER_SECRET!, found.qrCode!, accessToken, accessTokenEncrypted];
+    for (const secret of secrets) {
       expect(lines.join('\n')).not.toContain(secret);
     }
   });

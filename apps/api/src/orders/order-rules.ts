@@ -25,7 +25,15 @@ export const ORDER_STATE = {
       status: true,
       lines: {
         where: { active: true },
-        select: { refundId: true, unitId: true, appliedAt: true, creditStatus: true },
+        select: {
+          refundId: true,
+          unitId: true,
+          appliedAt: true,
+          creditStatus: true,
+          terminationResult: true,
+          terminationError: true,
+          terminationDueAt: true,
+        },
       },
     },
   },
@@ -204,6 +212,7 @@ export function canAcknowledge(order: OrderState, code: AttentionReason): boolea
         order.cancelledAt !== null || (neverBought(order).length === 0 && !hasUnknownItem(order))
       );
     case 'REFUND_CONFLICT':
+    case 'ACTIVATED_AFTER_REFUND':
       return true;
     case 'CANCELLED_AFTER_PURCHASE':
     case 'REFUND_NEEDS_UNIT':

@@ -495,6 +495,7 @@ describe('indexes', () => {
         "Order_status_orderedAt_id_idx (status, "orderedAt", id) (status <> 'DELIVERED'::"OrderStatus")",
         "OutboxEvent_createdAt_unpublished_idx ("createdAt") ("publishedAt" IS NULL)",
         "RefundLine_id_credit_pending_idx (id) ("creditStatus" = 'PENDING'::"CreditStatus")",
+        "RefundLine_refundId_termination_due_idx ("refundId") ("terminationDueAt" IS NOT NULL)",
         "RefundLine_refundId_usage_due_idx ("refundId") ("usageDueAt" IS NOT NULL)",
         "RefundLine_unitId_active_key ("unitId") active",
         "Refund_requestedAt_id_open_idx ("requestedAt", id) (status = ANY (ARRAY['REQUESTED'::"RefundStatus", 'APPROVED'::"RefundStatus", 'BUYER_REFUNDED'::"RefundStatus"]))",

@@ -4,11 +4,11 @@ import { tryLater } from '../channels/try-later.js';
 import { Clock, ClockModule } from '../clock.js';
 import { PrismaService } from '../db/prisma.service.js';
 import { Prisma } from '../generated/prisma/client.js';
-import { OutboxHandlers } from '../outbox/handlers.js';
+import { OutboxHandlers, RetryLater } from '../outbox/handlers.js';
 import { hasNewerEvent } from '../outbox/newer-event.js';
 import { OutboxModule } from '../outbox/outbox.module.js';
 import { Sweeper } from '../outbox/sweeper.js';
-import { RefundChecks, RefundChecksModule } from './refund-checks.service.js';
+import { RefundChecks, RefundChecksModule, type Unanswered } from './refund-checks.service.js';
 
 /** The sweep leaves a refund alone for this long after its last event. */
 const SWEEP_AFTER_MS = 10 * 60_000;
@@ -39,26 +39,44 @@ export class RefundHandler implements OnModuleInit {
 
   /** Throws what makes the job wait or fail, unless another job goes on in its place. */
   private async handle(refundId: string, eventId: string): Promise<void> {
-    const unanswered = await this.checks.checkDueUsage(refundId);
-    if (!unanswered) return;
-    const { error, since } = unanswered;
+    // First, as it says what the refund was decided on.
+    const usage = await this.checks.checkDueUsage(refundId);
+    const termination = await this.checks.terminateDue(refundId);
+    const failures = await Promise.all([usage, termination].map((left) => this.failure(refundId, left)));
+    const later = failures.find((failure) => failure instanceof RetryLater);
+    const failure = later ?? failures.find((each) => each !== null);
+    if (!failure) return;
+    if (later && (await hasNewerEvent(this.db, 'refund.changed', refundId, eventId))) return;
+    throw failure;
+  }
+
+  /** What to throw for an open question. It is given up after 24 hours. */
+  private async failure(
+    refundId: string,
+    left: Unanswered | null,
+  ): Promise<RetryLater | UnrecoverableError | null> {
+    if (!left) return null;
+    const { question, error, since } = left;
     const now = await this.clock.now(this.db);
     const failure = tryLater(error, now.getTime() - since.getTime());
     if (failure instanceof UnrecoverableError) {
-      await this.checks.stopChecking(refundId);
-      this.logger.error(`Refund ${refundId}: the use of its eSIMs stays unknown: ${error.message}`);
-      throw failure;
+      await this.checks.giveUp(refundId, question);
+      this.logger.error(`Refund ${refundId}: gave up on the ${question}: ${error.message}`);
+    } else {
+      this.logger.warn(`Refund ${refundId}: the ${question} has to wait: ${error.message}`);
     }
-    this.logger.warn(`Refund ${refundId} has to wait: ${error.message}`);
-    if (await hasNewerEvent(this.db, 'refund.changed', refundId, eventId)) return;
-    throw failure;
+    return failure;
   }
 }
 
 /** Refunds with something left to ask, without an event since then. */
 const unfinishedRefunds = (lastEventBefore: Date) => Prisma.sql`
   SELECT open.id::text AS "entityId"
-  FROM (SELECT DISTINCT "refundId" AS id FROM "RefundLine" WHERE "usageDueAt" IS NOT NULL) open
+  FROM (
+    SELECT "refundId" AS id FROM "RefundLine" WHERE "usageDueAt" IS NOT NULL
+    UNION
+    SELECT "refundId" FROM "RefundLine" WHERE "terminationDueAt" IS NOT NULL
+  ) open
   WHERE NOT EXISTS (
     SELECT 1 FROM "OutboxEvent" recent
     WHERE recent."entityId" = open.id::text AND recent.type = 'refund.changed'

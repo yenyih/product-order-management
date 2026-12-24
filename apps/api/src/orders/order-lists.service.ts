@@ -5,6 +5,7 @@ import { PrismaService } from '../db/prisma.service.js';
 import { type OrderStatus, Prisma, type Role } from '../generated/prisma/client.js';
 import { ApiError } from '../http/api-error.js';
 import { encodeCursor, type Page, pageOf, type TimeCursor } from '../http/paging.js';
+import { terminationOf } from '../refunds/refund-rules.js';
 import { attentionOf } from './attention.js';
 import {
   hasRefund,
@@ -113,6 +114,12 @@ const detailSelect = (withCosts: boolean) =>
     },
   }) satisfies Prisma.OrderSelect;
 
+const refundView = (line: ReturnType<typeof refundLineOf>) => ({
+  refundId: line?.refundId ?? null,
+  /** Whether its eSIM could be ended at the provider. */
+  termination: line ? terminationOf(line) : null,
+});
+
 /** What staff see of orders. */
 @Injectable()
 export class OrderLists {
@@ -220,7 +227,7 @@ export class OrderLists {
           isOnHold: unit.deliveryHold,
           deliveredAt: unit.deliveredAt,
           actions: allowed(unitActions(order, unit)),
-          refundId: refundLineOf(order, unit)?.refundId ?? null,
+          ...refundView(refundLineOf(order, unit)),
           purchases: unit.purchases.map(({ costUsd, providerCreditUsd, ...purchase }) => {
             const isSpare = mayRecordCredit && isSpareEsim(order, unit, purchase);
             return {

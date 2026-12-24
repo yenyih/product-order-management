@@ -16,6 +16,7 @@ import {
   refundRefusals,
   refuseLineCredit,
   suggestFor,
+  terminationOf,
   unitOf,
 } from './refund-rules.js';
 
@@ -186,6 +187,7 @@ function lineView(order: RefundOrder, line: LineState, role: Role) {
       usedMb: line.usedMb,
       totalMb: line.totalMb,
     },
+    termination: terminationOf(line),
     creditStatus: line.creditStatus,
     ...(seesCosts && {
       costUsd: purchase?.costUsd ?? null,

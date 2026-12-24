@@ -43,7 +43,9 @@ export type AttentionReason =
   /** The marketplace refunds some units of an item, and doesn't say which. */
   | 'REFUND_NEEDS_UNIT'
   /** The marketplace contradicts a refund that is decided, or reports one that doesn't fit. */
-  | 'REFUND_CONFLICT';
+  | 'REFUND_CONFLICT'
+  /** The provider reports that an eSIM is in use that was refunded, and no one knew that it was. */
+  | 'ACTIVATED_AFTER_REFUND';
 
 /** The codes in `Order.attentionReason`. */
 export const reasonsOf = (reasons: string | null): AttentionReason[] =>
@@ -108,6 +110,30 @@ export const raise = (code: AcknowledgeableReason, about: unknown): RaisedReason
   facts: digestOf(about),
 });
 
+interface OrderReason {
+  orderId: string;
+  reason: RaisedReason;
+}
+
+/** Returns those of `raised` that aren't acknowledged. */
+async function insertFacts(
+  tx: Tx,
+  raised: OrderReason[],
+): Promise<{ orderId: string; code: AcknowledgeableReason }[]> {
+  const rows = Prisma.sql`unnest(
+    ${raised.map(({ orderId }) => orderId)}::uuid[],
+    ${raised.map(({ reason }) => reason.code)}::text[],
+    ${raised.map(({ reason }) => reason.facts)}::text[])`;
+  await tx.$executeRaw`
+    INSERT INTO "AttentionFact" ("orderId", code, facts)
+    SELECT * FROM ${rows} AS new(order_id, code, facts) ORDER BY 1, 2, 3
+    ON CONFLICT ("orderId", code, facts) DO NOTHING`;
+  return tx.$queryRaw`
+    SELECT "orderId", code FROM "AttentionFact"
+    WHERE "acknowledgedAt" IS NULL
+      AND ("orderId", code, facts) IN (SELECT * FROM ${rows} AS new(order_id, code, facts))`;
+}
+
 /** Saves the facts of `reasons`. Returns the codes without those whose facts were all acknowledged. */
 async function saveFacts(
   tx: Tx,
@@ -116,16 +142,10 @@ async function saveFacts(
 ): Promise<AttentionReason[]> {
   const raised = reasons.filter((reason) => typeof reason !== 'string');
   if (raised.length === 0) return reasons as OtherReason[];
-  const pairs = Prisma.sql`unnest(
-    ${raised.map(({ code }) => code)}::text[], ${raised.map(({ facts }) => facts)}::text[])`;
-  await tx.$executeRaw`
-    INSERT INTO "AttentionFact" ("orderId", code, facts)
-    SELECT ${orderId}::uuid, new.code, new.facts FROM ${pairs} AS new(code, facts)
-    ON CONFLICT ("orderId", code, facts) DO NOTHING`;
-  const open = await tx.$queryRaw<{ code: AcknowledgeableReason }[]>`
-    SELECT code FROM "AttentionFact"
-    WHERE "orderId" = ${orderId}::uuid AND "acknowledgedAt" IS NULL
-      AND (code, facts) IN (SELECT * FROM ${pairs} AS new(code, facts))`;
+  const open = await insertFacts(
+    tx,
+    raised.map((reason) => ({ orderId, reason })),
+  );
   const openCodes = new Set<AttentionReason>(open.map(({ code }) => code));
   return reasons
     .map((reason) => (typeof reason === 'string' ? reason : reason.code))
@@ -191,6 +211,20 @@ export async function keepOpenFacts(
     where: { ...open, facts: { notIn: current.map(({ facts }) => facts) } },
   });
   return (await tx.attentionFact.count({ where: open })) > 0;
+}
+
+/**
+ * Raises `code` for many orders with a fixed number of statements, each with its own facts. The
+ * caller has locked the orders.
+ */
+export async function raiseForOrders(
+  tx: Tx,
+  code: AcknowledgeableReason,
+  about: { orderId: string; facts: unknown }[],
+): Promise<void> {
+  const raised = about.map(({ orderId, facts }) => ({ orderId, reason: raise(code, facts) }));
+  const open = await insertFacts(tx, raised);
+  await refreshStatuses(tx, [...new Set(open.map(({ orderId }) => orderId))], [], [code]);
 }
 
 /** For codes that have ended, so that staff aren't shown old facts when the code comes back. */

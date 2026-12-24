@@ -10,6 +10,7 @@ import { ChannelAdapters } from '../src/channels/channels.module.js';
 import { Clock } from '../src/clock.js';
 import type { PrismaService } from '../src/db/prisma.service.js';
 import { DeliveryService } from '../src/fulfilment/delivery.service.js';
+import { EsimStatusService } from '../src/fulfilment/esim-status.service.js';
 import { IssueService } from '../src/fulfilment/issue.service.js';
 import { Mailer } from '../src/fulfilment/mailer.js';
 import { PurchaseService } from '../src/fulfilment/purchase.service.js';
@@ -28,6 +29,8 @@ import { startTestWorker, type TestWorker } from './helpers/worker.js';
 
 /** USD 2.88, and MYR 17.28 for the buyer. */
 const PRODUCT_CODE = 'A-0047-ES-AU-K7-MQ-D-4D/60D-1GB';
+/** Of a card that can't be terminated. */
+const OTHER_CARD = 'A-0136-ES-AU-ab2-D-4D/60D-2GB';
 const CHANNELS: Channel[] = ['WEBSITE', 'SHOPEE', 'LAZADA'];
 const MARKETPLACES = ['SHOPEE', 'LAZADA'] as const;
 const PREFIX = { WEBSITE: 'WEB', SHOPEE: 'SHP', LAZADA: 'LZD' };
@@ -105,7 +108,7 @@ interface TestOrder {
   externalOrderId: string;
 }
 const nameOf = (channel: Channel) => channel.toLowerCase() as 'shopee' | 'lazada';
-const skuOf = (channel: Channel) => `${PREFIX[channel]}-${PRODUCT_CODE}`;
+const skuOf = (channel: Channel, product = PRODUCT_CODE) => `${PREFIX[channel]}-${product}`;
 
 /** Webhooks and pushes can come at any time: runs jobs until `check` passes. */
 const settle = <T>(check: () => Promise<T>) =>
@@ -127,22 +130,25 @@ const website = () => {
   };
 };
 
+interface OrderOptions {
+  channel: Channel;
+  quantity?: number;
+  product?: string;
+}
 let lastOrder = 0;
 /** An order that reached us as on the real channel. */
 async function placeOrder({
   channel,
   quantity = 1,
-}: {
-  channel: Channel;
-  quantity?: number;
-}): Promise<TestOrder> {
+  product = PRODUCT_CODE,
+}: OrderOptions): Promise<TestOrder> {
   let externalOrderId = `REFUND${++lastOrder}`;
   if (channel === 'WEBSITE') {
     const reply = await website().post('/v1/orders', {
       orderId: externalOrderId,
       buyerEmail: BUYER,
       paidAt: new Date().toISOString(),
-      items: [{ lineId: '1', sku: skuOf(channel), quantity, unitPriceMyr: PRICE }],
+      items: [{ lineId: '1', sku: skuOf(channel, product), quantity, unitPriceMyr: PRICE }],
     });
     expect(reply.status).toBe(201);
   } else {
@@ -158,7 +164,7 @@ async function placeOrder({
     return { id, channel, externalOrderId };
   });
 }
-async function deliveredOrder(options: { channel: Channel; quantity?: number }) {
+async function deliveredOrder(options: OrderOptions) {
   const order = await placeOrder(options);
   await settle(async () =>
     expect(new Set((await unitsOf(order)).map(({ status }) => status))).toEqual(
@@ -1568,6 +1574,201 @@ describe('the provider credit', () => {
     expect(spare.providerCreditUsd!.toFixed(2)).toBe('1.25');
     expect(await audits('refund.record_spare_credit')).toHaveLength(2);
     expect(await record(UNKNOWN_ID, '1')).toEqual(refused('PURCHASE_NOT_FOUND', 404));
+  });
+});
+
+describe('ending a refunded eSIM at the provider', () => {
+  const orderNos = async () => (await mocks.orders()).map(({ orderNo }) => orderNo);
+  const activate = async (index = 0) =>
+    mocks.changeStatus((await orderNos())[index]!, 'activated');
+  const activated = (order: TestOrder) =>
+    settle(async () =>
+      expect((await unitsOf(order))[0]!.purchases[0]!.orderStatus).toBe('INUSE'),
+    );
+  /** Refunded by the marketplace, before any job runs. */
+  const refunded = async (order: TestOrder) => (await tell(order, await report(order, 'REFUNDED')))!;
+  const seen = async (order: TestOrder) =>
+    (await operations.get(`/admin/orders/${order.id}`)).body;
+  /** Any job for the refund, and what it threw. */
+  const job = (refundId: string) =>
+    worker.handlers.handle('refund.changed', refundId, UNKNOWN_ID).then(
+      () => null,
+      (error: Error) => error,
+    );
+
+  it.each(CHANNELS)('%s: is done once it was in use, and shown to staff', async (channel) => {
+    const order = await deliveredOrder({ channel });
+    await activate();
+    await activated(order);
+    await refundUnits(order, [0]);
+    expect(await line(order)).toMatchObject({ terminationResult: null });
+    await settle(async () =>
+      expect(await line(order)).toMatchObject({ terminationResult: 'DONE', terminationDueAt: null }),
+    );
+    expect(await mocks.orders()).toMatchObject([{ orderStatus: 'TERMINATION' }]);
+    const body = await seen(order);
+    expect(body.items[0].units[0].termination).toEqual({ result: 'DONE', error: null, isOpen: false });
+    expect(body.attention).toEqual([]);
+    const { id } = await refundOf(order);
+    expect((await detail(id)).lines[0].termination).toMatchObject({ result: 'DONE' });
+    expect(await audits('refund.terminate')).toMatchObject([{ actorId: null, entityId: order.id }]);
+  });
+
+  it('is not possible before it was used, nor for every card', async () => {
+    const unused = await deliveredOrder({ channel: 'SHOPEE' });
+    await refunded(unused);
+    await jobs();
+    expect(await line(unused)).toMatchObject({ terminationResult: 'NOT_USED' });
+
+    await mocks.reset();
+    const other = await deliveredOrder({ channel: 'WEBSITE', product: OTHER_CARD });
+    await activate();
+    await activated(other);
+    await refundUnits(other, [0]);
+    await jobs();
+    expect(await line(other)).toMatchObject({ terminationResult: 'NOT_SUPPORTED' });
+  });
+
+  it('keeps what the provider answers', async () => {
+    const order = await deliveredOrder({ channel: 'SHOPEE' });
+    await activate();
+    await activated(order);
+    await mocks.scenario('terminate', 'fail:5003');
+    await refunded(order);
+    await jobs();
+    expect(await line(order)).toMatchObject({ terminationResult: 'NOT_ALLOWED' });
+  });
+
+  it('asks nothing about an eSIM that never came', async () => {
+    const order = await sentOrder({ channel: 'SHOPEE' });
+    const { id } = await refunded(order);
+    expect(await job(id)).toBeNull();
+    expect(await line(order)).toMatchObject({ terminationResult: null, terminationDueAt: null });
+  });
+
+  it('is tried again for 24 hours, and brought back by the sweep', async () => {
+    const order = await deliveredOrder({ channel: 'SHOPEE' });
+    await activate();
+    await activated(order);
+    const { id } = await refunded(order);
+    await db.outboxEvent.deleteMany();
+    await mocks.scenario('terminate', 'fail:2000', 2);
+    expect(await job(id)).toMatchObject({ delayMs: expect.any(Number) });
+    expect(await line(order)).toMatchObject({
+      terminationResult: null,
+      terminationError: expect.stringContaining('2000'),
+      terminationDueAt: expect.any(Date),
+    });
+    expect((await seen(order)).items[0].units[0].termination).toMatchObject({ isOpen: true });
+    expect((await worker.app.get(Sweeper).runOnce()).refunds).toBe(1);
+
+    shift = 25 * HOUR;
+    expect((await job(id))!.message).toContain('given up');
+    expect(await line(order)).toMatchObject({ terminationResult: 'FAILED', terminationDueAt: null });
+    await db.outboxEvent.deleteMany();
+    expect((await worker.app.get(Sweeper).runOnce()).refunds).toBe(0);
+  });
+
+  it('counts once, whichever of two jobs answers last', async () => {
+    const order = await deliveredOrder({ channel: 'SHOPEE' });
+    await activate();
+    await activated(order);
+    const { id } = await refunded(order);
+    expect(await Promise.all([job(id), job(id), job(id)])).toEqual([null, null, null]);
+    expect(await line(order)).toMatchObject({ terminationResult: 'DONE' });
+  });
+
+  it('alerts staff when the eSIM is used after the refund, and tries again', async () => {
+    const order = await deliveredOrder({ channel: 'SHOPEE' });
+    await refunded(order);
+    await jobs();
+    expect(await codesOf(order)).toEqual([]);
+    await activate();
+    await settle(async () => expect(await codesOf(order)).toEqual(['ACTIVATED_AFTER_REFUND']));
+    await settle(async () => expect(await line(order)).toMatchObject({ terminationResult: 'DONE' }));
+    const body = await seen(order);
+    expect(body).toMatchObject({
+      status: 'NEEDS_ATTENTION',
+      attention: [{ code: 'ACTIVATED_AFTER_REFUND', facts: [{}], actions: ['acknowledge'] }],
+    });
+    expect(body.items[0].units[0].termination).toMatchObject({ result: 'DONE' });
+    expect((await page(order)).units).toEqual([{ status: 'refunded', qrCode: null }]);
+    const factIds = body.attention[0].facts.map(({ id }: { id: string }) => id);
+    ok(
+      await act(`orders/${order.id}/acknowledge`, {
+        codes: [{ code: 'ACTIVATED_AFTER_REFUND', factIds }],
+      }),
+    );
+    expect(await orderOf(order)).toMatchObject({ status: 'REFUNDED', attentionReason: null });
+  });
+
+  /** One event about the first eSIM of each order. */
+  const event = async (orders: TestOrder[], value: string, at = new Date()) =>
+    (await Promise.all(orders.map(unitsOf)))
+      .map((units) => units[0]!.purchases[0]!)
+      .map(({ providerOrderNo, iccid }) => ({ orderNos: [providerOrderNo!], iccid: iccid!, value, at }));
+  const used = async (...change: Parameters<typeof event>) =>
+    worker.app.get(EsimStatusService).applyOrderStatuses(await event(...change));
+
+  it('does not alert about use that was known, or that is over', async () => {
+    const known = await deliveredOrder({ channel: 'SHOPEE' });
+    const at = new Date();
+    await activate();
+    await activated(known);
+    await refunded(known);
+    await jobs();
+    // Late and repeated news of the use before the refund, and the end of the plan.
+    await used([known], 'INUSE', at);
+    await used([known], 'USED', new Date(Date.now() + 1000));
+    await used([known], 'EXPIRED', new Date(Date.now() + 2000));
+    expect(await codesOf(known)).toEqual([]);
+  });
+
+  it('alerts about use that began before the refund if no one knew', async () => {
+    const order = await deliveredOrder({ channel: 'SHOPEE' });
+    const at = new Date();
+    await refunded(order);
+    await jobs();
+    expect(await line(order)).toMatchObject({ usageAtRequest: 'NOT_ACTIVATED' });
+    await used([order], 'INUSE', at);
+    expect(await codesOf(order)).toEqual(['ACTIVATED_AFTER_REFUND']);
+  });
+
+  it('says nothing about eSIMs that are not refunded', async () => {
+    const order = await deliveredOrder({ channel: 'SHOPEE', quantity: 2 });
+    await used([order], 'INUSE');
+    expect(await codesOf(order)).toEqual([]);
+  });
+
+  it('takes one event about many orders with a fixed number of statements', async () => {
+    const some = async (count: number) => {
+      const orders = await runInTurn(count, () => deliveredOrder({ channel: 'SHOPEE' }));
+      await runInTurn(count, (round) => refunded(orders[round - 1]!));
+      const changes = await event(orders, 'INUSE');
+      const { count: sent } = await countQueries(() =>
+        worker.app.get(EsimStatusService).applyOrderStatuses(changes),
+      );
+      const codes = await Promise.all(orders.map(codesOf));
+      expect(codes).toEqual(orders.map(() => ['ACTIVATED_AFTER_REFUND']));
+      return sent;
+    };
+    expect(await some(4)).toBe(await some(1));
+  });
+
+  it('and the refund running together never miss the use', async () => {
+    const outcomes = await runInTurn(8, async (round) => {
+      await mocks.reset();
+      const order = await deliveredOrder({ channel: 'SHOPEE' });
+      const { orderNo } = (await mocks.orders())[0]!;
+      const work = [refunded(order), mocks.changeStatus(orderNo, 'activated')];
+      await Promise.all(round % 2 ? work : work.reverse());
+      return settle(async () => {
+        const { terminationResult } = await line(order);
+        expect(terminationResult).toBe('DONE');
+        return terminationResult;
+      });
+    });
+    expect(outcomes).toEqual(Array(8).fill('DONE'));
   });
 });
 

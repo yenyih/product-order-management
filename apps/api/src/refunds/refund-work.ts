@@ -50,7 +50,7 @@ export class RefundWork {
   private readonly stored = new Map<string, string>();
   private readonly entries: Pick<AuditEntry, 'action' | 'before' | 'after'>[] = [];
   private readonly emptied: string[] = [];
-  /** Lines that a job has to ask about. */
+  /** Lines that a job has to ask the provider about. */
   private readonly toAsk = new Set<LineState>();
 
   private constructor(
@@ -199,6 +199,11 @@ export class RefundWork {
       line.appliedAt = this.now;
       line.creditStatus = mayCost && !isCredited ? 'PENDING' : 'NOT_NEEDED';
       unit.status = mayCost ? 'REFUNDED' : 'CANCELLED';
+      // One that comes later was never shown to anyone.
+      if (issuedPurchase(unit)) {
+        line.terminationDueAt = this.now;
+        this.toAsk.add(line);
+      }
     }
   }
 
@@ -481,12 +486,14 @@ async function updateLines(tx: Tx, lines: LineState[]): Promise<void> {
   await tx.$executeRaw`
     UPDATE "RefundLine" l SET "refundId" = new."refundId", "unitId" = new."unitId",
       active = new.active, "heldUnitIds" = new."heldUnitIds", "appliedAt" = new."appliedAt",
-      "usageDueAt" = new."usageDueAt", "buyerRefundMyr" = new."buyerRefundMyr",
+      "usageDueAt" = new."usageDueAt", "terminationDueAt" = new."terminationDueAt",
+      "buyerRefundMyr" = new."buyerRefundMyr",
       "providerCreditUsd" = new."providerCreditUsd", "creditStatus" = new."creditStatus",
       "creditRecordedById" = new."creditRecordedById", "updatedAt" = now()
     FROM jsonb_to_recordset(${JSON.stringify(lines)}::jsonb) AS new(
       id uuid, "refundId" uuid, "unitId" uuid, active boolean, "heldUnitIds" uuid[],
-      "appliedAt" timestamptz, "usageDueAt" timestamptz, "buyerRefundMyr" numeric,
+      "appliedAt" timestamptz, "usageDueAt" timestamptz, "terminationDueAt" timestamptz,
+      "buyerRefundMyr" numeric,
       "providerCreditUsd" numeric, "creditStatus" "CreditStatus", "creditRecordedById" uuid)
     WHERE l.id = new.id`;
 }

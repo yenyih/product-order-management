@@ -96,6 +96,12 @@ const ATTENTION: Record<AttentionReason, { explanation: string; settledBy: Order
       'yet wait. Open the refund and confirm its units.',
     settledBy: [],
   },
+  ACTIVATED_AFTER_REFUND: {
+    explanation:
+      'The buyer uses an eSIM that was refunded. We asked the provider to end it, and the unit shows how ' +
+      'that went. If it could not be ended, decide what to do about the buyer, then acknowledge this.',
+    settledBy: ['acknowledge'],
+  },
   REFUND_CONFLICT: {
     explanation:
       'The marketplace reports a refund that does not fit the order, or that contradicts what it said ' +

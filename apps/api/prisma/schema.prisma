@@ -550,7 +550,8 @@ model Refund {
 }
 
 /// Partial indexes: unique (unitId) while active, so a unit is refunded once; (id) while
-/// creditStatus is PENDING; (refundId) while usageDueAt is set.
+/// creditStatus is PENDING; (refundId) while usageDueAt is set, and while
+/// terminationDueAt is.
 model RefundLine {
   id                 String         @id @default(dbgenerated("uuid_v7()")) @db.Uuid
   refundId           String         @db.Uuid
@@ -583,7 +584,13 @@ model RefundLine {
   providerCreditUsd  Decimal?       @db.Decimal(12, 2)
   creditStatus       CreditStatus
   creditRecordedById String?        @db.Uuid
+  /// How ending the refunded eSIM at the provider went: DONE, NOT_SUPPORTED by its card, NOT_ALLOWED
+  /// in its state, NOT_USED yet, MISMATCH, or FAILED after 24 hours of errors. Null for one that
+  /// hasn't come, or while it is due.
   terminationResult  String?
+  /// Set while a job still has to do it. The 24 hours count from here.
+  terminationDueAt   DateTime?      @db.Timestamptz(3)
+  terminationError   String?
   createdAt          DateTime       @default(now()) @db.Timestamptz(3)
   updatedAt          DateTime       @default(now()) @updatedAt @db.Timestamptz(3)
 

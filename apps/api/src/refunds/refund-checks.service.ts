@@ -4,6 +4,7 @@ import { AuditService } from '../audit/audit.service.js';
 import { Clock, ClockModule } from '../clock.js';
 import { lockOrders } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
+import type { Tx } from '../db/transaction.js';
 import type { UsageAtRequest } from '../generated/prisma/client.js';
 import { check, notFound } from '../http/refusal.js';
 import { ProviderClient } from '../provider/provider.client.js';
@@ -18,7 +19,8 @@ const AT_ONCE = 5;
 /** The eSIM of one line. */
 interface Esim {
   lineId: string;
-  dueAt: Date | null;
+  usageDueAt: Date | null;
+  terminationDueAt: Date | null;
   channelOrderNo: string;
   providerOrderNo: string;
   iccid: string;
@@ -35,13 +37,23 @@ interface Usage {
   error: ProviderError | null;
 }
 
+/** What a refund needs from the provider. */
+export type Question = 'usage' | 'termination';
+
 /** What the provider left open, and since when it is asked. */
 export interface Unanswered {
+  question: Question;
   error: ProviderError;
   since: Date;
 }
 
-/** Asks the provider about the eSIMs of refunds, and never while a transaction is open. */
+/** As in the column `terminationResult`, which also has FAILED. */
+type TerminationResult = 'DONE' | 'NOT_SUPPORTED' | 'NOT_ALLOWED' | 'NOT_USED' | 'MISMATCH';
+
+/**
+ * Asks the provider about the eSIMs of refunds, and ends those that were refunded. Never while a
+ * transaction is open.
+ */
 @Injectable()
 export class RefundChecks {
   constructor(
@@ -66,25 +78,89 @@ export class RefundChecks {
 
   /** The first check, by a job. Null if nothing is left to ask. */
   async checkDueUsage(refundId: string): Promise<Unanswered | null> {
-    const due = (await this.esimsOf(refundId)).filter(({ dueAt }) => dueAt !== null);
+    const due = (await this.esimsOf(refundId)).filter((esim) => esim.usageDueAt !== null);
     const answers = await this.askAndSave(refundId, due, null);
-    const error = answers.find((answer) => answer.error)?.error;
-    if (!error) return null;
-    const since = Math.min(...due.map(({ dueAt }) => dueAt!.getTime()));
-    return { error, since: new Date(since) };
+    return unanswered('usage', answers, due.map((esim) => esim.usageDueAt!));
   }
 
-  /** The usage stays UNKNOWN, until staff ask. */
-  async stopChecking(refundId: string): Promise<void> {
-    await this.db.refundLine.updateMany({
-      where: { refundId, usageDueAt: { not: null } },
-      data: { usageDueAt: null },
+  /**
+   * Ends the refunded eSIMs that are in use, as a buyer may have saved the QR code. The provider
+   * can't end one that wasn't used yet: if it is later, its status event makes it due again.
+   */
+  async terminateDue(refundId: string): Promise<Unanswered | null> {
+    const due = (await this.esimsOf(refundId)).filter((esim) => esim.terminationDueAt !== null);
+    if (due.length === 0) return null;
+    const answers = await inGroups(due, AT_ONCE, async (esim) => {
+      const answer = await answerOf(this.terminate(esim));
+      const error = answer instanceof ProviderError ? answer : null;
+      return { esim, result: answer instanceof ProviderError ? null : answer, error };
     });
+    await this.db.runInTransaction(async (tx) => {
+      const orderId = await lockOrderOf(tx, refundId);
+      const rows = answers.map(({ esim, result, error }) => ({
+        lineId: esim.lineId,
+        dueAt: esim.terminationDueAt,
+        result,
+        error: error?.message ?? null,
+      }));
+      // Another job may have done it meanwhile, and is then refused here. Or it became due again.
+      const saved = await tx.$queryRaw<{ lineId: string; result: string | null }[]>`
+        UPDATE "RefundLine" l SET "terminationResult" = new.result, "terminationError" = new.error,
+          "terminationDueAt" = CASE WHEN new.result IS NULL THEN l."terminationDueAt" END,
+          "updatedAt" = now()
+        FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS new(
+          "lineId" uuid, "dueAt" timestamptz, result text, error text)
+        WHERE l.id = new."lineId"
+          AND (l."terminationDueAt" = new."dueAt"
+            OR (new.result = 'DONE' AND l."terminationResult" IS DISTINCT FROM 'DONE'))
+        RETURNING l.id AS "lineId", l."terminationResult" AS result`;
+      const lines = saved.filter(({ result }) => result !== null);
+      if (lines.length > 0) await this.record(tx, orderId, 'terminate', { refundId, lines }, null);
+    });
+    return unanswered('termination', answers, due.map((esim) => esim.terminationDueAt!));
+  }
+
+  /** Without an answer the usage stays UNKNOWN, until staff ask, and the termination has FAILED. */
+  async giveUp(refundId: string, question: Question): Promise<void> {
+    await (question === 'usage'
+      ? this.db.refundLine.updateMany({
+          where: { refundId, usageDueAt: { not: null } },
+          data: { usageDueAt: null },
+        })
+      : this.db.refundLine.updateMany({
+          where: { refundId, terminationDueAt: { not: null } },
+          data: { terminationDueAt: null, terminationResult: 'FAILED' },
+        }));
+  }
+
+  /** Throws ProviderError. */
+  private async terminate(esim: Esim): Promise<TerminationResult> {
+    const { channelOrderNo, providerOrderNo, iccid } = esim;
+    const order = await this.provider.findOrder(channelOrderNo);
+    if (!order) throw new ProviderError('order/orders', 'no such order');
+    // By an earlier try whose answer was lost.
+    if (order.orderStatus === 'TERMINATION') return 'DONE';
+    if (order.orderStatus === 'ACTIVATED') return 'NOT_ALLOWED';
+    if (!IN_USE.includes(order.orderStatus)) return 'NOT_USED';
+    const { kind } = await this.provider.terminate(providerOrderNo, iccid);
+    return kind === 'TERMINATED' ? 'DONE' : kind;
+  }
+
+  private record(
+    tx: Tx,
+    orderId: string,
+    action: string,
+    after: object,
+    actorId: string | null,
+  ): Promise<void> {
+    return this.audit.record(tx, [
+      { actorId, action: `refund.${action}`, entity: 'Order', entityId: orderId, before: null, after },
+    ]);
   }
 
   private async esimsOf(refundId: string): Promise<Esim[]> {
     return this.db.$queryRaw<Esim[]>`
-      SELECT l.id AS "lineId", l."usageDueAt" AS "dueAt", p."channelOrderNo",
+      SELECT l.id AS "lineId", l."usageDueAt", l."terminationDueAt", p."channelOrderNo",
              p."providerOrderNo", p.iccid, p."activatedAt"
       FROM "RefundLine" l JOIN "EsimPurchase" p ON p."unitId" = l."unitId"
       WHERE l."refundId" = ${refundId}::uuid AND l.active AND p.status = 'SUCCEEDED'
@@ -102,11 +178,7 @@ export class RefundChecks {
     const checkedAt = await this.clock.now(this.db);
     const answers = await inGroups(esims, AT_ONCE, (esim) => this.usageOf(esim));
     await this.db.runInTransaction(async (tx) => {
-      const { orderId } = await tx.refund.findUniqueOrThrow({
-        where: { id: refundId },
-        select: { orderId: true },
-      });
-      await lockOrders(tx, [orderId]);
+      const orderId = await lockOrderOf(tx, refundId);
       const rows = answers.map(({ error, ...answer }) => ({ ...answer, isOpen: error !== null }));
       // Once the refund is decided, what it was decided on stays.
       const saved = await tx.$executeRaw`
@@ -121,16 +193,7 @@ export class RefundChecks {
           AND (r.status = 'REQUESTED' OR l."usageDueAt" IS NOT NULL)`;
       if (saved === 0) return;
       const lines = answers.map(({ lineId, usage }) => ({ lineId, usage }));
-      await this.audit.record(tx, [
-        {
-          actorId,
-          action: 'refund.check_usage',
-          entity: 'Order',
-          entityId: orderId,
-          before: null,
-          after: { refundId, lines },
-        },
-      ]);
+      await this.record(tx, orderId, 'check_usage', { refundId, lines }, actorId);
     });
     return answers;
   }
@@ -156,6 +219,26 @@ export class RefundChecks {
   }
 }
 
+/** Null if every answer came. */
+function unanswered(
+  question: Question,
+  answers: { error: ProviderError | null }[],
+  dueAt: Date[],
+): Unanswered | null {
+  const error = answers.find((answer) => answer.error)?.error;
+  if (!error) return null;
+  return { question, error, since: new Date(Math.min(...dueAt.map((time) => time.getTime()))) };
+}
+
+async function lockOrderOf(tx: Tx, refundId: string): Promise<string> {
+  const { orderId } = await tx.refund.findUniqueOrThrow({
+    where: { id: refundId },
+    select: { orderId: true },
+  });
+  await lockOrders(tx, [orderId]);
+  return orderId;
+}
+
 type Answer<T> = T | ProviderError;
 
 const answerOf = <T>(asked: Promise<T>): Promise<Answer<T>> =>
@@ -169,6 +252,8 @@ const isOrder = (order: Answer<ProviderOrder | null>): order is ProviderOrder =>
 
 /** The order statuses in which the eSIM's days have begun, whatever became of it then. */
 const ACTIVATED = ['ACTIVATED', 'INUSE', 'USED', 'TERMINATION'];
+/** Those in which the provider lets us end it. */
+const IN_USE = ['INUSE', 'USED'];
 /** Over, and never used unless it has a start. */
 const NOT_ACTIVATED = ['NOTACTIVE', 'EXPIRED', 'ABANDON'];
 

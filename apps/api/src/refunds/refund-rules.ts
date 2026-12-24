@@ -179,6 +179,15 @@ export const freeUnits = ({ units, lines }: RefundOrder, itemId: string): UnitSt
 
 export const isMoreThan = (amount: string, limit: string) => money(amount).greaterThan(money(limit));
 
+/** How ending the line's eSIM at the provider went. */
+export const terminationOf = (
+  line: Pick<LineState, 'terminationResult' | 'terminationError' | 'terminationDueAt'>,
+) => ({
+  result: line.terminationResult,
+  error: line.terminationError,
+  isOpen: line.terminationDueAt !== null,
+});
+
 /** Named as in their addresses. */
 export type RefundAction = 'approve' | 'reject' | 'check-usage' | 'buyer-refunded' | 'confirm-units';
 

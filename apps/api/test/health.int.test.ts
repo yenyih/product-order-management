@@ -1,6 +1,8 @@
+import { Logger } from '@nestjs/common';
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest';
 import { startTestApp, type TestApp } from './helpers/containers.js';
+import { type FreezableProxy, startFreezableProxy } from './helpers/freezable-proxy.js';
 
 describe('GET /health', () => {
   let testApp: TestApp;
@@ -25,13 +27,15 @@ describe.each([
     down: 'database',
     env: { DATABASE_URL: 'postgresql://nobody:nothing@127.0.0.1:1/none' },
     body: { database: 'down', queue: 'ok' },
+    reason: 'Database check failed: DatabaseNotReachable',
   },
   {
     down: 'queue',
-    env: { VALKEY_URL: 'redis://127.0.0.1:1' },
+    env: { VALKEY_URL: 'redis://nobody:nothing@127.0.0.1:1' },
     body: { database: 'ok', queue: 'down' },
+    reason: 'Queue check failed: MaxRetriesPerRequestError',
   },
-])('GET /health with the $down unreachable', ({ env, body }) => {
+])('GET /health with the $down unreachable', ({ env, body, reason }) => {
   let testApp: TestApp;
 
   beforeAll(async () => {
@@ -42,9 +46,42 @@ describe.each([
     await testApp?.close();
   });
 
-  it('answers 503 and names the failing dependency', async () => {
+  it('answers 503, names the failing dependency and logs why without credentials', async () => {
+    const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
     const res = await request(testApp.app.getHttpServer()).get('/health');
+    const logged = warn.mock.calls.flat().join('\n');
+    warn.mockRestore();
+
     expect(res.status).toBe(503);
     expect(res.body).toEqual(body);
+    expect(logged).toContain(reason);
+    expect(logged).not.toMatch(/nobody|nothing|:\/\//);
+  });
+});
+
+describe('GET /health with a frozen database', () => {
+  let proxy: FreezableProxy;
+  let testApp: TestApp;
+
+  beforeAll(async () => {
+    proxy = await startFreezableProxy(inject('postgresUrl'));
+    testApp = await startTestApp({ DATABASE_URL: proxy.url });
+  });
+
+  afterAll(async () => {
+    proxy?.close();
+    await testApp?.close();
+  });
+
+  it('answers 503 within about 2 seconds', async () => {
+    const get = () => request(testApp.app.getHttpServer()).get('/health');
+    expect((await get()).status).toBe(200);
+
+    proxy.freeze();
+    const started = performance.now();
+    const res = await get();
+    expect(performance.now() - started).toBeLessThan(2500);
+    expect(res.status).toBe(503);
+    expect(res.body).toEqual({ database: 'down', queue: 'ok' });
   });
 });

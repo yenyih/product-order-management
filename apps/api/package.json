@@ -7,7 +7,7 @@
     "dev": "prisma generate && tsc -p tsconfig.build.json && (tsc -p tsconfig.build.json --watch --preserveWatchOutput & node --env-file-if-exists=../../.env --watch-path=dist dist/main.js & node --env-file-if-exists=../../.env --watch-path=dist dist/worker.js & wait)",
     "build": "prisma generate && tsc -p tsconfig.build.json",
     "typecheck": "prisma generate && tsc -p tsconfig.json --noEmit",
-    "test:unit": "vitest run --passWithNoTests",
+    "test:unit": "prisma generate && vitest run",
     "test:int": "prisma generate && vitest run --config vitest.int.config.ts"
   },
   "dependencies": {

@@ -6,5 +6,6 @@ export default defineConfig({
   test: {
     include: ['src/**/*.test.ts', 'test/**/*.test.ts'],
     exclude: ['**/*.int.test.ts'],
+    env: { LOG_LEVEL: process.env.LOG_LEVEL || 'silent' },
   },
 });

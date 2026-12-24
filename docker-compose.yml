@@ -5,6 +5,7 @@ x-api: &api
   environment:
     DATABASE_URL: postgresql://${POSTGRES_USER:-esim}:${POSTGRES_PASSWORD:-esim-local-only}@postgres:5432/${POSTGRES_DB:-esim}
     VALKEY_URL: redis://valkey:6379
+    LOG_LEVEL: ${LOG_LEVEL:-info}
     PROVIDER_CREATE_QPS: ${PROVIDER_CREATE_QPS:-10}
     PROVIDER_BASE_URL: http://mocks:4000/openapi
     PROVIDER_ACCOUNT_ID: ${PROVIDER_ACCOUNT_ID:-CHANNEL_001}

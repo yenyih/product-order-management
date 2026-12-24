@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { CatalogueModule } from './catalogue/catalogue.module.js';
 import { DbModule } from './db/db.module.js';
+import { LoggingModule } from './logging/logging.module.js';
 import { Cleanup } from './outbox/cleanup.js';
 import { JobConsumer } from './outbox/consumer.js';
 import { OutboxModule } from './outbox/outbox.module.js';
@@ -12,6 +13,7 @@ import { ValkeyModule } from './valkey/valkey.module.js';
 
 @Module({
   imports: [
+    LoggingModule,
     DbModule.forRoot({ statementTimeoutMs: 30_000 }),
     ValkeyModule,
     OutboxModule,

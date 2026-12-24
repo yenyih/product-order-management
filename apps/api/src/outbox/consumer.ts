@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { DelayedError, Worker, isNotConnectionError } from 'bullmq';
+import { PinoLogger } from 'nestjs-pino';
 import { loadConfig } from '../config.js';
 import { OutboxHandlers, RetryLater } from './handlers.js';
 import { type JobData, JobQueues, type JobWorker, type OutboxJob } from './queues.js';
@@ -16,6 +17,7 @@ export class JobConsumer {
   constructor(
     private readonly queues: JobQueues,
     private readonly handlers: OutboxHandlers,
+    private readonly pino: PinoLogger,
   ) {}
 
   /** One BullMQ worker per queue. With `autorun: false` the caller fetches jobs itself. */
@@ -24,7 +26,7 @@ export class JobConsumer {
     return this.queues.all.map(({ name }) => {
       const worker: JobWorker = new Worker<JobData, void, OutboxType>(
         name,
-        (job, token) => this.process(job, token),
+        (job, token) => this.inJobContext(job, () => this.process(job, token)),
         {
           connection: this.queues.connection,
           concurrency: CONCURRENCY,
@@ -37,7 +39,8 @@ export class JobConsumer {
       worker.on('error', (error) => {
         if (isNotConnectionError(error)) this.logger.warn(`${name}: ${error.message}`);
       });
-      worker.on('failed', (job, error) => this.logFailure(job, error));
+      // BullMQ reports a failure outside the job's own context.
+      worker.on('failed', (job, error) => this.inJobContext(job, () => this.logFailure(job, error)));
       return worker;
     });
   }
@@ -52,6 +55,12 @@ export class JobConsumer {
     // down, only let the handlers end: another worker runs their jobs again later.
     await Promise.all(workers.map((worker) => worker.close(!isUp)));
     await Promise.allSettled(this.running);
+  }
+
+  /** Puts the job on every line that `run` logs, also after an `await` and in other services. */
+  private inJobContext<T>(job: OutboxJob | undefined, run: () => T): T {
+    const bindings = job && { jobId: job.id, eventType: job.name, entityId: job.data.entityId };
+    return this.pino.runInContext(run, { bindings });
   }
 
   private async process(job: OutboxJob, token?: string): Promise<void> {

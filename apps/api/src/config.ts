@@ -33,6 +33,18 @@ function tokenEncryptionKey(): Buffer {
   return Buffer.from(value, 'base64');
 }
 
+const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'];
+
+/** Alone, because logging starts before the rest of the config is read. */
+export function logLevel(): string {
+  const value = process.env.LOG_LEVEL || 'info';
+  if (!LOG_LEVELS.includes(value)) {
+    const known = `${LOG_LEVELS.slice(0, -1).join(', ')} or ${LOG_LEVELS.at(-1)}`;
+    throw new Error(`Invalid LOG_LEVEL "${value}": use ${known}`);
+  }
+  return value;
+}
+
 /** Alone, for the seed, which needs nothing else. */
 export function databaseUrl(): string {
   return required('DATABASE_URL');

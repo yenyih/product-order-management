@@ -8,6 +8,7 @@ const TARGETS = [
   'profile',
   'terminate',
   'balance',
+  'mail',
 ];
 
 /** Only `create` sends webhooks, so these fit no other target. */
@@ -36,8 +37,12 @@ export class Scenarios {
   /** Returns what is wrong with the scenario, if anything. */
   add({ target, behaviour, count = 1 }: Scenario): string | undefined {
     if (!TARGETS.includes(target)) return `target must be one of ${TARGETS.join(', ')}`;
+    if (target === 'mail' && behaviour !== 'fail' && behaviour !== 'success') {
+      return 'the target mail takes only fail or success';
+    }
     const issueFail = ISSUE_FAIL.test(behaviour);
-    if (!BEHAVIOURS.includes(behaviour) && !FAIL.test(behaviour) && !issueFail) {
+    const isMailFail = target === 'mail' && behaviour === 'fail';
+    if (!BEHAVIOURS.includes(behaviour) && !FAIL.test(behaviour) && !issueFail && !isMailFail) {
       return `behaviour must be one of ${BEHAVIOURS.join(', ')}, fail:<code>, issue_fail:<code>`;
     }
     if ((WEBHOOK_BEHAVIOURS.includes(behaviour) || issueFail) && target !== 'create') {

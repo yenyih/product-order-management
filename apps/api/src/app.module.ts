@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { APP_FILTER } from '@nestjs/core';
 import { DbModule } from './db/db.module.js';
+import { OrderPageModule } from './fulfilment/order-page.controller.js';
 import { HealthController } from './health.controller.js';
 import { ApiErrorFilter } from './http/api-error.js';
 import { LoggingModule } from './logging/logging.module.js';
@@ -17,6 +18,7 @@ import { ProviderWebhookModule } from './webhooks/provider-webhook.controller.js
     OutboxModule,
     WebsiteOrdersModule,
     ProviderWebhookModule,
+    OrderPageModule,
   ],
   controllers: [HealthController],
   providers: [{ provide: APP_FILTER, useClass: ApiErrorFilter }],

@@ -22,7 +22,9 @@ export type AttentionReason =
   /** The provider reports an eSIM that is another purchase's, or not the one it issued before. */
   | 'ESIM_CONFLICT'
   /** A paid unit has waited 30 minutes for the outcome of its purchase. */
-  | 'PURCHASE_DELAYED';
+  | 'PURCHASE_DELAYED'
+  /** eSIMs are ready, and we have no address to email the order page link to. */
+  | 'NO_BUYER_EMAIL';
 
 /** `Order.attentionReason` with `reason` in it, after any earlier ones. */
 export function addReason(reasons: string | null, reason: AttentionReason): string {

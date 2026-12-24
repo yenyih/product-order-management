@@ -64,6 +64,8 @@ export class OrderIntakeService {
       const settled: AttentionReason[] = [];
       let replaced = false;
       let differs = false;
+      /** Units that were waiting for the buyer's email address. */
+      let ready: string[] = [];
       // A cancelled version only cancels, whatever else it says.
       if (!created && order.paymentState !== 'CANCELLED') {
         const compared = await compare(tx, stored, order);
@@ -71,7 +73,10 @@ export class OrderIntakeService {
         if (differs && order.channel === 'WEBSITE') throw new OrderConflictError();
         replaced = (differs || compared.hasNewlyKnownSku) && (await canReplace(tx, stored));
         if (replaced) await removeContents(tx, orderId, order);
-        else await addMissingBuyer(tx, stored, order);
+        else if (await addMissingBuyer(tx, stored, order)) {
+          settled.push('NO_BUYER_EMAIL');
+          ready = await readyUnits(tx, orderId);
+        }
         if (differs && !replaced) reasons.push('ORDER_CHANGED');
       }
       if (created || replaced) {
@@ -103,15 +108,19 @@ export class OrderIntakeService {
       }
 
       const changed = created || replaced || moved;
+      const events = ready.map(
+        (entityId): OutboxEventInput => ({ type: 'esim.issued', entityId }),
+      );
       if (changed) {
-        await this.outbox.add(tx, [
+        events.push(
           ...purchaseIds.map(
             (entityId): OutboxEventInput => ({ type: 'purchase.requested', entityId }),
           ),
           { type: 'finance.stale', entityId: orderId },
-        ]);
+        );
       }
-      if (changed || reasons.length > 0) {
+      if (events.length > 0) await this.outbox.add(tx, events);
+      if (changed || reasons.length > 0 || settled.length > 0) {
         // The new contents decide again whether a SKU is unknown.
         if (replaced) settled.push('UNKNOWN_SKU');
         await refreshOrderStatus(tx, orderId, { remove: settled, add: reasons });
@@ -350,13 +359,30 @@ function isSameBuyer(stored: StoredOrder, order: NormalisedOrder): boolean {
   );
 }
 
-/** Fills in buyer details that the stored order doesn't have yet. */
-async function addMissingBuyer(tx: Tx, stored: StoredOrder, order: NormalisedOrder): Promise<void> {
+/**
+ * Fills in buyer details that the stored order doesn't have yet. True if the order now has an
+ * email address and had none.
+ */
+async function addMissingBuyer(
+  tx: Tx,
+  stored: StoredOrder,
+  order: NormalisedOrder,
+): Promise<boolean> {
   const buyerName = stored.buyerName ?? order.buyerName;
   const buyerEmail = stored.buyerEmail ?? order.buyerEmail;
   const isComplete = buyerName === stored.buyerName && buyerEmail === stored.buyerEmail;
-  if (stored.cancelledAt || isComplete) return;
+  if (stored.cancelledAt || isComplete) return false;
   await tx.order.update({ where: { id: stored.id }, data: { buyerName, buyerEmail } });
+  return buyerEmail !== stored.buyerEmail;
+}
+
+/** Issued units that may be delivered. The caller has locked the order. */
+async function readyUnits(tx: Tx, orderId: string): Promise<string[]> {
+  const units = await tx.esimUnit.findMany({
+    where: { orderItem: { orderId }, status: 'ISSUED', deliveryHold: false },
+    select: { id: true },
+  });
+  return units.map(({ id }) => id);
 }
 
 /**

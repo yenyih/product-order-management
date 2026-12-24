@@ -14,6 +14,9 @@ x-api: &api
     PROVIDER_SECRET: ${PROVIDER_SECRET:-local-only-provider-secret}
     PROVIDER_WEBHOOK_SECRET: ${PROVIDER_WEBHOOK_SECRET:-${PROVIDER_SECRET:-local-only-provider-secret}}
     TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:-bG9jYWwtb25seS10b2tlbi1rZXktbm90LXNlY3JldCE=}
+    ORDER_PAGE_SECRET: ${ORDER_PAGE_SECRET:-local-only-order-page-secret-32-chars}
+    ORDER_PAGE_URL: ${ORDER_PAGE_URL:-http://localhost:3001/order}
+    MAIL_URL: http://mocks:4000/mail
   depends_on:
     postgres:
       condition: service_healthy

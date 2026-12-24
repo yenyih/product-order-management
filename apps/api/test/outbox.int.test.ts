@@ -7,6 +7,7 @@ import { Redis } from 'ioredis';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, inject, it, vi } from 'vitest';
 import { PrismaService } from '../src/db/prisma.service.js';
 import { Prisma } from '../src/generated/prisma/client.js';
+import { DeliveryHandler } from '../src/fulfilment/delivery.handler.js';
 import { PurchaseHandler } from '../src/fulfilment/purchase.handler.js';
 import { ReconcileService } from '../src/fulfilment/reconcile.service.js';
 import { Cleanup } from '../src/outbox/cleanup.js';
@@ -54,7 +55,7 @@ afterEach(async () => {
 });
 
 /** The tests use purchase events as samples, with handlers of their own. */
-const startWorker = () => startTestWorker({ without: [PurchaseHandler, InboundHandler] });
+const startWorker = () => startTestWorker({ without: [PurchaseHandler, InboundHandler, DeliveryHandler] });
 const add = (...entityIds: string[]) => addTyped('purchase.requested', ...entityIds);
 const addTyped = (type: OutboxType, ...entityIds: string[]) =>
   db.runInTransaction((tx) =>

@@ -5,7 +5,8 @@ import type { AddressInfo } from 'node:net';
 import { type CatalogueRow, ProviderMock, type ProviderOptions } from './provider.js';
 import { type Scenario, Scenarios } from './scenarios.js';
 
-// The fake provider, and later the fake marketplaces, on one port. Keep it free of frameworks.
+// The fake provider and mail service, and later the fake marketplaces, on one port. Keep it free
+// of frameworks.
 
 export interface MockOptions extends ProviderOptions {
   /** 0 picks a free one. */
@@ -56,11 +57,15 @@ export async function startMocks(
     scenarios,
   );
 
+  /** Every mail taken, oldest first. */
+  const mails: unknown[] = [];
+
   const controls: Record<string, (body: Record<string, unknown>) => string | undefined> = {
     'POST /_scenario': (body) => scenarios.add(body as unknown as Scenario),
     'POST /_reset': () => {
       scenarios.clear();
       provider.reset();
+      mails.length = 0;
       return undefined;
     },
     'POST /_orders/status': ({ orderNo, status }) => provider.changeStatus(orderNo, status),
@@ -74,12 +79,19 @@ export async function startMocks(
     const route = `${request.method} ${request.url}`;
     if (route === 'GET /health') return send(200, { status: 'ok' });
     if (route === 'GET /_orders') return send(200, provider.list());
+    if (route === 'GET /_mail') return send(200, mails);
 
     const body = await readJson(request);
     const control = controls[route];
     if (control) {
       const problem = body ? control(body) : 'the body is not a JSON object';
       return problem ? send(400, { error: problem }) : send(200, {});
+    }
+    if (route === 'POST /mail') {
+      if (!body) return send(400, { error: 'the body is not a JSON object' });
+      if (scenarios.take('mail') === 'fail') return send(500, { error: 'mail failed' });
+      mails.push(body);
+      return send(200, {});
     }
     if (request.method === 'POST' && request.url?.startsWith('/openapi/')) {
       const path = request.url.slice('/openapi/'.length);

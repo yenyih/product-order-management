@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { loadConfig, websiteConfig } from './config.js';
+import { loadConfig, orderPageConfig, websiteConfig } from './config.js';
 
 beforeEach(() => {
   vi.stubEnv('DATABASE_URL', 'postgresql://localhost/none');
@@ -45,4 +45,16 @@ it('limits website orders to 50 units unless told otherwise', () => {
 it('needs the API key of the website', () => {
   vi.stubEnv('WEBSITE_API_KEY', '');
   expect(() => websiteConfig()).toThrow('Missing environment variable WEBSITE_API_KEY');
+});
+
+it('reads the order page settings, without a slash at the end of the address', () => {
+  vi.stubEnv('ORDER_PAGE_SECRET', 's'.repeat(32));
+  vi.stubEnv('ORDER_PAGE_URL', 'https://shop.example/order/');
+  expect(orderPageConfig()).toEqual({ secret: 's'.repeat(32), url: 'https://shop.example/order' });
+});
+
+it.each(['', 'too-short', 's'.repeat(31)])('rejects ORDER_PAGE_SECRET "%s"', (value) => {
+  vi.stubEnv('ORDER_PAGE_SECRET', value);
+  vi.stubEnv('ORDER_PAGE_URL', 'https://shop.example/order');
+  expect(() => orderPageConfig()).toThrow('ORDER_PAGE_SECRET');
 });

@@ -94,6 +94,13 @@ describe('masking of text', () => {
 });
 
 describe('limits', () => {
+  it('hides the token in an emailed link', () => {
+    const token = 'x-_1'.repeat(10) + 'abc';
+    const { msg } = logged(`Sending http://localhost:3001/order/${token}.`);
+    expect(msg).toBe('Sending http://localhost:3001/order/[redacted].');
+    expect(logged('GET /v1/order/WEB-1001').msg).toBe('GET /v1/order/WEB-1001');
+  });
+
   it('copes with circular references', () => {
     const value: Record<string, unknown> = { id: 1 };
     value.self = value;

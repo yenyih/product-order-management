@@ -69,6 +69,21 @@ export function websiteConfig() {
   };
 }
 
+/** What links to the order page are made of. Only processes that send them have to set these. */
+export function orderPageConfig() {
+  const secret = required('ORDER_PAGE_SECRET');
+  // It is a secret, so the error doesn't repeat it.
+  if (secret.length < 32) {
+    throw new Error('Invalid ORDER_PAGE_SECRET: use at least 32 characters');
+  }
+  return { secret, url: required('ORDER_PAGE_URL').replace(/\/+$/, '') };
+}
+
+/** Where emails are posted to. Only processes that send them have to set it. */
+export function mailUrl(): string {
+  return required('MAIL_URL');
+}
+
 /** What the provider signs its webhooks with. Only the API has to set it. */
 export function webhookSecret(): string {
   return required('PROVIDER_WEBHOOK_SECRET');

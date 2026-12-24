@@ -18,11 +18,13 @@ export interface TestProviderMock extends Mocks {
       imsi?: string;
     }[]
   >;
+  /** The emails it was sent, oldest first. */
+  mails: () => Promise<{ to: string; subject: string; text: string }[]>;
   reset: () => Promise<void>;
 }
 
 /**
- * Starts the provider mock on a random port and points the client at it: create the client, or
+ * Starts the mocks on a random port and points the client and the mailer at them: create those, or
  * the worker, after this. It sends no webhooks unless `webhookUrl` is given.
  */
 export async function startTestProvider(
@@ -36,6 +38,8 @@ export async function startTestProvider(
   });
   const before = process.env.PROVIDER_BASE_URL;
   process.env.PROVIDER_BASE_URL = `${mocks.url}/openapi`;
+  const mailBefore = process.env.MAIL_URL;
+  process.env.MAIL_URL = `${mocks.url}/mail`;
 
   const control = async (path: string, body?: object) => {
     const response = await fetch(`${mocks.url}/${path}`, {
@@ -55,12 +59,14 @@ export async function startTestProvider(
       await control('_orders/status', { orderNo, status });
     },
     orders: () => control('_orders') as ReturnType<TestProviderMock['orders']>,
+    mails: () => control('_mail') as ReturnType<TestProviderMock['mails']>,
     reset: async () => {
       await control('_reset', {});
     },
     close: async () => {
       await mocks.close();
       process.env.PROVIDER_BASE_URL = before;
+      process.env.MAIL_URL = mailBefore;
     },
   };
 }

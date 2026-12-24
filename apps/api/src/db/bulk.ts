@@ -36,9 +36,9 @@ export async function lockUnitPurchases(tx: Tx, unitId: string): Promise<EsimPur
 export function lockOrderUnits(
   tx: Tx,
   orderId: string,
-): Promise<{ id: string; status: UnitStatus }[]> {
+): Promise<{ id: string; status: UnitStatus; deliveryHold: boolean }[]> {
   return tx.$queryRaw`
-    SELECT u.id, u.status FROM "EsimUnit" u JOIN "OrderItem" i ON i.id = u."orderItemId"
+    SELECT u.id, u.status, u."deliveryHold" FROM "EsimUnit" u JOIN "OrderItem" i ON i.id = u."orderItemId"
     WHERE i."orderId" = ${orderId}::uuid ORDER BY u.id FOR UPDATE OF u`;
 }
 

@@ -168,6 +168,23 @@ export async function refreshOrderStatuses(
   await refreshStatuses(tx, orderIds, remove, []);
 }
 
+/**
+ * Drops the open facts of `code` that aren't among `current`: what they are about has ended. False
+ * if none is left open.
+ */
+export async function keepOpenFacts(
+  tx: Tx,
+  orderId: string,
+  code: AcknowledgeableReason,
+  current: RaisedReason[],
+): Promise<boolean> {
+  const open = { orderId, code, acknowledgedAt: null };
+  await tx.attentionFact.deleteMany({
+    where: { ...open, facts: { notIn: current.map(({ facts }) => facts) } },
+  });
+  return (await tx.attentionFact.count({ where: open })) > 0;
+}
+
 /** For codes that have ended, so that staff aren't shown old facts when the code comes back. */
 async function forgetOpenFacts(
   tx: Tx,

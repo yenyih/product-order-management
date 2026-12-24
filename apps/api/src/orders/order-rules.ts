@@ -163,9 +163,6 @@ export function canAcknowledge(order: OrderState, code: AttentionReason): boolea
     case 'PAID_AFTER_CANCEL':
     case 'CONFIRM_FAILED':
       return true;
-    case 'ORDER_CHANGED':
-      // Units held because of the difference would wait for ever, and nothing would show it.
-      return order.cancelledAt !== null || neverBought(order).length === 0;
     case 'PURCHASE_FAILED': {
       const failed = unitsOf(order).filter(({ status }) => status === 'FAILED');
       return failed.length === failedAndUnwanted(order).length;
@@ -173,6 +170,9 @@ export function canAcknowledge(order: OrderState, code: AttentionReason): boolea
     // Nothing is bought for a cancelled order, so there is nothing to decide any more.
     case 'UNKNOWN_SKU':
       return order.cancelledAt !== null;
+    // Held units would wait for ever, and nothing would show it. An unknown item would be bought as
+    // soon as it is identified.
+    case 'ORDER_CHANGED':
     case 'FIRST_SEEN_LATE':
       return (
         order.cancelledAt !== null || (neverBought(order).length === 0 && !hasUnknownItem(order))

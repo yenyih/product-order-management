@@ -50,6 +50,28 @@ function check(refusal: Refusal | null): void {
   if (refusal) throw new ApiError(HttpStatus.CONFLICT, refusal);
 }
 
+/** Why units are held when an order is paid. */
+const HELD_CODES: AttentionReason[] = ['FIRST_SEEN_LATE', 'ORDER_CHANGED'];
+
+/** Throws if one of `codes` has an open fact that isn't among those `seen`. */
+async function checkNothingNew(
+  tx: Tx,
+  orderId: string,
+  codes: AttentionReason[],
+  seen: string[],
+): Promise<void> {
+  const unseen = await tx.attentionFact.findMany({
+    where: { orderId, code: { in: codes }, acknowledgedAt: null, id: { notIn: seen } },
+    select: { code: true },
+  });
+  if (unseen.length === 0) return;
+  throw new ApiError(HttpStatus.CONFLICT, {
+    code: 'CHANGED_SINCE',
+    message: 'This has changed, look again',
+    details: codes.filter((code) => unseen.some((fact) => fact.code === code)),
+  });
+}
+
 const eventsFor = (type: OutboxEventInput['type'], ids: string[]): OutboxEventInput[] =>
   ids.map((entityId) => ({ type, entityId }));
 
@@ -98,19 +120,23 @@ export class OrderActions {
 
   /**
    * Cancels what was held back when the order was paid, as someone has served the buyer without us.
-   * An unknown item keeps the codes: units that it gets later must be held too.
+   * An unknown item keeps the codes: units that it gets later must be held too. `factIds` are those
+   * that staff were shown about the held units.
    */
-  closeHeldUnits(orderId: string, reason: string, actorId: string): Promise<{ unitIds: string[] }> {
+  closeHeldUnits(
+    orderId: string,
+    { reason, factIds: seen }: { reason: string; factIds: string[] },
+    actorId: string,
+  ): Promise<{ unitIds: string[] }> {
     return this.run(orderId, actorId, async (tx, order, done) => {
       check(refuseClosing(order));
+      await checkNothingNew(tx, orderId, HELD_CODES, seen);
       const unitIds = neverBought(order);
       await tx.esimUnit.updateMany({
         where: { id: { in: unitIds } },
         data: { status: 'CANCELLED' },
       });
-      const settled: AttentionReason[] = hasUnknownItem(order)
-        ? []
-        : ['FIRST_SEEN_LATE', 'ORDER_CHANGED'];
+      const settled = hasUnknownItem(order) ? [] : HELD_CODES;
       const codes = reasonsOf(order.attentionReason).filter((code) => settled.includes(code));
       const now = await this.clock.now(tx);
       const factIds = await acknowledgeReasons(tx, orderId, codes, { actorId, now });
@@ -309,21 +335,7 @@ export class OrderActions {
       const codes = reasonsOf(order.attentionReason).filter((code) =>
         asked.some((each) => each.code === code),
       );
-      const seen = new Set(asked.flatMap(({ factIds }) => factIds));
-      const open = await tx.attentionFact.findMany({
-        where: { orderId, code: { in: codes }, acknowledgedAt: null },
-        select: { id: true, code: true },
-      });
-      const changed = codes.filter((code) =>
-        open.some((fact) => fact.code === code && !seen.has(fact.id)),
-      );
-      if (changed.length > 0) {
-        throw new ApiError(HttpStatus.CONFLICT, {
-          code: 'CHANGED_SINCE',
-          message: 'This has changed, look again',
-          details: changed,
-        });
-      }
+      await checkNothingNew(tx, orderId, codes, asked.flatMap(({ factIds }) => factIds));
       const unfinished = codes.filter((code) => !canAcknowledge(order, code));
       if (unfinished.length > 0) {
         throw new ApiError(HttpStatus.CONFLICT, {

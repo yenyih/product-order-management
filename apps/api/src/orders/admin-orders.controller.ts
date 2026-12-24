@@ -47,11 +47,13 @@ const listQuery = z.strictObject({
 const identifyInput = z.strictObject({ productId: id });
 const resendInput = z.strictObject({ orderIds: z.array(id).min(1).max(MAX_BULK) });
 const emailInput = z.strictObject({ email });
-const closeInput = z.strictObject({ reason: z.string().trim().pipe(text(500)) });
-/** Codes with the facts that the order's page showed for them. */
+/** Facts that the order's page showed. */
+const factIds = z.array(id).max(MAX_FACTS);
+const closeInput = z.strictObject({ reason: z.string().trim().pipe(text(500)), factIds });
+/** Codes with the facts that were shown for them. */
 const acknowledgeInput = z.strictObject({
   codes: z
-    .array(z.strictObject({ code: attentionCode, factIds: z.array(id).max(MAX_FACTS) }))
+    .array(z.strictObject({ code: attentionCode, factIds }))
     .min(1)
     .max(ATTENTION_CODES.length),
 });
@@ -110,8 +112,8 @@ export class AdminOrdersController {
     @Param('id') orderId: string,
     @Body() body: unknown,
   ) {
-    const { reason } = parseInput(closeInput, body);
-    return this.actions.closeHeldUnits(parseInput(id, orderId), reason, staff.id);
+    const { reason, factIds } = parseInput(closeInput, body);
+    return this.actions.closeHeldUnits(parseInput(id, orderId), { reason, factIds }, staff.id);
   }
 
   @Post(':id/items/:itemId/identify')

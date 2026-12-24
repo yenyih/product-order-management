@@ -2,6 +2,7 @@ import type { Tx } from '../db/transaction.js';
 import { Prisma } from '../generated/prisma/client.js';
 import {
   type AttentionReason,
+  keepOpenFacts,
   raise,
   type RaisedReason,
   refreshOrderStatus,
@@ -68,7 +69,22 @@ export async function soldForEndedUnits(tx: Tx, purchaseIds: string[]): Promise<
         WHERE f."orderId" = o.id AND f.code = 'PURCHASE_FAILED'
           AND f."acknowledgedAt" >= LEAST(o."cancelledAt", i."cancelledAt")))
     ORDER BY p.id`;
-  return rows.map((row) => raise('BOUGHT_FOR_ENDED_UNIT', [row.id, row.failureDisprovedAt]));
+  return rows.map(endedUnitFact);
+}
+
+/** Names one sale: another one of the same purchase has another time. */
+const endedUnitFact = (sale: { id: string; failureDisprovedAt: Date | null }) =>
+  raise('BOUGHT_FOR_ENDED_UNIT', [sale.id, sale.failureDisprovedAt]);
+
+/** Every sale of the order that its cancelled and refunded units have now. */
+async function salesOfEndedUnits(tx: Tx, orderId: string): Promise<RaisedReason[]> {
+  const rows = await tx.$queryRaw<{ id: string; failureDisprovedAt: Date | null }[]>`
+    SELECT p.id, p."failureDisprovedAt" FROM "EsimPurchase" p
+    JOIN "EsimUnit" u ON u.id = p."unitId" JOIN "OrderItem" i ON i.id = u."orderItemId"
+    WHERE i."orderId" = ${orderId}::uuid AND u.status IN ('CANCELLED', 'REFUNDED') AND (
+      p.status IN ('SUCCEEDED', 'SURPLUS') OR p."boughtLateAt" IS NOT NULL
+      OR (p.status = 'SUBMITTED' AND p."providerOrderNo" IS NOT NULL))`;
+  return rows.map(endedUnitFact);
 }
 
 /**
@@ -82,14 +98,13 @@ export async function refreshOrder(
   add: (PurchaseReason | RaisedReason)[] = [],
 ): Promise<void> {
   const [found] = await tx.$queryRaw<
-    [{ failed: boolean; failures: string[]; late: string[]; surplus: string[]; ended: boolean }]
+    [{ failed: boolean; failures: string[]; late: string[]; surplus: string[] }]
   >`
     WITH unit AS (
       SELECT u.id, u.status FROM "EsimUnit" u JOIN "OrderItem" i ON i.id = u."orderItemId"
       WHERE i."orderId" = ${orderId}::uuid
     ), purchase AS (
-      SELECT p.id, p.status, p."boughtLateAt", p."failureDisprovedAt", p."resolvedAt",
-             p."providerOrderNo", unit.status AS unit_status
+      SELECT p.id, p.status, p."boughtLateAt", p."failureDisprovedAt", p."resolvedAt"
       FROM "EsimPurchase" p JOIN unit ON unit.id = p."unitId"
     )
     SELECT EXISTS (SELECT 1 FROM unit WHERE status = 'FAILED') AS failed,
@@ -98,16 +113,15 @@ export async function refreshOrder(
       ARRAY(SELECT id || ' ' || "boughtLateAt" FROM purchase
             WHERE "boughtLateAt" IS NOT NULL ORDER BY id) AS late,
       ARRAY(SELECT id || ' ' || COALESCE("failureDisprovedAt"::text, '') FROM purchase
-            WHERE status = 'SURPLUS' AND "boughtLateAt" IS NULL ORDER BY id) AS surplus,
-      EXISTS (
-        SELECT 1 FROM purchase WHERE unit_status IN ('CANCELLED', 'REFUNDED') AND (
-          status IN ('SUCCEEDED', 'SURPLUS') OR "boughtLateAt" IS NOT NULL
-          OR (status = 'SUBMITTED' AND "providerOrderNo" IS NOT NULL))) AS ended`;
+            WHERE status = 'SURPLUS' AND "boughtLateAt" IS NULL ORDER BY id) AS surplus`;
+  const ended = await salesOfEndedUnits(tx, orderId);
   const remove: AttentionReason[] = [];
   if (!found.failed) remove.push('PURCHASE_FAILED');
   if (found.late.length === 0) remove.push('LATE_PURCHASE');
   if (found.surplus.length === 0) remove.push('SURPLUS_ESIM');
-  if (!found.ended) remove.push('BOUGHT_FOR_ENDED_UNIT');
+  if (!(await keepOpenFacts(tx, orderId, 'BOUGHT_FOR_ENDED_UNIT', ended))) {
+    remove.push('BOUGHT_FOR_ENDED_UNIT');
+  }
   if (!(await hasDelay(tx, orderId, now))) remove.push('PURCHASE_DELAYED');
   const about: Record<PurchaseReason, string[]> = {
     PURCHASE_FAILED: found.failures,

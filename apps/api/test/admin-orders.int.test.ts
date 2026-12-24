@@ -469,8 +469,12 @@ describe('buying held units', () => {
 
 describe('closing held units without buying', () => {
   const REASON = 'Served by hand before we took over';
-  const close = (id: string, reason: unknown = REASON) =>
-    act(`orders/${id}/close-held-units`, { reason });
+  /** As someone does who has just opened the order, unless they saw other facts. */
+  const close = async (id: string, factIds?: string[]) => {
+    const { FIRST_SEEN_LATE = [], ORDER_CHANGED = [] } = factIds ? {} : await openFacts(id);
+    const seen = factIds ?? [...FIRST_SEEN_LATE, ...ORDER_CHANGED];
+    return act(`orders/${id}/close-held-units`, { reason: REASON, factIds: seen });
+  };
 
   it('cancels them once, and says who decided it and why', async () => {
     const received = order({ isLate: true, items: [line('1', sku, 2)] });
@@ -478,7 +482,7 @@ describe('closing held units without buying', () => {
     expect((await detail(id)).actions).toContain('close-held-units');
     const { FIRST_SEEN_LATE: factIds } = await openFacts(id);
     await forget();
-    const replies = await Promise.all([1, 2].map(async () => close(id)));
+    const replies = await Promise.all([1, 2].map(async () => close(id, factIds)));
     const [done, again] = replies.sort((a, b) => a.status - b.status);
     const units = await unitsOf(id);
     const unitIds = units.map((unit) => unit.id);
@@ -553,10 +557,11 @@ describe('closing held units without buying', () => {
     const id = await takeIn(received);
     const replies = await Promise.all(
       [undefined, '', '   ', 'x'.repeat(501), 7].map(async (reason) =>
-        act(`orders/${id}/close-held-units`, { reason }),
+        act(`orders/${id}/close-held-units`, { reason, factIds: [] }),
       ),
     );
     expect(replies.map(({ status }) => status)).toEqual(Array(5).fill(400));
+    expect((await act(`orders/${id}/close-held-units`, { reason: REASON })).status).toBe(400);
     const [unit] = await unitsOf(id);
     await createPurchase(db, unit!.id, { status: 'CANCELLED' });
     expect(await close(id)).toEqual(refused('NOTHING_TO_CLOSE'));
@@ -564,8 +569,22 @@ describe('closing held units without buying', () => {
     expect(await close(id)).toEqual(refused('ORDER_CANCELLED'));
     const unpaid = await takeIn(order({ paymentState: 'UNPAID', paidAt: null }));
     expect(await close(unpaid)).toEqual(refused('ORDER_NOT_PAID'));
-    expect(await close(UNKNOWN_ID)).toEqual(refused('ORDER_NOT_FOUND', 404));
+    expect(await close(UNKNOWN_ID, [])).toEqual(refused('ORDER_NOT_FOUND', 404));
     expect(await audits()).toEqual([]);
+  });
+
+  it('is refused if the marketplace has reported something else than staff saw', async () => {
+    const received = order({ isLate: true });
+    const id = await takeIn(received);
+    const { FIRST_SEEN_LATE: seen } = await openFacts(id);
+    await takeIn({ ...received, items: [line('1', sku, 3)] });
+    const reply = await close(id, seen);
+    expect(reply).toEqual(refused('CHANGED_SINCE'));
+    expect(reply.body.details).toEqual(['ORDER_CHANGED']);
+    expect(await unitsOf(id)).toMatchObject([{ status: 'PENDING', deliveryHold: true }]);
+    expect(await audits()).toEqual([]);
+    expect((await close(id)).status).toBe(200);
+    expect(await orderOf(id)).toMatchObject({ status: 'CANCELLED', attentionReason: null });
   });
 });
 
@@ -847,6 +866,17 @@ describe('acknowledging', () => {
     expect(await attention(id)).toEqual({ ORDER_CHANGED: ['acknowledge'] });
   });
 
+  it('is refused for ORDER_CHANGED while an item is unknown, which would then be bought', async () => {
+    const received = order({ items: [line('1', sku), line('2', 'NEW-3')] });
+    const id = await takeIn(received);
+    await takeIn({ ...received, items: [line('1', sku, 2), line('2', 'NEW-3')] });
+    expect(await attention(id)).toMatchObject({ ORDER_CHANGED: [] });
+    const reply = await acknowledge(id, 'ORDER_CHANGED');
+    expect(reply).toEqual(refused('CODE_NEEDS_WORK'));
+    await takeIn({ ...received, paymentState: 'CANCELLED' });
+    expect((await acknowledge(id, 'ORDER_CHANGED')).status).toBe(200);
+  });
+
   it('names the facts seen, and is refused if there are others by then', async () => {
     const received = order();
     const id = await takeIn(received);
@@ -1067,9 +1097,9 @@ describe('acknowledging', () => {
 describe('an eSIM sold for a unit that is over', () => {
   const CODE = 'BOUGHT_FOR_ENDED_UNIT';
   const esim = { orderNo: 'PV-LATE', iccid: 'LATE-1', qrCode: 'LPA:1$late' };
-  const apply = (idempotencyKey: string, code: string) =>
+  const apply = (idempotencyKey: string, code: string, orderNo = esim.orderNo) =>
     worker.app.get(IssueService).applyResult(
-      code === '0000' ? { idempotencyKey, code, esim } : { idempotencyKey, code, orderNo: esim.orderNo },
+      code === '0000' ? { idempotencyKey, code, esim } : { idempotencyKey, code, orderNo },
     );
   /** Staff note that nothing was bought for a cancelled order, whose unit is cancelled with that. */
   const giveUp = async (received: NormalisedOrder, id: string) => {
@@ -1170,6 +1200,34 @@ describe('an eSIM sold for a unit that is over', () => {
     await db.esimPurchase.update({ where: { id: first.id }, data: { providerOrderNo: null } });
     await apply(first.idempotencyKey, '0000');
     expect(await attention(id)).toEqual({ SURPLUS_ESIM: ['acknowledge'], [CODE]: ['acknowledge'] });
+  });
+
+  it('is no longer shown for a sale that was taken back, although another one stands', async () => {
+    const { id, units } = await issued({ quantity: 2 });
+    const unitIds = units.map((unit) => unit.id);
+    await db.esimPurchase.updateMany({
+      data: { status: 'SUBMITTED', providerOrderNo: null, iccid: null, qrCode: null },
+    });
+    await db.esimUnit.updateMany({ data: { status: 'REFUNDED' } });
+    const purchases = await db.esimPurchase.findMany({ where: { unitId: { in: unitIds } } });
+    // Both failed, and were sold after all. Their eSIMs aren't here yet.
+    await Promise.all(purchases.map((each) => apply(each.idempotencyKey, '5044', each.id)));
+    const failed = await db.esimPurchase.findMany();
+    await Promise.all(
+      failed.map(({ id: purchaseId, unitId, providerOrderNo, failureReportedAt }) =>
+        worker.app.get(LatePurchaseService).saveLatePurchases(unitId, [
+          { id: purchaseId, orderNo: providerOrderNo!, known: { providerOrderNo, failureReportedAt } },
+        ]),
+      ),
+    );
+    const before = (await openFacts(id))[CODE]!;
+    expect(before).toHaveLength(2);
+    await apply(purchases[0]!.idempotencyKey, '5044', purchases[0]!.id);
+    const after = (await openFacts(id))[CODE]!;
+    expect(after).toHaveLength(1);
+    expect(before).toContain(after[0]);
+    await apply(purchases[1]!.idempotencyKey, '5044', purchases[1]!.id);
+    expect(await openFacts(id)).not.toHaveProperty(CODE);
   });
 
   it('is left to CANCELLED_AFTER_PURCHASE when that was raised for this purchase', async () => {

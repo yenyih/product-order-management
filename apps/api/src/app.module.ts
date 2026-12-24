@@ -13,6 +13,7 @@ import { WebsiteOrdersModule } from './orders/website-orders.controller.js';
 import { OutboxModule } from './outbox/outbox.module.js';
 import { AdminRefundsModule } from './refunds/admin-refunds.controller.js';
 import { WebsiteRefundsModule } from './refunds/website-refunds.controller.js';
+import { ReportsModule } from './reports/reports.controller.js';
 import { ValkeyModule } from './valkey/valkey.module.js';
 import { MarketplaceWebhookModule } from './webhooks/marketplace-webhook.controller.js';
 import { ProviderWebhookModule } from './webhooks/provider-webhook.controller.js';
@@ -33,6 +34,7 @@ import { ProviderWebhookModule } from './webhooks/provider-webhook.controller.js
     AdminOrdersModule,
     AdminRefundsModule,
     AdminFetchesModule,
+    ReportsModule,
   ],
   controllers: [HealthController],
   providers: [{ provide: APP_FILTER, useClass: ApiErrorFilter }],

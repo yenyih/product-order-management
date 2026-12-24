@@ -1,0 +1,582 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { PrismaService } from '../src/db/prisma.service.js';
+import { lockOrders } from '../src/db/bulk.js';
+import { FinanceService } from '../src/finance/finance.service.js';
+import { endedUnitFact } from '../src/fulfilment/purchase-attention.js';
+import type { Channel, Prisma } from '../src/generated/prisma/client.js';
+import { startTestApp, type TestApp } from './helpers/containers.js';
+import { countQueries } from './helpers/count-queries.js';
+import { createOrder, createProduct, createPurchase } from './helpers/factories.js';
+import { createUser } from './helpers/staff.js';
+import { startTestWorker, type TestWorker } from './helpers/worker.js';
+
+let testApp: TestApp;
+let db: PrismaService;
+let worker: TestWorker;
+let staffId: string;
+/** Costs USD 2.88, and sells at MYR 17.28. */
+let productId: string;
+
+beforeAll(async () => {
+  testApp = await startTestApp();
+  db = testApp.db;
+  worker = await startTestWorker();
+  staffId = (await createUser(db, 'FINANCE')).id;
+  productId = (await createProduct(db)).id;
+});
+
+afterAll(async () => {
+  await worker?.close();
+  await testApp?.close();
+});
+
+beforeEach(async () => {
+  await db.$executeRaw`TRUNCATE "Order", "OutboxEvent", "ChannelConfig" CASCADE`;
+  await db.channelConfig.createMany({
+    data: (['WEBSITE', 'SHOPEE', 'LAZADA'] as const).map((channel) => ({
+      channel,
+      maxTiers: 2,
+      estimatedFeePct: channel === 'WEBSITE' ? '0' : '10',
+    })),
+  });
+});
+
+afterEach(() => vi.restoreAllMocks());
+
+const finance = () => worker.app.get(FinanceService);
+
+type UnitData = Partial<Prisma.EsimUnitUncheckedCreateInput>;
+type PurchaseData = Partial<Prisma.EsimPurchaseUncheckedCreateInput>;
+interface Sold {
+  id: string;
+  channel: Channel;
+  item: { id: string };
+  units: { id: string }[];
+}
+
+/** A paid order whose units are delivered, unless told otherwise. */
+async function sell(
+  {
+    quantity = 1,
+    unit = {},
+    purchase = {},
+    ...data
+  }: {
+    quantity?: number;
+    unit?: UnitData;
+    /** Null for none. */
+    purchase?: PurchaseData | null;
+  } & Partial<Prisma.OrderUncheckedCreateInput> = {},
+): Promise<Sold> {
+  const order = await createOrder(db, { quantity, productId, paidAt: new Date(), ...data });
+  await setUnits(order, unit, purchase);
+  return order;
+}
+async function setUnits(
+  { item, units }: Pick<Sold, 'item' | 'units'>,
+  unit: UnitData,
+  purchase: PurchaseData | null,
+) {
+  await db.esimUnit.updateMany({
+    where: { orderItemId: item.id },
+    data: { status: 'DELIVERED', ...unit },
+  });
+  if (!purchase) return;
+  await Promise.all(units.map(({ id }) => createPurchase(db, id, { status: 'SUCCEEDED', ...purchase })));
+}
+/** Another item of the same order, delivered too. */
+async function addItem(order: Sold, unitPriceMyr = '17.28', line = '2'): Promise<Sold> {
+  const item = await db.orderItem.create({
+    data: {
+      orderId: order.id,
+      externalLineId: line,
+      sku: 'OTHER',
+      productId,
+      titleSnapshot: 'Other',
+      unitPriceMyr,
+      quantity: 1,
+    },
+  });
+  const units = [await db.esimUnit.create({ data: { orderItemId: item.id, unitIndex: 1 } })];
+  await setUnits({ item, units }, {}, {});
+  return { ...order, item, units };
+}
+
+let lastKey = 0;
+/** A refund of one unit that is done, unless told otherwise. */
+async function refund(
+  order: Sold,
+  {
+    unit = 0,
+    line = {},
+    ...data
+  }: { unit?: number; line?: Partial<Prisma.RefundLineUncheckedCreateInput> } & Partial<Prisma.RefundUncheckedCreateInput> = {},
+) {
+  const { id, channel, item, units } = order;
+  const status = data.status ?? 'CLOSED';
+  const { id: refundId } = await db.refund.create({
+    data: {
+      orderId: id,
+      channel,
+      ...(channel === 'WEBSITE'
+        ? { requestKey: `KEY-${++lastKey}` }
+        : { externalRefundId: `R${++lastKey}` }),
+      status,
+      reason: 'test',
+      ...(status === 'CLOSED' || status === 'BUYER_REFUNDED' ? { buyerRefundedAt: new Date() } : {}),
+      ...data,
+    },
+  });
+  const isApplied = status !== 'REQUESTED' && status !== 'REJECTED';
+  return db.refundLine.create({
+    data: {
+      refundId,
+      orderId: id,
+      orderItemId: item.id,
+      unitId: units[unit]!.id,
+      buyerRefundMyr: '17.28',
+      creditStatus: 'NOT_NEEDED',
+      ...(isApplied && line.unitId !== null && { appliedAt: new Date() }),
+      ...line,
+    },
+  });
+}
+const recorded = (providerCreditUsd: string) =>
+  ({ providerCreditUsd, creditStatus: 'RECORDED', creditRecordedById: staffId }) as const;
+
+/** What the marketplace says, by the item that each amount names. */
+async function settle(
+  { id, channel }: Sold,
+  amounts: string | [itemId: string | null, amountMyr: string][],
+  data: Partial<Prisma.OrderSettlementUncheckedCreateInput> = {},
+) {
+  const entries = typeof amounts === 'string' ? [[null, amounts] as const] : amounts;
+  await db.orderSettlement.deleteMany({ where: { orderId: id } });
+  await db.settlementEntry.deleteMany({ where: { orderId: id } });
+  await db.orderSettlement.create({
+    data: { orderId: id, isFinal: true, readAt: new Date(), ...data },
+  });
+  await db.settlementEntry.createMany({
+    data: entries.map(([orderItemId, amountMyr], index) => ({
+      orderId: id,
+      orderItemId,
+      amountMyr,
+      source: channel as 'SHOPEE',
+      externalId: `${id}-${index}`,
+      type: 'test',
+      occurredAt: new Date(),
+    })),
+  });
+}
+
+/** What is saved per item, by line. */
+async function rowsOf({ id }: { id: string }) {
+  const rows = await db.orderItemFinance.findMany({
+    where: { orderId: id },
+    orderBy: { orderItem: { externalLineId: 'asc' } },
+  });
+  return rows.map((row) => ({
+    earned: row.earnedMyr.toFixed(2),
+    cost: row.costMyr.toFixed(2),
+    credit: row.providerCreditMyr.toFixed(2),
+    refund: row.buyerRefundMyr.toFixed(2),
+    profit: row.profitMyr.toFixed(2),
+    state: row.state,
+    open: row.openReasons,
+  }));
+}
+async function calculate(order: { id: string }) {
+  await finance().recompute([order.id]);
+  return rowsOf(order);
+}
+
+describe('the profit of an order', () => {
+  it('is an estimate while the marketplace says nothing', async () => {
+    const order = await sell({ orderedAt: new Date('2026-01-31T16:30:00Z') });
+    expect(await calculate(order)).toEqual([
+      {
+        earned: '15.55',
+        cost: '11.52',
+        credit: '0.00',
+        refund: '0.00',
+        profit: '4.03',
+        state: 'ESTIMATED',
+        open: ['SETTLEMENT_NOT_FINAL'],
+      },
+    ]);
+    const { destinationId } = await db.providerProduct.findUniqueOrThrow({ where: { id: productId } });
+    // In Malaysia it was February already.
+    expect(await db.orderItemFinance.findFirst()).toMatchObject({
+      orderDate: new Date('2026-02-01'),
+      channel: 'SHOPEE',
+      productId,
+      destinationId,
+      settlementReadAt: null,
+    });
+  });
+
+  it('uses the final figure, and the credit that was recorded', async () => {
+    const order = await sell({ unit: { status: 'REFUNDED' } });
+    await refund(order, { line: recorded('1.00') });
+    await settle(order, '0');
+    expect(await calculate(order)).toMatchObject([
+      { earned: '0.00', credit: '4.00', refund: '17.28', profit: '-7.52', state: 'FINAL', open: [] },
+    ]);
+    expect(await db.orderItemFinance.findFirst()).toMatchObject({
+      feePct: null,
+      settlementReadAt: expect.any(Date),
+    });
+  });
+
+  it('subtracts a refund from an estimate only', async () => {
+    const order = await sell({ quantity: 3 });
+    await db.esimUnit.update({ where: { id: order.units[0]!.id }, data: { status: 'REFUNDED' } });
+    await refund(order, { line: recorded('2.88') });
+    expect(await calculate(order)).toMatchObject([{ profit: '6.34', state: 'ESTIMATED' }]);
+    await settle(order, '30.00');
+    expect(await calculate(order)).toMatchObject([
+      { earned: '30.00', refund: '17.28', profit: '6.96', state: 'FINAL' },
+    ]);
+  });
+
+  it('subtracts refunds from what the website earned', async () => {
+    const order = await sell({ channel: 'WEBSITE', quantity: 2 });
+    await refund(order, { line: recorded('2.88') });
+    expect(await calculate(order)).toMatchObject([
+      { earned: '17.28', cost: '23.04', credit: '11.52', profit: '5.76', state: 'FINAL' },
+    ]);
+  });
+
+  it('splits a figure between two items, of which one is refunded', async () => {
+    const order = await sell();
+    const second = await addItem(order, '30.00');
+    await refund(second, { line: { buyerRefundMyr: '30.00' } });
+    await settle(order, '15.55');
+    expect(await calculate(order)).toMatchObject([
+      { earned: '15.55', profit: '4.03' },
+      { earned: '0.00', profit: '-11.52' },
+    ]);
+  });
+
+  it('gives items what names them, and splits the rest', async () => {
+    const order = await sell({ channel: 'LAZADA' });
+    const second = await addItem(order);
+    const amounts: [string | null, string][] = [
+      [order.item.id, '17.28'],
+      [order.item.id, '-1.73'],
+      [second.item.id, '-5.00'],
+      [null, '-0.33'],
+    ];
+    await settle(order, amounts);
+    const rows = await calculate(order);
+    expect(rows.map(({ earned }) => earned)).toEqual(['15.39', '-5.17']);
+    expect(rows.map(({ state }) => state)).toEqual(['FINAL', 'FINAL']);
+  });
+
+  it('is not paid, so has no profit, and loses one that no longer applies', async () => {
+    const order = await sell({ paidAt: null });
+    expect(await calculate(order)).toEqual([]);
+    await db.order.update({ where: { id: order.id }, data: { paidAt: new Date() } });
+    expect(await calculate(order)).toHaveLength(1);
+    await db.order.update({ where: { id: order.id }, data: { paidAt: null } });
+    expect(await calculate(order)).toEqual([]);
+  });
+
+  it('follows a changed fee when it is calculated again', async () => {
+    const order = await sell();
+    await calculate(order);
+    await db.channelConfig.update({ where: { channel: 'SHOPEE' }, data: { estimatedFeePct: '20' } });
+    expect(await rowsOf(order)).toMatchObject([{ earned: '15.55' }]);
+    expect(await calculate(order)).toMatchObject([{ earned: '13.82' }]);
+    expect((await db.orderItemFinance.findFirstOrThrow()).feePct!.toString()).toBe('20');
+  });
+
+  it('is calculated by the worker', async () => {
+    const order = await sell();
+    await db.outboxEvent.create({ data: { type: 'finance.stale', entityId: order.id } });
+    await worker.runAllJobs();
+    expect(await rowsOf(order)).toMatchObject([{ profit: '4.03' }]);
+  });
+});
+
+describe('units that are off', () => {
+  it('never earned anything if they were cancelled before we bought', async () => {
+    const order = await sell({
+      cancelledAt: new Date(),
+      unit: { status: 'CANCELLED' },
+      purchase: { status: 'CANCELLED' },
+    });
+    const nothing = { earned: '0.00', cost: '0.00', refund: '0.00', profit: '0.00' };
+    expect(await calculate(order)).toMatchObject([{ ...nothing, state: 'ESTIMATED' }]);
+    await settle(order, '0');
+    expect(await calculate(order)).toMatchObject([{ ...nothing, state: 'FINAL' }]);
+  });
+
+  it('leave only the other item, if one was cancelled', async () => {
+    const order = await sell({ channel: 'WEBSITE' });
+    const second = await addItem(order);
+    await db.orderItem.update({ where: { id: second.item.id }, data: { cancelledAt: new Date() } });
+    await db.esimUnit.update({ where: { id: second.units[0]!.id }, data: { status: 'CANCELLED' } });
+    await db.esimPurchase.updateMany({
+      where: { unitId: second.units[0]!.id },
+      data: { status: 'CANCELLED' },
+    });
+    expect(await calculate(order)).toMatchObject([
+      { earned: '17.28', profit: '5.76', state: 'FINAL' },
+      { earned: '0.00', profit: '0.00', state: 'FINAL' },
+    ]);
+  });
+
+  it('count as sold if a refund covers them', async () => {
+    const order = await sell({
+      channel: 'WEBSITE',
+      quantity: 3,
+      cancelledAt: new Date(),
+      unit: { status: 'CANCELLED' },
+      purchase: null,
+    });
+    await db.esimUnit.update({ where: { id: order.units[0]!.id }, data: { status: 'REFUNDED' } });
+    await createPurchase(db, order.units[0]!.id, { status: 'SUCCEEDED' });
+    await refund(order, { line: { ...recorded('0'), buyerRefundMyr: '10.00' } });
+    expect(await calculate(order)).toMatchObject([
+      { earned: '7.28', cost: '11.52', refund: '10.00', profit: '-4.24', state: 'FINAL' },
+    ]);
+  });
+
+  it('keep their price if staff closed them without buying', async () => {
+    const order = await sell({ channel: 'WEBSITE', unit: { status: 'CANCELLED' }, purchase: null });
+    expect(await calculate(order)).toMatchObject([
+      { earned: '17.28', cost: '0.00', profit: '17.28', state: 'FINAL' },
+    ]);
+  });
+});
+
+describe('what eSIMs cost', () => {
+  const costOf = async (order: Sold) => (await calculate(order))[0]!.cost;
+
+  it('is counted for each that the provider sold us, and not for the others', async () => {
+    const order = await sell({ channel: 'WEBSITE' });
+    const [unit] = order.units;
+    await createPurchase(db, unit!.id, { attemptNo: 2, status: 'SURPLUS', costUsd: '3.00' });
+    await createPurchase(db, unit!.id, { attemptNo: 3, status: 'FAILED', costUsd: '5.00' });
+    await createPurchase(db, unit!.id, { attemptNo: 4, status: 'CANCELLED', costUsd: '5.00' });
+    expect(await costOf(order)).toBe('23.52');
+    await createPurchase(db, unit!.id, {
+      attemptNo: 5,
+      status: 'FAILED',
+      boughtLateAt: new Date(),
+      costUsd: '1.00',
+    });
+    expect(await costOf(order)).toBe('27.52');
+  });
+
+  it.each(['CREATED', 'SUBMITTED'] as const)('is expected for a purchase that is %s', async (status) => {
+    const order = await sell({ unit: { status: 'PENDING' }, purchase: { status } });
+    expect(await costOf(order)).toBe('11.52');
+  });
+
+  it('is expected for units that wait without a purchase', async () => {
+    const held = await sell({ unit: { status: 'PENDING', deliveryHold: true }, purchase: null });
+    expect(await costOf(held)).toBe('11.52');
+    const failed = await sell({ unit: { status: 'FAILED' }, purchase: { status: 'FAILED' } });
+    expect(await costOf(failed)).toBe('11.52');
+    // No one buys for these any more.
+    await db.order.update({ where: { id: failed.id }, data: { cancelledAt: new Date() } });
+    expect(await costOf(failed)).toBe('0.00');
+  });
+
+  it('is rounded once per item, and a full credit cancels it exactly', async () => {
+    const order = await sell({
+      channel: 'WEBSITE',
+      quantity: 3,
+      usdMyrRate: '4.123457',
+      unit: { status: 'REFUNDED' },
+      purchase: { costUsd: '1.11' },
+    });
+    await refund(order, { unit: 0, line: recorded('1.11') });
+    await refund(order, { unit: 1, line: recorded('1.11') });
+    await refund(order, { unit: 2, line: recorded('1.11') });
+    expect(await calculate(order)).toMatchObject([
+      { earned: '0.00', cost: '13.73', credit: '13.73', profit: '0.00' },
+    ]);
+  });
+
+  it('comes back with the credit of a spare eSIM, which is on its purchase', async () => {
+    const order = await sell({ channel: 'WEBSITE' });
+    await createPurchase(db, order.units[0]!.id, {
+      attemptNo: 2,
+      status: 'SURPLUS',
+      providerCreditUsd: '2.00',
+      creditRecordedById: staffId,
+    });
+    expect(await calculate(order)).toMatchObject([
+      { cost: '23.04', credit: '8.00', profit: '2.24', state: 'FINAL' },
+    ]);
+  });
+});
+
+describe('an order is not final', () => {
+  const website = (data: Parameters<typeof sell>[0] = {}) => sell({ channel: 'WEBSITE', ...data });
+  /** What is open, given that this alone keeps it from being final. */
+  const openOf = async (order: Sold) => {
+    const [row] = await calculate(order);
+    expect(row!.state).toBe(row!.open.length === 0 ? 'FINAL' : 'ESTIMATED');
+    return row!.open;
+  };
+
+  it('without a settlement, a final one, or one with the last refund in it', async () => {
+    const order = await sell();
+    const next = { nextReadAt: new Date() };
+    expect(await openOf(order)).toEqual(['SETTLEMENT_NOT_FINAL']);
+    await settle(order, '9.00', { isFinal: false, readAt: null, ...next });
+    expect(await openOf(order)).toEqual(['SETTLEMENT_NOT_FINAL']);
+    await settle(order, '9.00', { isFinal: false, ...next });
+    expect(await openOf(order)).toEqual(['SETTLEMENT_NOT_FINAL']);
+    await settle(order, '9.00', { isStale: true, refundedAt: new Date(), ...next });
+    expect(await openOf(order)).toEqual(['SETTLEMENT_STALE']);
+    expect(await rowsOf(order)).toMatchObject([{ earned: '15.55' }]);
+    await settle(order, '9.00', { isFinal: false });
+    expect(await openOf(order)).toEqual(['SETTLEMENT_GIVEN_UP']);
+    await settle(order, '9.00');
+    expect(await openOf(order)).toEqual([]);
+    expect(await rowsOf(order)).toMatchObject([{ earned: '9.00' }]);
+  });
+
+  it.each(['PENDING', 'PURCHASING', 'ISSUED', 'FAILED'] as const)('while a unit is %s', async (status) => {
+    expect(await openOf(await website({ unit: { status } }))).toEqual(['UNIT_OPEN']);
+  });
+
+  it.each(['CREATED', 'SUBMITTED'] as const)('while a purchase is %s', async (status) => {
+    const order = await website({ unit: { status: 'REFUNDED' }, purchase: { status } });
+    expect(await openOf(order)).toEqual(['PURCHASE_OPEN']);
+  });
+
+  it('while a late sale has no outcome', async () => {
+    const order = await website();
+    const data = { attemptNo: 2, status: 'SURPLUS', boughtLateAt: new Date() } as const;
+    await createPurchase(db, order.units[0]!.id, data);
+    expect(await openOf(order)).toEqual(['PURCHASE_OPEN']);
+  });
+
+  it('with an unknown item, unless that is cancelled', async () => {
+    const order = await website();
+    const { id } = await db.orderItem.create({
+      data: {
+        orderId: order.id,
+        externalLineId: '2',
+        sku: 'UNKNOWN',
+        titleSnapshot: 'Unknown',
+        unitPriceMyr: '5.00',
+        quantity: 1,
+      },
+    });
+    expect(await openOf(order)).toEqual(['UNKNOWN_ITEM']);
+    expect(await rowsOf(order)).toMatchObject([{ earned: '17.28' }, { earned: '5.00', cost: '0.00' }]);
+    await db.orderItem.update({ where: { id }, data: { cancelledAt: new Date() } });
+    expect(await openOf(order)).toEqual([]);
+  });
+
+  it.each([
+    ['REQUESTED', '17.28'],
+    ['APPROVED', '0.00'],
+  ] as const)('while a refund is %s', async (status, earned) => {
+    const order = await website();
+    await refund(order, { status });
+    expect(await openOf(order)).toEqual(['REFUND_OPEN']);
+    expect(await rowsOf(order)).toMatchObject([{ earned }]);
+  });
+
+  it('while no one knows which unit was refunded', async () => {
+    const order = await website();
+    await refund(order, { status: 'BUYER_REFUNDED', line: { unitId: null } });
+    expect(await openOf(order)).toEqual(['REFUND_NEEDS_UNIT']);
+  });
+
+  it('while a credit of the provider is not recorded', async () => {
+    const order = await website({ unit: { status: 'REFUNDED' } });
+    const line = await refund(order, { status: 'BUYER_REFUNDED', line: { creditStatus: 'PENDING' } });
+    expect(await openOf(order)).toEqual(['CREDIT_PENDING']);
+    await db.refundLine.update({ where: { id: line.id }, data: recorded('0') });
+    expect(await openOf(order)).toEqual([]);
+  });
+
+  it('is not held up by refunds that are off', async () => {
+    const order = await website();
+    await refund(order, { status: 'REJECTED', line: { active: false } });
+    expect(await openOf(order)).toEqual([]);
+    expect(await rowsOf(order)).toMatchObject([{ earned: '17.28', refund: '0.00' }]);
+  });
+
+  const flag = (orderId: string, code: string, facts: string, isSeen: boolean) =>
+    db.attentionFact.create({
+      data: {
+        orderId,
+        code,
+        facts,
+        ...(isSeen && { acknowledgedAt: new Date(), acknowledgedById: staffId }),
+      },
+    });
+
+  it('while a second eSIM has no credit and nobody has acknowledged it', async () => {
+    const order = await website();
+    const { id } = await createPurchase(db, order.units[0]!.id, { attemptNo: 2, status: 'SURPLUS' });
+    expect(await openOf(order)).toEqual(['SPARE_ESIM']);
+    await flag(order.id, 'SURPLUS_ESIM', 'first', true);
+    expect(await openOf(order)).toEqual([]);
+    // Another one came since.
+    await flag(order.id, 'SURPLUS_ESIM', 'second', false);
+    expect(await openOf(order)).toEqual(['SPARE_ESIM']);
+    const credit = { providerCreditUsd: '0', creditRecordedById: staffId };
+    await db.esimPurchase.update({ where: { id }, data: credit });
+    expect(await openOf(order)).toEqual([]);
+  });
+
+  it('while an eSIM for an ended unit has no credit, and only another one was acknowledged', async () => {
+    const order = await website({ quantity: 2, unit: { status: 'CANCELLED' } });
+    const [first, second] = await db.esimPurchase.findMany();
+    expect(await openOf(order)).toEqual(['SPARE_ESIM']);
+    await flag(order.id, 'BOUGHT_FOR_ENDED_UNIT', endedUnitFact(first!).facts, true);
+    expect(await openOf(order)).toEqual(['SPARE_ESIM']);
+    await flag(order.id, 'BOUGHT_FOR_ENDED_UNIT', endedUnitFact(second!).facts, true);
+    expect(await openOf(order)).toEqual([]);
+  });
+});
+
+describe('recomputing', () => {
+  it('takes as many statements for 50 orders as for one', async () => {
+    const one = await sell();
+    const many = await Promise.all(Array.from({ length: 50 }, () => sell()));
+    await Promise.all(
+      [one, ...many].map(async (order) => {
+        await settle(order, '10.00');
+        await refund(order, { line: recorded('1.00') });
+      }),
+    );
+    const single = await countQueries(() => finance().recompute([one.id]));
+    const all = await countQueries(() => finance().recompute(many.map(({ id }) => id)));
+    expect(all.count).toBe(single.count);
+    expect(await db.orderItemFinance.count({ where: { state: 'FINAL' } })).toBe(51);
+    // Again, so that rows are updated. No row is added.
+    expect((await countQueries(() => finance().recompute([one.id]))).count).toBe(single.count);
+    expect(await db.orderItemFinance.count()).toBe(51);
+  });
+
+  it('waits for whoever changes the order, and then sees the change', async () => {
+    const order = await sell();
+    let running: Promise<void> | undefined;
+    await testApp.db.runInTransaction(async (tx) => {
+      await lockOrders(tx, [order.id]);
+      running = finance().recompute([order.id]);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      await tx.orderItem.update({ where: { id: order.item.id }, data: { unitPriceMyr: '20.00' } });
+    });
+    await running;
+    expect(await rowsOf(order)).toMatchObject([{ earned: '18.00' }]);
+  });
+
+  it('can run for the same orders at once, in any order', async () => {
+    const ids = (await Promise.all(Array.from({ length: 10 }, () => sell()))).map(({ id }) => id);
+    await Promise.all([ids, ids.toReversed(), ids, ids.toReversed()].map((each) => finance().recompute(each)));
+    expect(await db.orderItemFinance.count()).toBe(10);
+  });
+});

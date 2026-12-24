@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { CatalogueModule } from './catalogue/catalogue.module.js';
 import { ChannelJobsModule } from './channels/channel-jobs.module.js';
 import { DbModule } from './db/db.module.js';
+import { FinanceJobsModule } from './finance/finance.handler.js';
 import { FulfilmentModule } from './fulfilment/fulfilment.module.js';
 import { LoggingModule } from './logging/logging.module.js';
 import { Cleanup } from './outbox/cleanup.js';
@@ -25,6 +26,7 @@ import { InboundModule } from './webhooks/inbound.handler.js';
     InboundModule,
     ChannelJobsModule,
     RefundJobsModule,
+    FinanceJobsModule,
   ],
   // Here rather than in OutboxModule, so the API can't end up with queue connections. On
   // shutdown Nest stops the root module first, so jobs finish before anything they use closes.

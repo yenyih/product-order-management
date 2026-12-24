@@ -321,6 +321,7 @@ model Order {
 
   items       OrderItem[]
   refunds     Refund[]
+  settlement  OrderSettlement?
   settlements SettlementEntry[]
   finances    OrderItemFinance[]
   attention   AttentionFact[]
@@ -603,6 +604,33 @@ model RefundLine {
   @@index([orderItemId])
 }
 
+/// How far we know what a marketplace pays us for a paid order: one row for each, made with the
+/// payment. The amounts are in SettlementEntry. Lock the order before changing it.
+/// Partial index: (nextReadAt) while it is set.
+model OrderSettlement {
+  id              String    @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  orderId         String    @unique @db.Uuid
+  /// The marketplace said that the figure won't change any more. That is about the last read.
+  isFinal         Boolean   @default(false)
+  /// When the last read that worked was started. A refund paid after that may be missing in it.
+  readAt          DateTime? @db.Timestamptz(3)
+  /// Null when nothing is left to read, or when we gave up.
+  nextReadAt      DateTime? @db.Timestamptz(3)
+  /// Reads that failed since the last one that worked, and when the first of them was started.
+  failedReads     Int       @default(0)
+  failingSince    DateTime? @db.Timestamptz(3)
+  /// When the total that buyers got back for this order last changed.
+  refundedAt      DateTime? @db.Timestamptz(3)
+  /// That refund may not be in the figure yet.
+  isStale         Boolean   @default(false)
+  /// The figure from before that refund. Null if there was none.
+  beforeRefundMyr Decimal?  @db.Decimal(12, 2)
+  createdAt       DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime  @default(now()) @updatedAt @db.Timestamptz(3)
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Restrict)
+}
+
 /// What a marketplace says it paid or charged us. Amounts can be negative.
 model SettlementEntry {
   id          String            @id @default(dbgenerated("uuid_v7()")) @db.Uuid
@@ -642,6 +670,13 @@ model OrderItemFinance {
   /// Always earned - cost + provider credit.
   profitMyr         Decimal      @db.Decimal(12, 2)
   state             FinanceState @default(ESTIMATED)
+  /// The fee in `earnedMyr`, as 10 for 10%. Null if that comes from the settlement.
+  feePct            Decimal?     @db.Decimal(12, 6)
+  /// When that settlement was read. Null for an estimate.
+  settlementReadAt  DateTime?    @db.Timestamptz(3)
+  /// Codes of what keeps the order from being FINAL. The same for all of its items. NOT NULL is
+  /// added in the migration.
+  openReasons       String[]     @default([])
   computedAt        DateTime     @default(now()) @db.Timestamptz(3)
   createdAt         DateTime     @default(now()) @db.Timestamptz(3)
   updatedAt         DateTime     @default(now()) @updatedAt @db.Timestamptz(3)

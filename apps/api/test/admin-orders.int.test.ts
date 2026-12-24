@@ -7,6 +7,7 @@ import { ChannelAdapters } from '../src/channels/channels.module.js';
 import { MarketplaceFetches } from '../src/channels/marketplace-fetches.js';
 import { Clock } from '../src/clock.js';
 import type { PrismaService } from '../src/db/prisma.service.js';
+import { FinanceHandler } from '../src/finance/finance.handler.js';
 import { DeliveryService } from '../src/fulfilment/delivery.service.js';
 import { IssueService } from '../src/fulfilment/issue.service.js';
 import { LatePurchaseService } from '../src/fulfilment/late-purchase.service.js';
@@ -55,7 +56,7 @@ beforeAll(async () => {
     await signIn(app, db, 'OPERATIONS'),
     await signIn(app, db, 'FINANCE'),
   ];
-  worker = await startTestWorker();
+  worker = await startTestWorker({ without: [FinanceHandler] });
   worker.handlers.registerHandler('finance.stale', async () => {});
   delivery = worker.app.get(DeliveryService);
 });
@@ -777,6 +778,7 @@ describe('a link that staff send', () => {
     await act(`orders/${id}/mark-sent`);
     expect(await orderOf(id)).toMatchObject({ status: 'DELIVERED' });
     expect(await events('order.fulfilled')).toEqual([id]);
+    expect(await events('finance.stale')).toEqual([id]);
     const other = await issued();
     expect(await act(`orders/${other.id}/mark-sent`)).toEqual(refused('NOTHING_TO_MARK'));
   });
@@ -1058,6 +1060,7 @@ describe('acknowledging', () => {
     await createPurchase(db, units[0]!.id, { attemptNo: 2, ...purchase });
     expect((await acknowledge(id, code)).status).toBe(200);
     expect(await orderOf(id)).toMatchObject({ status: 'PROCESSING', attentionReason: null });
+    expect(await events('finance.stale')).toEqual([id]);
   });
 
   it('settles a failed purchase only of a cancelled item, whose unit is cancelled then', async () => {

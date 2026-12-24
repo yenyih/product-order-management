@@ -102,6 +102,7 @@ export class LatePurchaseService {
         ) AS sale(id, order_no)
         WHERE p.id = sale.id`;
       const reopened = await this.reopenLatePurchase(locked);
+      if (!reopened) await this.markFinanceStale(locked);
       const isSpare = !reopened || news.length > 1;
       if (isSpare) await refreshOrder(tx, orderId, now, ['LATE_PURCHASE']);
       return { ids: news.map((sale) => sale.id).join(', '), reopened, isSpare };

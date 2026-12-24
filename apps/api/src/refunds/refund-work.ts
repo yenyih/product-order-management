@@ -23,16 +23,13 @@ import {
   type RefundState,
   type UnitState,
 } from './refund-order.js';
-import { freeUnits, isOurs, itemOf, linesOf, unitOf } from './refund-rules.js';
+import { freeUnits, isOurs, isStanding, itemOf, linesOf, unitOf } from './refund-rules.js';
 
 export interface WorkServices {
   outbox: OutboxService;
   audit: AuditService;
   clock: Clock;
 }
-
-/** The buyer gets, or has got, the money. */
-const STANDING: RefundState['status'][] = ['APPROVED', 'BUYER_REFUNDED', 'CLOSED'];
 
 /** Another order's refund has the same key of the website or the marketplace. */
 export class RefundKeyTakenError extends Error {
@@ -227,7 +224,7 @@ export class RefundWork {
    * provider isn't bought any more. Lines without a unit wait until staff name it.
    */
   private apply(refund: RefundState): void {
-    if (!STANDING.includes(refund.status)) return;
+    if (!isStanding(refund.status)) return;
     for (const line of linesOf(this.order, refund)) {
       const unit = unitOf(this.order, line);
       if (!unit || line.appliedAt) continue;

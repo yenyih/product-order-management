@@ -13,6 +13,7 @@ import { MarketplaceFetches } from '../src/channels/marketplace-fetches.js';
 import { MarketplacePoller, POLL_SOURCES } from '../src/channels/poller.js';
 import { Clock } from '../src/clock.js';
 import type { PrismaService } from '../src/db/prisma.service.js';
+import { FinanceHandler } from '../src/finance/finance.handler.js';
 import { DeliveryService } from '../src/fulfilment/delivery.service.js';
 import { OrderIntakeService } from '../src/orders/order-intake.service.js';
 import { RetryLater } from '../src/outbox/handlers.js';
@@ -125,7 +126,7 @@ afterAll(async () => {
 });
 
 const startWorker = async () => {
-  const started = await startTestWorker();
+  const started = await startTestWorker({ without: [FinanceHandler] });
   vi.spyOn(started.app.get(Clock), 'now').mockImplementation(async () => new Date(Date.now() + shift));
   started.handlers.registerHandler('finance.stale', async () => {});
   return started;

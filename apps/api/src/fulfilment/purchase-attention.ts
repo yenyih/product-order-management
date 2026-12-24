@@ -92,7 +92,7 @@ export async function soldForEndedUnits(tx: Tx, purchaseIds: string[]): Promise<
 }
 
 /** Names one sale: another one of the same purchase has another time. */
-const endedUnitFact = (sale: { id: string; failureDisprovedAt: Date | null }) =>
+export const endedUnitFact = (sale: { id: string; failureDisprovedAt: Date | null }) =>
   raise('BOUGHT_FOR_ENDED_UNIT', [sale.id, sale.failureDisprovedAt]);
 
 /** Every sale of the order's cancelled and refunded units that nothing has settled. */

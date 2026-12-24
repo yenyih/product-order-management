@@ -157,7 +157,10 @@ export class PurchaseService {
       });
       await tx.esimUnit.update({ where: { id: unitId }, data: { status: 'PENDING' } });
       await refreshOrder(tx, orderId, await this.clock.now(tx));
-      await this.outbox.add(tx, [{ type: 'purchase.requested', entityId: purchaseId }]);
+      await this.outbox.add(tx, [
+        { type: 'purchase.requested', entityId: purchaseId },
+        { type: 'finance.stale', entityId: orderId },
+      ]);
       await this.audit.record(tx, [
         {
           actorId,
@@ -341,12 +344,15 @@ export class PurchaseService {
 
   /** The provider has the order of a purchase that is marked as failed, but couldn't issue it. */
   private async saveNotBought({ id, unitId }: PurchaseRef, providerOrderNo: string): Promise<void> {
-    await this.late.inLockedUnit(unitId, async ({ tx, orderId, now }) => {
+    await this.late.inLockedUnit(unitId, async (locked) => {
+      const { tx, orderId, now } = locked;
       const { count } = await tx.esimPurchase.updateMany({
         where: { id, status: 'FAILED' },
         data: { providerOrderNo, boughtLateAt: null, failureDisprovedAt: null, failureReportedAt: now },
       });
-      if (count > 0) await refreshOrder(tx, orderId, now);
+      if (count === 0) return;
+      await refreshOrder(tx, orderId, now);
+      await this.late.markFinanceStale(locked);
     });
   }
 

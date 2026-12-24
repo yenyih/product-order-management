@@ -44,6 +44,13 @@ const PLATFORM_DECIDES = {
   message: 'The marketplace decides about this refund. We follow what it says',
 };
 
+/** The buyer gets, or has got, the money. */
+export const isStanding = (status: RefundState['status']): boolean =>
+  status === 'APPROVED' || isPaid(status);
+
+export const isPaid = (status: RefundState['status']): boolean =>
+  status === 'BUYER_REFUNDED' || status === 'CLOSED';
+
 /** What is known about the use of a line's eSIM. Null if that is enough to decide. */
 function missingCheck(order: RefundOrder, line: LineState, now: Date): 'OLD' | 'UNKNOWN' | null {
   const unit = unitOf(order, line);

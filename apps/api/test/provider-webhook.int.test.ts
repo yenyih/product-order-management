@@ -7,6 +7,7 @@ import { Redis } from 'ioredis';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Clock } from '../src/clock.js';
 import { PrismaService } from '../src/db/prisma.service.js';
+import { FinanceHandler } from '../src/finance/finance.handler.js';
 import { DeliveryHandler } from '../src/fulfilment/delivery.handler.js';
 import { EsimStatusService } from '../src/fulfilment/esim-status.service.js';
 import { IssueService } from '../src/fulfilment/issue.service.js';
@@ -79,7 +80,7 @@ beforeEach(async () => {
   await db.$executeRaw`TRUNCATE "Order", "OutboxEvent", "InboundEvent", "IntegrationToken" CASCADE`;
   await valkey.flushdb();
   // The tests record what would be delivered instead.
-  worker = await startTestWorker({ without: [DeliveryHandler] });
+  worker = await startTestWorker({ without: [DeliveryHandler, FinanceHandler] });
   purchases = worker.app.get(PurchaseService);
   client = worker.app.get(ProviderClient);
   now = Date.now();

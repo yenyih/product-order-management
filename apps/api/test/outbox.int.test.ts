@@ -10,6 +10,7 @@ import { FulfilledHandler } from '../src/channels/fulfilled.handler.js';
 import { MarketplacePoller, POLL_SOURCES } from '../src/channels/poller.js';
 import { PrismaService } from '../src/db/prisma.service.js';
 import { Prisma } from '../src/generated/prisma/client.js';
+import { FinanceHandler } from '../src/finance/finance.handler.js';
 import { DeliveryHandler } from '../src/fulfilment/delivery.handler.js';
 import { PurchaseHandler } from '../src/fulfilment/purchase.handler.js';
 import { ReconcileService } from '../src/fulfilment/reconcile.service.js';
@@ -63,7 +64,15 @@ afterEach(async () => {
 /** The tests use purchase events as samples, with handlers of their own. */
 const startWorker = () =>
   startTestWorker({
-    without: [PurchaseHandler, InboundHandler, DeliveryHandler, FetchHandler, FulfilledHandler, RefundHandler],
+    without: [
+      PurchaseHandler,
+      InboundHandler,
+      DeliveryHandler,
+      FetchHandler,
+      FulfilledHandler,
+      RefundHandler,
+      FinanceHandler,
+    ],
   });
 const add = (...entityIds: string[]) => addTyped('purchase.requested', ...entityIds);
 const addTyped = (type: OutboxType, ...entityIds: string[]) =>

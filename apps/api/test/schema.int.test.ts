@@ -362,6 +362,7 @@ describe('checks', () => {
     expect(unchecked.map((row) => row.name)).toEqual([
       'OrderItemFinance.earnedMyr',
       'OrderItemFinance.profitMyr',
+      'OrderSettlement.beforeRefundMyr',
       'SettlementEntry.amountMyr',
     ]);
   });
@@ -490,6 +491,7 @@ describe('indexes', () => {
         "ListingVariation_listingId_unsynced_idx ("listingId") ("pushStatus" <> 'SYNCED'::"PushStatus")",
         "MarketplaceFetch_id_failed_idx (id) (status = 'FAILED'::"FetchStatus")",
         "MarketplaceFetch_requestedAt_pending_idx ("requestedAt") (status = 'PENDING'::"FetchStatus")",
+        "OrderSettlement_nextReadAt_due_idx ("nextReadAt") ("nextReadAt" IS NOT NULL)",
         "Order_id_needs_attention_idx (id) (status = 'NEEDS_ATTENTION'::"OrderStatus")",
         "Order_id_unconfirmed_idx (id) ((channel <> 'WEBSITE'::"Channel") AND ("channelConfirmedAt" IS NULL) AND ("cancelledAt" IS NULL))",
         "Order_status_orderedAt_id_idx (status, "orderedAt", id) (status <> 'DELIVERED'::"OrderStatus")",

@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { FulfilledHandler } from '../src/channels/fulfilled.handler.js';
 import { Clock } from '../src/clock.js';
 import { PrismaService } from '../src/db/prisma.service.js';
+import { FinanceHandler } from '../src/finance/finance.handler.js';
 import { DeliveryService } from '../src/fulfilment/delivery.service.js';
 import { MailError, Mailer } from '../src/fulfilment/mailer.js';
 import { OrderPageLinks } from '../src/fulfilment/page-links.js';
@@ -54,7 +55,7 @@ beforeEach(async () => {
   await mocks.reset();
   await db.$executeRaw`TRUNCATE "Order", "OutboxEvent" CASCADE`;
   await valkey.flushdb();
-  worker = await startTestWorker({ without: [FulfilledHandler] });
+  worker = await startTestWorker({ without: [FulfilledHandler, FinanceHandler] });
   delivery = worker.app.get(DeliveryService);
   now = Date.now();
   vi.spyOn(worker.app.get(Clock), 'now').mockImplementation(async () => new Date(now));
@@ -182,6 +183,7 @@ describe('deliver', () => {
       accessTokenHash: createHash('sha256').update(tokenOf(order.id)).digest('hex'),
     });
     expect(await events('order.fulfilled')).toEqual([order.id]);
+    expect(await events('finance.stale')).toEqual([order.id]);
     expect(logged()).not.toContain('LPA:');
     expect(logged()).not.toContain(BUYER);
     expect(logged()).not.toContain(tokenOf(order.id));
@@ -298,7 +300,7 @@ describe('deliver', () => {
     const order = await sold();
     const url = process.env.MAIL_URL!;
     vi.stubEnv('MAIL_URL', 'http://127.0.0.1:1/mail');
-    const other = await startTestWorker({ without: [FulfilledHandler] });
+    const other = await startTestWorker({ without: [FulfilledHandler, FinanceHandler] });
     try {
       await expect(other.app.get(DeliveryService).deliver(order.unitId)).rejects.toThrow(
         /^MAIL_UNREACHABLE$/,

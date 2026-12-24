@@ -628,12 +628,13 @@ describe('an order found after its purchase was marked as failed', () => {
   });
 
   it('only saves the number when the provider itself shows it as failed', async () => {
-    const { purchase } = await sell();
+    const { purchase, orderId } = await sell();
     await sendWithUnknownOutcome(purchase.id, true);
     await db.esimPurchase.update({ where: { id: purchase.id }, data: { failureCode: '4010' } });
     const { channelOrderNo } = purchase;
     vi.spyOn(client, 'findOrder').mockImplementationOnce(async () => {
       await failNow(purchase.id);
+      await db.outboxEvent.deleteMany();
       return { orderNo: 'PV-1', channelOrderNo, orderStatus: 'NOTACTIVE', profileStatus: 'failed' };
     });
     await purchases.submit(purchase.id);
@@ -644,6 +645,7 @@ describe('an order found after its purchase was marked as failed', () => {
       boughtLateAt: null,
     });
     expect(after.order.attentionReason).toBe('PURCHASE_FAILED');
+    expect(await eventCount('finance.stale', orderId)).toBe(1);
   });
 
   it('keeps PURCHASE_FAILED while another unit is failed', async () => {
@@ -715,10 +717,13 @@ describe('an order found after its purchase was marked as failed', () => {
   });
 
   it('flags it when a second attempt has been accepted', async () => {
-    const sold = await sellWithLateReply(async ({ unitId }) =>
-      purchases.submit(await purchases.retryFailed(unitId, STAFF)),
-    );
+    const sold = await sellWithLateReply(async ({ unitId }) => {
+      await purchases.submit(await purchases.retryFailed(unitId, STAFF));
+      await db.outboxEvent.deleteMany();
+    });
     await expectFlagged(sold);
+    // Both may cost us now.
+    expect(await eventCount('finance.stale', sold.orderId)).toBe(1);
     expect(error).toHaveBeenCalledTimes(1);
     const [, second] = await attempts(sold.unitId);
     expect(second).toMatchObject({ status: 'SUBMITTED', failureCode: null });
@@ -1589,9 +1594,10 @@ describe('retryFailed', () => {
 
   it('creates the next attempt, which is then bought', async () => {
     const log = vi.spyOn(Logger.prototype, 'log').mockImplementation(() => {});
-    const { purchase, unitId } = await failFirst();
+    const { purchase, unitId, orderId } = await failFirst();
     await db.providerProduct.update({ where: { id: productId }, data: { netPriceUsd: '3.10' } });
     const id = await purchases.retryFailed(unitId, STAFF);
+    expect(await eventCount('finance.stale', orderId)).toBe(1);
 
     const { purchase: next, unit, order } = await state(id);
     expect(next).toMatchObject({

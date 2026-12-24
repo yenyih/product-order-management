@@ -6,3 +6,4 @@ export * from './provider-catalogue.js';
 export * from './limits.js';
 export * from './presets.js';
 export * from './refund-unit.js';
+export * from './profit.js';

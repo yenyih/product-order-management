@@ -22,6 +22,7 @@ export async function markDelivered(
   });
   await refreshOrderStatus(tx, orderId, { remove: settled });
   await announceFulfilled(tx, outbox, orderId);
+  if (unitIds.length > 0) await outbox.add(tx, [{ type: 'finance.stale', entityId: orderId }]);
 }
 
 /** Starts the error of a failed attempt that no longer counts towards giving up. */

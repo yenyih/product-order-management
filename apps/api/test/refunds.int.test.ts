@@ -9,6 +9,7 @@ import type { NormalisedRefund } from '../src/channels/channel-adapter.js';
 import { ChannelAdapters } from '../src/channels/channels.module.js';
 import { Clock } from '../src/clock.js';
 import type { PrismaService } from '../src/db/prisma.service.js';
+import { FinanceHandler } from '../src/finance/finance.handler.js';
 import { DeliveryService } from '../src/fulfilment/delivery.service.js';
 import { EsimStatusService } from '../src/fulfilment/esim-status.service.js';
 import { IssueService } from '../src/fulfilment/issue.service.js';
@@ -74,7 +75,7 @@ beforeAll(async () => {
   admin = await signIn(testApp.app, db, 'ADMIN');
   operations = await signIn(testApp.app, db, 'OPERATIONS');
   finance = await signIn(testApp.app, db, 'FINANCE');
-  worker = await startTestWorker();
+  worker = await startTestWorker({ without: [FinanceHandler] });
   worker.handlers.registerHandler('finance.stale', async () => {});
 });
 

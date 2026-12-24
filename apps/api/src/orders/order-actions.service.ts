@@ -394,6 +394,8 @@ export class OrderActions {
         await tx.order.update({ where: { id: orderId }, data: { channelConfirmedAt: now } });
       }
       const factIds = await acknowledgeReasons(tx, orderId, codes, { actorId, now });
+      // A spare eSIM may have kept the profit open, and a cancelled unit may still have cost something.
+      await this.outbox.add(tx, eventsFor('finance.stale', [orderId]));
       done({
         action: 'order.acknowledge',
         before: null,

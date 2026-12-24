@@ -1,6 +1,5 @@
 import { NestFactory } from '@nestjs/core';
-import { setTimeout as sleep } from 'node:timers/promises';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { lockListings, lockOrders, lockUnits } from '../src/db/bulk.js';
 import { findDbError } from '../src/db/db-error.js';
 import { PrismaService } from '../src/db/prisma.service.js';
@@ -183,19 +182,45 @@ describe('row locks', () => {
   const listings = async () => [(await createListing(db)).id, (await createListing(db)).id];
   const units = async () => (await createOrder(db, { quantity: 3 })).units.map((unit) => unit.id);
 
+  /**
+   * Rewrites rows so the table stores them from highest to lowest id. A scan of the table then
+   * meets them in the opposite order to a scan of the id index. Returns the ids sorted.
+   */
+  const storeInReverse = async (table: string, ids: string[]) => {
+    const sorted = [...ids].sort();
+    const list = sorted.map((id) => `'${id}'`).join();
+    await db.$executeRawUnsafe(`DO $$ DECLARE r record; BEGIN
+      FOR r IN SELECT id FROM "${table}" WHERE id IN (${list}) ORDER BY id DESC LOOP
+        UPDATE "${table}" SET "updatedAt" = now() WHERE id = r.id;
+      END LOOP; END $$`);
+    const stored = await db.$queryRawUnsafe<{ id: string }[]>(
+      `SELECT id FROM "${table}" WHERE id IN (${list}) ORDER BY ctid`,
+    );
+    expect(stored.map((row) => row.id)).toEqual([...sorted].reverse());
+    return sorted;
+  };
+  // PostgreSQL may pick either scan in real use, so each test picks one.
+  const scanTable = async (tx: Tx) => {
+    await tx.$executeRaw`SET LOCAL enable_indexscan = off`;
+    await tx.$executeRaw`SET LOCAL enable_bitmapscan = off`;
+  };
+  const scanIndex = async (tx: Tx) => {
+    await tx.$executeRaw`SET LOCAL enable_seqscan = off`;
+    await tx.$executeRaw`SET LOCAL enable_bitmapscan = off`;
+  };
+
   it.each([
     ['lockOrders', lockOrders, orders, 'Order'],
     ['lockListings', lockListings, listings, 'Listing'],
     ['lockUnits', lockUnits, units, 'EsimUnit'],
   ])('%s locks existing rows in id order with one statement', async (_, lock, create, table) => {
-    const ids = await create();
-    const sorted = [...ids].sort();
-    const unsorted = [...sorted].reverse();
+    const ids = await storeInReverse(table, await create());
     const missing = '00000000-0000-7000-8000-000000000000';
 
     await db.runInTransaction(async (tx) => {
-      const { result, count } = await countQueries(() => lock(tx, [...unsorted, missing]));
-      expect(result).toEqual(sorted);
+      await scanTable(tx);
+      const { result, count } = await countQueries(() => lock(tx, [...ids, missing]));
+      expect(result).toEqual(ids);
       expect(count).toBe(1);
 
       const free = await db.$queryRawUnsafe<{ id: string }[]>(
@@ -210,17 +235,29 @@ describe('row locks', () => {
     expect(await db.runInTransaction((tx) => lockOrders(tx, []))).toEqual([]);
   });
 
-  it('never deadlocks when two callers pass opposite orders', async () => {
-    const ids = await orders();
+  it('never deadlocks when two callers meet the rows in opposite orders', async () => {
+    const ids = await storeInReverse('Order', await orders());
     let attempts = 0;
-    const lockAll = (order: string[]) =>
+    const lockAll = (chooseScan: (tx: Tx) => Promise<void>) =>
       db.runInTransaction(async (tx) => {
         attempts += 1;
-        await lockOrders(tx, order);
-        await sleep(20);
+        await chooseScan(tx);
+        return lockOrders(tx, ids);
       });
-    await Promise.all([lockAll(ids), lockAll([...ids].reverse()), lockAll(ids)]);
-    expect(attempts).toBe(3);
+
+    // Both stop at the middle row. Without ORDER BY each has then locked a different end.
+    const release = await holdOrder(ids[1]!);
+    const both = Promise.all([lockAll(scanIndex), lockAll(scanTable)]);
+    await vi.waitFor(async () => {
+      const [row] = await db.$queryRaw<{ waiting: number }[]>`
+        SELECT count(*)::int AS waiting FROM pg_stat_activity
+        WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+      expect(row?.waiting).toBe(2);
+    });
+    await release();
+
+    expect(await both).toEqual([ids, ids]);
+    expect(attempts).toBe(2);
   });
 });
 

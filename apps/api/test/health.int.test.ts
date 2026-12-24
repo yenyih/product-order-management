@@ -27,7 +27,7 @@ describe.each([
     down: 'database',
     env: { DATABASE_URL: 'postgresql://nobody:nothing@127.0.0.1:1/none' },
     body: { database: 'down', queue: 'ok' },
-    reason: 'Database check failed: DatabaseNotReachable',
+    reason: 'Database check failed: ECONNREFUSED',
   },
   {
     down: 'queue',
@@ -83,5 +83,19 @@ describe('GET /health with a frozen database', () => {
     expect(performance.now() - started).toBeLessThan(2500);
     expect(res.status).toBe(503);
     expect(res.body).toEqual({ database: 'down', queue: 'ok' });
+  });
+
+  it('gives back the connections of checks that timed out', async () => {
+    const get = () => request(testApp.app.getHttpServer()).get('/health');
+    const POOL_SIZE = 10;
+    const each = Array.from({ length: POOL_SIZE });
+    await Promise.all(each.map(() => testApp.db.$queryRaw`SELECT pg_sleep(0.2)::text`));
+
+    // Only connections open now are stuck. New ones work, as after a failover.
+    proxy.freeze();
+    const stuck = await Promise.all(each.map(get));
+    expect(stuck.map((res) => res.status)).toEqual(each.map(() => 503));
+
+    expect((await get()).status).toBe(200);
   });
 });

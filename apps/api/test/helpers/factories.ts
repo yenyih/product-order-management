@@ -1,5 +1,8 @@
+import { money, toText } from '@esim/domain';
 import type { PrismaService } from '../../src/db/prisma.service.js';
 import type { Channel, Prisma } from '../../src/generated/prisma/client.js';
+
+const UNIT_PRICE_MYR = '17.28';
 
 let sequence = 0;
 const next = () => ++sequence;
@@ -85,7 +88,7 @@ export async function createOrder(
       channel: 'SHOPEE',
       externalOrderId: `ORDER-${next()}`,
       status: 'PROCESSING',
-      grossMyr: '17.28',
+      grossMyr: toText(money(UNIT_PRICE_MYR).times(quantity)),
       usdMyrRate: '4',
       orderedAt: new Date(),
       ...data,
@@ -97,7 +100,7 @@ export async function createOrder(
       externalLineId: '1',
       productId,
       titleSnapshot: 'China 1GB/day, 4 days',
-      unitPriceMyr: '17.28',
+      unitPriceMyr: UNIT_PRICE_MYR,
       quantity,
     },
   });

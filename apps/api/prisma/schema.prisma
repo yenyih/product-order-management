@@ -9,6 +9,9 @@
 // - `updatedAt` is set by Prisma on updates. Raw SQL updates must set it themselves.
 // - Deletes are refused (Restrict) wherever a row is history. Only parts owned by a listing,
 //   and sessions, go with their parent.
+// - Rows that repeat a parent's order, channel, listing or product have a foreign key on the pair,
+//   so they can't contradict it. Each needs a unique key on the parent, marked "FK target": `id`
+//   is already unique, and nothing else uses that key. A null in the pair skips the check.
 // - Money is Decimal(12,2). Rates, ratios and percentages are Decimal(12,6).
 
 generator client {
@@ -59,6 +62,7 @@ model Destination {
   id           String   @id @default(dbgenerated("uuid_v7()")) @db.Uuid
   code         String   @unique
   name         String
+  /// NOT NULL is added in the migration; Prisma has no way to say it for lists.
   countryCodes String[]
   createdAt    DateTime @default(now()) @db.Timestamptz(3)
   updatedAt    DateTime @default(now()) @updatedAt @db.Timestamptz(3)
@@ -76,7 +80,7 @@ model ProviderProduct {
   netPriceUsd   Decimal     @db.Decimal(12, 2)
   usageDays     Int
   validityDays  Int
-  /// Null when unlimited.
+  /// Null exactly when unlimited.
   dataGb        Int?
   isUnlimited   Boolean
   cardType      String?
@@ -146,8 +150,7 @@ model Listing {
   variations  ListingVariation[]
 
   @@unique([channel, externalItemId])
-  // Redundant as a rule, but the foreign key from ListingVariation needs it.
-  @@unique([id, channel])
+  @@unique([id, channel]) // FK target
   @@index([channel, status, id])
 }
 
@@ -166,6 +169,7 @@ model ListingOption {
 
   @@unique([listingId, tier, label])
   @@unique([listingId, tier, position])
+  @@unique([id, listingId]) // FK target
 }
 
 /// Partial indexes: unique (channel, productId) while active, so a product is sold in one place
@@ -176,6 +180,7 @@ model ListingVariation {
   /// Copied from the listing, because an index can't reach into another table. The foreign key
   /// covers it too, so it always matches.
   channel            Channel
+  /// Can't change once sold, because order items refer to it. Add a new variation instead.
   productId          String     @db.Uuid
   option1Id          String     @db.Uuid
   option2Id          String     @db.Uuid
@@ -189,15 +194,16 @@ model ListingVariation {
   createdAt          DateTime   @default(now()) @db.Timestamptz(3)
   updatedAt          DateTime   @default(now()) @updatedAt @db.Timestamptz(3)
 
-  // An option in use can't be deleted. NoAction, not Restrict: it is checked at the end of the
+  // Options come from the same listing, and one in use can't be deleted. NoAction, not Restrict: it is checked at the end of the
   // statement, so deleting a listing can remove its options and variations together.
   listing    Listing         @relation(fields: [listingId, channel], references: [id, channel], onDelete: Cascade)
   product    ProviderProduct @relation(fields: [productId], references: [id], onDelete: Restrict)
-  option1    ListingOption   @relation("option1", fields: [option1Id], references: [id], onDelete: NoAction)
-  option2    ListingOption   @relation("option2", fields: [option2Id], references: [id], onDelete: NoAction)
+  option1    ListingOption   @relation("option1", fields: [option1Id, listingId], references: [id, listingId], onDelete: NoAction, onUpdate: NoAction)
+  option2    ListingOption   @relation("option2", fields: [option2Id, listingId], references: [id, listingId], onDelete: NoAction, onUpdate: NoAction)
   orderItems OrderItem[]
 
   @@unique([listingId, option1Id, option2Id])
+  @@unique([id, productId]) // FK target
   @@index([productId])
   @@index([option1Id])
   @@index([option2Id])
@@ -305,6 +311,7 @@ model Order {
 
   // Stops a repeated order from being stored, and so bought, twice.
   @@unique([channel, externalOrderId])
+  @@unique([id, channel]) // FK target
   @@index([orderedAt, id])
   @@index([channel, orderedAt, id])
 }
@@ -313,7 +320,8 @@ model OrderItem {
   id             String   @id @default(dbgenerated("uuid_v7()")) @db.Uuid
   orderId        String   @db.Uuid
   externalLineId String
-  /// Both are null when the SKU is unknown. Staff then sort it out.
+  /// Both are null when the SKU is unknown. Staff then sort it out. A variation always comes with
+  /// its own product.
   variationId    String?  @db.Uuid
   productId      String?  @db.Uuid
   titleSnapshot  String
@@ -322,15 +330,17 @@ model OrderItem {
   createdAt      DateTime @default(now()) @db.Timestamptz(3)
   updatedAt      DateTime @default(now()) @updatedAt @db.Timestamptz(3)
 
-  order       Order             @relation(fields: [orderId], references: [id], onDelete: Restrict)
-  variation   ListingVariation? @relation(fields: [variationId], references: [id], onDelete: Restrict)
-  product     ProviderProduct?  @relation(fields: [productId], references: [id], onDelete: Restrict)
+  order       Order              @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  variation   ListingVariation?  @relation(fields: [variationId, productId], references: [id, productId], onDelete: Restrict, onUpdate: Restrict)
+  product     ProviderProduct?   @relation(fields: [productId], references: [id], onDelete: Restrict)
   units       EsimUnit[]
   refundLines RefundLine[]
   settlements SettlementEntry[]
-  finance     OrderItemFinance?
+  /// At most one: its orderItemId is unique. Prisma would want a second unique key to say so here.
+  finances    OrderItemFinance[]
 
   @@unique([orderId, externalLineId])
+  @@unique([id, orderId]) // FK target
   @@index([productId])
   @@index([variationId])
 }
@@ -356,6 +366,7 @@ model EsimUnit {
   refundLines RefundLine[]
 
   @@unique([orderItemId, unitIndex])
+  @@unique([id, orderItemId]) // FK target
 }
 
 /// One attempt to buy a unit's eSIM. It is separate from the unit because a confirmed failure
@@ -455,11 +466,12 @@ model Refund {
   createdAt        DateTime     @default(now()) @db.Timestamptz(3)
   updatedAt        DateTime     @default(now()) @updatedAt @db.Timestamptz(3)
 
-  order     Order        @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  order     Order        @relation(fields: [orderId, channel], references: [id, channel], onDelete: Restrict, onUpdate: Restrict)
   decidedBy User?        @relation(fields: [decidedById], references: [id], onDelete: Restrict)
   lines     RefundLine[]
 
   @@unique([channel, externalRefundId])
+  @@unique([id, orderId]) // FK target
   @@index([orderId])
   @@index([status, requestedAt, id])
 }
@@ -469,8 +481,11 @@ model Refund {
 model RefundLine {
   id                 String         @id @default(dbgenerated("uuid_v7()")) @db.Uuid
   refundId           String         @db.Uuid
+  /// Copied, so one foreign key can tie it to the refund and another to the item.
+  orderId            String         @db.Uuid
   orderItemId        String         @db.Uuid
-  /// Null until staff confirm which unit, as a marketplace may name only the item.
+  /// Null until staff confirm which unit, as a marketplace may name only the item. The buyer's
+  /// amount may be set before that, but a provider credit can't be recorded.
   unitId             String?        @db.Uuid
   /// False once rejected or withdrawn, which allows a later request for the same unit.
   active             Boolean        @default(true)
@@ -485,9 +500,9 @@ model RefundLine {
   createdAt          DateTime       @default(now()) @db.Timestamptz(3)
   updatedAt          DateTime       @default(now()) @updatedAt @db.Timestamptz(3)
 
-  refund           Refund    @relation(fields: [refundId], references: [id], onDelete: Restrict)
-  orderItem        OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Restrict)
-  unit             EsimUnit? @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  refund           Refund    @relation(fields: [refundId, orderId], references: [id, orderId], onDelete: Restrict, onUpdate: Restrict)
+  orderItem        OrderItem @relation(fields: [orderItemId, orderId], references: [id, orderId], onDelete: Restrict, onUpdate: Restrict)
+  unit             EsimUnit? @relation(fields: [unitId, orderItemId], references: [id, orderItemId], onDelete: Restrict, onUpdate: Restrict)
   creditRecordedBy User?     @relation(fields: [creditRecordedById], references: [id], onDelete: Restrict)
 
   @@index([refundId])
@@ -509,7 +524,7 @@ model SettlementEntry {
   updatedAt   DateTime          @default(now()) @updatedAt @db.Timestamptz(3)
 
   order     Order      @relation(fields: [orderId], references: [id], onDelete: Restrict)
-  orderItem OrderItem? @relation(fields: [orderItemId], references: [id], onDelete: Restrict)
+  orderItem OrderItem? @relation(fields: [orderItemId, orderId], references: [id, orderId], onDelete: Restrict, onUpdate: Restrict)
 
   @@unique([source, externalId])
   @@index([orderId])
@@ -530,13 +545,14 @@ model OrderItemFinance {
   costMyr           Decimal      @db.Decimal(12, 2)
   providerCreditMyr Decimal      @db.Decimal(12, 2)
   buyerRefundMyr    Decimal      @db.Decimal(12, 2)
+  /// Always earned - cost + provider credit.
   profitMyr         Decimal      @db.Decimal(12, 2)
   state             FinanceState @default(ESTIMATED)
   computedAt        DateTime     @default(now()) @db.Timestamptz(3)
   createdAt         DateTime     @default(now()) @db.Timestamptz(3)
   updatedAt         DateTime     @default(now()) @updatedAt @db.Timestamptz(3)
 
-  orderItem   OrderItem        @relation(fields: [orderItemId], references: [id], onDelete: Restrict)
+  orderItem   OrderItem        @relation(fields: [orderItemId, orderId], references: [id, orderId], onDelete: Restrict, onUpdate: Restrict)
   order       Order            @relation(fields: [orderId], references: [id], onDelete: Restrict)
   destination Destination?     @relation(fields: [destinationId], references: [id], onDelete: Restrict)
   product     ProviderProduct? @relation(fields: [productId], references: [id], onDelete: Restrict)

@@ -17,6 +17,9 @@ afterAll(async () => {
   await testApp?.close();
 });
 
+const addOption = (listingId: string, tier: number, position: number) =>
+  db.listingOption.create({ data: { listingId, tier, label: `Extra ${position}`, position } });
+
 describe('unique rules', () => {
   it('stores an external order once per channel', async () => {
     const insert = (channel: string) => db.$executeRaw`
@@ -60,28 +63,29 @@ describe('unique rules', () => {
   it('allows a product in one active variation per channel', async () => {
     const { id: productId } = await createProduct(db);
     const { variations } = await createListing(db, { productIds: [productId] });
-    const again = () => createListing(db, { productIds: [productId] });
-
     await createListing(db, { channel: 'LAZADA', productIds: [productId] });
-    await expect(again()).rejects.toThrow();
-    await expect(
-      db.$executeRaw`
-        INSERT INTO "ListingVariation"
-          ("listingId", channel, "productId", "option1Id", "option2Id", sku)
-        SELECT "listingId", channel, "productId", "option2Id", "option1Id", 'raw-insert'
-        FROM "ListingVariation" WHERE id = ${variations[0]!.id}::uuid`,
-    ).rejects.toThrow('"ListingVariation_channel_productId_active_key"');
 
+    const other = await createListing(db);
+    const { id: option2Id } = await addOption(other.id, 2, 9);
+    const insert = () => db.$executeRaw`
+      INSERT INTO "ListingVariation"
+        ("listingId", channel, "productId", "option1Id", "option2Id", sku)
+      VALUES (${other.id}::uuid, 'SHOPEE', ${productId}::uuid,
+        ${other.variations[0]!.option1Id}::uuid, ${option2Id}::uuid, 'second-active')`;
+
+    await expect(insert()).rejects.toThrow('"ListingVariation_channel_productId_active_key"');
     await db.listingVariation.update({ where: { id: variations[0]!.id }, data: { active: false } });
-    await expect(again()).resolves.toBeDefined();
+    await expect(insert()).resolves.toBe(1);
   });
 
   it('allows one active refund line per unit', async () => {
     const { id: orderId, channel, item, units } = await createOrder(db);
     const refund = await db.refund.create({ data: { orderId, channel, reason: 'test' } });
     const insert = (active: boolean) => db.$executeRaw`
-      INSERT INTO "RefundLine" ("refundId", "orderItemId", "unitId", active, "creditStatus")
-      VALUES (${refund.id}::uuid, ${item.id}::uuid, ${units[0]!.id}::uuid, ${active}, 'PENDING')`;
+      INSERT INTO "RefundLine"
+        ("refundId", "orderId", "orderItemId", "unitId", active, "creditStatus")
+      VALUES (${refund.id}::uuid, ${orderId}::uuid, ${item.id}::uuid, ${units[0]!.id}::uuid,
+        ${active}, 'PENDING')`;
 
     await insert(false);
     await insert(true);
@@ -89,11 +93,11 @@ describe('unique rules', () => {
   });
 });
 
-describe('a variation and its listing', () => {
-  it('must be on the same channel', async () => {
+describe('rows that belong together', () => {
+  it('keeps a variation on the channel of its listing', async () => {
     const { id, variations } = await createListing(db, { channel: 'SHOPEE' });
-    const { id: otherProductId } = await createProduct(db);
-    const { option1Id, option2Id } = variations[0]!;
+    const { id: productId } = await createProduct(db);
+    const { id: option2Id } = await addOption(id, 2, 9);
     const constraint = '"ListingVariation_listingId_channel_fkey"';
 
     await expect(
@@ -103,9 +107,161 @@ describe('a variation and its listing', () => {
       db.$executeRaw`
         INSERT INTO "ListingVariation"
           ("listingId", channel, "productId", "option1Id", "option2Id", sku)
-        VALUES (${id}::uuid, 'LAZADA', ${otherProductId}::uuid, ${option2Id}::uuid,
-          ${option1Id}::uuid, 'wrong-channel')`,
+        VALUES (${id}::uuid, 'LAZADA', ${productId}::uuid, ${variations[0]!.option1Id}::uuid,
+          ${option2Id}::uuid, 'wrong-channel')`,
     ).rejects.toThrow(constraint);
+  });
+
+  it('gives a variation options from its own listing only', async () => {
+    const own = await createListing(db);
+    const { option1Id, option2Id } = own.variations[0]!;
+    const other = (await createListing(db)).variations[0]!;
+    const { id: productId } = await createProduct(db);
+    const insert = (first: string, second: string) => db.$executeRaw`
+      INSERT INTO "ListingVariation"
+        ("listingId", channel, "productId", "option1Id", "option2Id", sku)
+      VALUES (${own.id}::uuid, 'SHOPEE', ${productId}::uuid, ${first}::uuid, ${second}::uuid,
+        'foreign-option')`;
+
+    await expect(insert(other.option1Id, option2Id)).rejects.toThrow(
+      '"ListingVariation_option1Id_listingId_fkey"',
+    );
+    await expect(insert(option1Id, other.option2Id)).rejects.toThrow(
+      '"ListingVariation_option2Id_listingId_fkey"',
+    );
+  });
+
+  it('gives a refund the channel of its order', async () => {
+    const { id } = await createOrder(db, { channel: 'SHOPEE' });
+    const insert = (channel: string) => db.$executeRaw`
+      INSERT INTO "Refund" ("orderId", channel, reason)
+      VALUES (${id}::uuid, ${channel}::"Channel", 'test')`;
+
+    await expect(insert('LAZADA')).rejects.toThrow('"Refund_orderId_channel_fkey"');
+    await expect(insert('SHOPEE')).resolves.toBe(1);
+  });
+
+  describe('a refund line', () => {
+    const setUp = async () => {
+      const order = await createOrder(db);
+      const other = await createOrder(db);
+      const refund = await db.refund.create({
+        data: { orderId: order.id, channel: order.channel, reason: 'test' },
+      });
+      const insert = (
+        line: { orderId?: string; itemId?: string; unitId?: string | null } = {},
+        amounts: { buyer?: string; credit?: string; status?: string } = {},
+      ) => db.$executeRaw`
+        INSERT INTO "RefundLine" ("refundId", "orderId", "orderItemId", "unitId",
+          "buyerRefundMyr", "providerCreditUsd", "creditStatus")
+        VALUES (${refund.id}::uuid, ${line.orderId ?? order.id}::uuid,
+          ${line.itemId ?? order.item.id}::uuid, ${line.unitId ?? null}::uuid,
+          ${amounts.buyer ?? null}::numeric, ${amounts.credit ?? null}::numeric,
+          ${amounts.status ?? 'PENDING'}::"CreditStatus")`;
+      return { order, other, insert };
+    };
+
+    it('names the order of its refund', async () => {
+      const { other, insert } = await setUp();
+      await expect(insert({ orderId: other.id, itemId: other.item.id })).rejects.toThrow(
+        '"RefundLine_refundId_orderId_fkey"',
+      );
+    });
+
+    it('names an item of that order', async () => {
+      const { other, insert } = await setUp();
+      await expect(insert({ itemId: other.item.id })).rejects.toThrow(
+        '"RefundLine_orderItemId_orderId_fkey"',
+      );
+    });
+
+    it('names a unit of that item, or none yet', async () => {
+      const { order, other, insert } = await setUp();
+      await expect(insert({ unitId: other.units[0]!.id })).rejects.toThrow(
+        '"RefundLine_unitId_orderItemId_fkey"',
+      );
+      await expect(insert({ unitId: order.units[0]!.id })).resolves.toBe(1);
+      await expect(insert({ unitId: null })).resolves.toBe(1);
+    });
+
+    it('records a provider credit only once it names a unit', async () => {
+      const { order, insert } = await setUp();
+      const recorded = { credit: '1.00', status: 'RECORDED' };
+
+      await expect(insert({ unitId: null }, recorded)).rejects.toThrow(
+        '"RefundLine_recorded_unitId_check"',
+      );
+      await expect(insert({ unitId: null }, { buyer: '17.28' })).resolves.toBe(1);
+      await expect(insert({ unitId: order.units[0]!.id }, recorded)).resolves.toBe(1);
+    });
+  });
+
+  describe('an order item', () => {
+    const setUp = async () => {
+      const order = await createOrder(db);
+      const variation = (await createListing(db)).variations[0]!;
+      let line = 1;
+      const insert = (variationId: string | null, productId: string | null) => db.$executeRaw`
+        INSERT INTO "OrderItem" ("orderId", "externalLineId", "variationId", "productId",
+          "titleSnapshot", "unitPriceMyr", quantity)
+        VALUES (${order.id}::uuid, ${`extra-${line++}`}, ${variationId}::uuid,
+          ${productId}::uuid, 'test', 1, 1)`;
+      return { order, variation, insert };
+    };
+
+    it('has the product of its variation', async () => {
+      const { order, variation, insert } = await setUp();
+      await expect(insert(variation.id, order.item.productId)).rejects.toThrow(
+        '"OrderItem_variationId_productId_fkey"',
+      );
+      await expect(insert(variation.id, null)).rejects.toThrow('"OrderItem_variationId_check"');
+      await expect(insert(variation.id, variation.productId)).resolves.toBe(1);
+      await expect(insert(null, variation.productId)).resolves.toBe(1);
+      await expect(insert(null, null)).resolves.toBe(1);
+    });
+
+    it('stops its variation from changing product', async () => {
+      const { order, variation, insert } = await setUp();
+      await insert(variation.id, variation.productId);
+      await expect(
+        db.$executeRaw`
+          UPDATE "ListingVariation" SET "productId" = ${order.item.productId}::uuid
+          WHERE id = ${variation.id}::uuid`,
+      ).rejects.toThrow('"OrderItem_variationId_productId_fkey"');
+    });
+  });
+
+  it('settles only items of the same order', async () => {
+    const order = await createOrder(db);
+    const other = await createOrder(db);
+    const insert = (itemId: string | null) => db.$executeRaw`
+      INSERT INTO "SettlementEntry"
+        ("orderId", "orderItemId", source, "externalId", type, "amountMyr", "occurredAt")
+      VALUES (${order.id}::uuid, ${itemId}::uuid, 'SHOPEE', gen_random_uuid(), 'test', -1, now())`;
+
+    await expect(insert(other.item.id)).rejects.toThrow(
+      '"SettlementEntry_orderItemId_orderId_fkey"',
+    );
+    await expect(insert(order.item.id)).resolves.toBe(1);
+    await expect(insert(null)).resolves.toBe(1);
+  });
+
+  it('calculates profit for items of the same order, from the numbers beside it', async () => {
+    const order = await createOrder(db);
+    const other = await createOrder(db);
+    const insert = (itemId: string, profit: string) => db.$executeRaw`
+      INSERT INTO "OrderItemFinance" ("orderItemId", "orderId", "orderDate", channel,
+        "earnedMyr", "costMyr", "providerCreditMyr", "buyerRefundMyr", "profitMyr")
+      VALUES (${itemId}::uuid, ${order.id}::uuid, '2026-01-01', 'SHOPEE',
+        0, 11.52, 4.00, 17.28, ${profit}::numeric)`;
+
+    await expect(insert(other.item.id, '-7.52')).rejects.toThrow(
+      '"OrderItemFinance_orderItemId_orderId_fkey"',
+    );
+    await expect(insert(order.item.id, '-24.80')).rejects.toThrow(
+      '"OrderItemFinance_profitMyr_check"',
+    );
+    await expect(insert(order.item.id, '-7.52')).resolves.toBe(1);
   });
 });
 
@@ -119,6 +275,11 @@ describe('checks', () => {
     ['EsimPurchase', '"costUsd" = -0.01', 'EsimPurchase_costUsd_check'],
     ['ListingOption', 'tier = 3', 'ListingOption_tier_check'],
     ['ProviderProduct', '"netPriceUsd" = -0.01', 'ProviderProduct_netPriceUsd_check'],
+    ['ProviderProduct', '"usageDays" = 0', 'ProviderProduct_usageDays_check'],
+    ['ProviderProduct', '"validityDays" = 0', 'ProviderProduct_validityDays_check'],
+    ['ProviderProduct', '"isUnlimited" = true', 'ProviderProduct_isUnlimited_check'],
+    ['ProviderProduct', '"dataGb" = NULL', 'ProviderProduct_isUnlimited_check'],
+    ['ListingVariation', '"option2Id" = "option1Id"', 'ListingVariation_options_check'],
   ])('refuses %s with %s', async (table, change, constraint) => {
     await createListing(db);
     await createPurchase(db, (await createOrder(db)).units[0]!.id);
@@ -128,13 +289,19 @@ describe('checks', () => {
     );
   });
 
+  it('needs the countries of a destination', async () => {
+    await expect(
+      db.$executeRaw`INSERT INTO "Destination" (code, name) VALUES ('XX', 'Nowhere')`,
+    ).rejects.toThrow('null value in column "countryCodes"');
+  });
+
   it('keeps a recorded credit of 0 distinct from one not recorded', async () => {
     const { id: orderId, channel, item, units } = await createOrder(db, { quantity: 3 });
     const refund = await db.refund.create({ data: { orderId, channel, reason: 'test' } });
     const insert = (unit: number, status: string, credit: string | null) => db.$executeRaw`
       INSERT INTO "RefundLine"
-        ("refundId", "orderItemId", "unitId", "creditStatus", "providerCreditUsd")
-      VALUES (${refund.id}::uuid, ${item.id}::uuid, ${units[unit]!.id}::uuid,
+        ("refundId", "orderId", "orderItemId", "unitId", "creditStatus", "providerCreditUsd")
+      VALUES (${refund.id}::uuid, ${orderId}::uuid, ${item.id}::uuid, ${units[unit]!.id}::uuid,
         ${status}::"CreditStatus", ${credit}::numeric)`;
 
     await expect(insert(0, 'RECORDED', '0')).resolves.toBe(1);
@@ -249,16 +416,16 @@ describe('deletes', () => {
 
   it('refuses to delete a listing that sold, an option in use, or an order', async () => {
     const { id, variations } = await createListing(db);
-    const order = await createOrder(db);
-    await db.orderItem.update({
-      where: { id: order.item.id },
-      data: { variationId: variations[0]!.id },
-    });
+    const { id: variationId, productId, option1Id } = variations[0]!;
+    const order = await createOrder(db, { productId });
+    await db.orderItem.update({ where: { id: order.item.id }, data: { variationId } });
 
-    await expect(db.listing.delete({ where: { id } })).rejects.toThrow('OrderItem_variationId_fkey');
-    await expect(
-      db.listingOption.delete({ where: { id: variations[0]!.option1Id } }),
-    ).rejects.toThrow('ListingVariation_option1Id_fkey');
+    await expect(db.listing.delete({ where: { id } })).rejects.toThrow(
+      'OrderItem_variationId_productId_fkey',
+    );
+    await expect(db.listingOption.delete({ where: { id: option1Id } })).rejects.toThrow(
+      'ListingVariation_option1Id_listingId_fkey',
+    );
     await expect(db.order.delete({ where: { id: order.id } })).rejects.toThrow(
       'OrderItem_orderId_fkey',
     );
@@ -296,9 +463,12 @@ describe('indexes', () => {
       JOIN pg_class c ON c.oid = k.conrelid
       JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = k.conkey[1]
       WHERE k.contype = 'f' AND NOT EXISTS (
-        SELECT 1 FROM pg_index i WHERE i.indrelid = k.conrelid AND i.indkey[0] = k.conkey[1])
+        SELECT 1 FROM pg_index i WHERE i.indrelid = k.conrelid AND i.indpred IS NULL AND i.indkey[0] = k.conkey[1])
       ORDER BY 1`;
-    // Reached from the child row only, so the parent's primary key serves the join.
+    // Partial indexes don't count, because they miss rows. RefundLine.unitId has only one, for
+    // active lines: "is this unit being refunded?" asks about those, and closed lines are read
+    // through their refund or item. The rest are reached from the child row only, so the parent's
+    // primary key serves the join.
     expect(rows.map((row) => row.name)).toEqual([
       'AuditLog.actorId',
       'ChannelPrice.productId',
@@ -308,6 +478,7 @@ describe('indexes', () => {
       'PricingSetting.createdById',
       'Refund.decidedById',
       'RefundLine.creditRecordedById',
+      'RefundLine.unitId',
       'SettlementEntry.orderItemId',
     ]);
   });
@@ -321,6 +492,10 @@ describe('indexes', () => {
         AND (b.indkey::text || ' ') LIKE (a.indkey::text || ' %')`;
     expect(rows).toEqual([]);
   });
+});
+
+it('prices a test order by its quantity', async () => {
+  expect((await createOrder(db, { quantity: 3 })).grossMyr.toString()).toBe('51.84');
 });
 
 it('has migrations that match schema.prisma', async () => {

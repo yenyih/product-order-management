@@ -318,6 +318,7 @@ CREATE TABLE "Refund" (
 CREATE TABLE "RefundLine" (
     "id" UUID NOT NULL DEFAULT uuid_v7(),
     "refundId" UUID NOT NULL,
+    "orderId" UUID NOT NULL,
     "orderItemId" UUID NOT NULL,
     "unitId" UUID,
     "active" BOOLEAN NOT NULL DEFAULT true,
@@ -490,6 +491,9 @@ CREATE UNIQUE INDEX "ListingOption_listingId_tier_label_key" ON "ListingOption"(
 CREATE UNIQUE INDEX "ListingOption_listingId_tier_position_key" ON "ListingOption"("listingId", "tier", "position");
 
 -- CreateIndex
+CREATE UNIQUE INDEX "ListingOption_id_listingId_key" ON "ListingOption"("id", "listingId");
+
+-- CreateIndex
 CREATE UNIQUE INDEX "ListingVariation_sku_key" ON "ListingVariation"("sku");
 
 -- CreateIndex
@@ -503,6 +507,9 @@ CREATE INDEX "ListingVariation_option2Id_idx" ON "ListingVariation"("option2Id")
 
 -- CreateIndex
 CREATE UNIQUE INDEX "ListingVariation_listingId_option1Id_option2Id_key" ON "ListingVariation"("listingId", "option1Id", "option2Id");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "ListingVariation_id_productId_key" ON "ListingVariation"("id", "productId");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "ChannelPrice_channel_productId_key" ON "ChannelPrice"("channel", "productId");
@@ -520,6 +527,9 @@ CREATE INDEX "Order_channel_orderedAt_id_idx" ON "Order"("channel", "orderedAt",
 CREATE UNIQUE INDEX "Order_channel_externalOrderId_key" ON "Order"("channel", "externalOrderId");
 
 -- CreateIndex
+CREATE UNIQUE INDEX "Order_id_channel_key" ON "Order"("id", "channel");
+
+-- CreateIndex
 CREATE INDEX "OrderItem_productId_idx" ON "OrderItem"("productId");
 
 -- CreateIndex
@@ -529,7 +539,13 @@ CREATE INDEX "OrderItem_variationId_idx" ON "OrderItem"("variationId");
 CREATE UNIQUE INDEX "OrderItem_orderId_externalLineId_key" ON "OrderItem"("orderId", "externalLineId");
 
 -- CreateIndex
+CREATE UNIQUE INDEX "OrderItem_id_orderId_key" ON "OrderItem"("id", "orderId");
+
+-- CreateIndex
 CREATE UNIQUE INDEX "EsimUnit_orderItemId_unitIndex_key" ON "EsimUnit"("orderItemId", "unitIndex");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "EsimUnit_id_orderItemId_key" ON "EsimUnit"("id", "orderItemId");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "EsimPurchase_idempotencyKey_key" ON "EsimPurchase"("idempotencyKey");
@@ -560,6 +576,9 @@ CREATE INDEX "Refund_status_requestedAt_id_idx" ON "Refund"("status", "requested
 
 -- CreateIndex
 CREATE UNIQUE INDEX "Refund_channel_externalRefundId_key" ON "Refund"("channel", "externalRefundId");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "Refund_id_orderId_key" ON "Refund"("id", "orderId");
 
 -- CreateIndex
 CREATE INDEX "RefundLine_refundId_idx" ON "RefundLine"("refundId");
@@ -637,10 +656,10 @@ ALTER TABLE "ListingVariation" ADD CONSTRAINT "ListingVariation_listingId_channe
 ALTER TABLE "ListingVariation" ADD CONSTRAINT "ListingVariation_productId_fkey" FOREIGN KEY ("productId") REFERENCES "ProviderProduct"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "ListingVariation" ADD CONSTRAINT "ListingVariation_option1Id_fkey" FOREIGN KEY ("option1Id") REFERENCES "ListingOption"("id") ON DELETE NO ACTION ON UPDATE CASCADE;
+ALTER TABLE "ListingVariation" ADD CONSTRAINT "ListingVariation_option1Id_listingId_fkey" FOREIGN KEY ("option1Id", "listingId") REFERENCES "ListingOption"("id", "listingId") ON DELETE NO ACTION ON UPDATE NO ACTION;
 
 -- AddForeignKey
-ALTER TABLE "ListingVariation" ADD CONSTRAINT "ListingVariation_option2Id_fkey" FOREIGN KEY ("option2Id") REFERENCES "ListingOption"("id") ON DELETE NO ACTION ON UPDATE CASCADE;
+ALTER TABLE "ListingVariation" ADD CONSTRAINT "ListingVariation_option2Id_listingId_fkey" FOREIGN KEY ("option2Id", "listingId") REFERENCES "ListingOption"("id", "listingId") ON DELETE NO ACTION ON UPDATE NO ACTION;
 
 -- AddForeignKey
 ALTER TABLE "ChannelPrice" ADD CONSTRAINT "ChannelPrice_productId_fkey" FOREIGN KEY ("productId") REFERENCES "ProviderProduct"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
@@ -655,7 +674,7 @@ ALTER TABLE "PricingSetting" ADD CONSTRAINT "PricingSetting_createdById_fkey" FO
 ALTER TABLE "OrderItem" ADD CONSTRAINT "OrderItem_orderId_fkey" FOREIGN KEY ("orderId") REFERENCES "Order"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "OrderItem" ADD CONSTRAINT "OrderItem_variationId_fkey" FOREIGN KEY ("variationId") REFERENCES "ListingVariation"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+ALTER TABLE "OrderItem" ADD CONSTRAINT "OrderItem_variationId_productId_fkey" FOREIGN KEY ("variationId", "productId") REFERENCES "ListingVariation"("id", "productId") ON DELETE RESTRICT ON UPDATE RESTRICT;
 
 -- AddForeignKey
 ALTER TABLE "OrderItem" ADD CONSTRAINT "OrderItem_productId_fkey" FOREIGN KEY ("productId") REFERENCES "ProviderProduct"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
@@ -670,19 +689,19 @@ ALTER TABLE "EsimPurchase" ADD CONSTRAINT "EsimPurchase_unitId_fkey" FOREIGN KEY
 ALTER TABLE "DeliveryAttempt" ADD CONSTRAINT "DeliveryAttempt_unitId_fkey" FOREIGN KEY ("unitId") REFERENCES "EsimUnit"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "Refund" ADD CONSTRAINT "Refund_orderId_fkey" FOREIGN KEY ("orderId") REFERENCES "Order"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+ALTER TABLE "Refund" ADD CONSTRAINT "Refund_orderId_channel_fkey" FOREIGN KEY ("orderId", "channel") REFERENCES "Order"("id", "channel") ON DELETE RESTRICT ON UPDATE RESTRICT;
 
 -- AddForeignKey
 ALTER TABLE "Refund" ADD CONSTRAINT "Refund_decidedById_fkey" FOREIGN KEY ("decidedById") REFERENCES "User"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "RefundLine" ADD CONSTRAINT "RefundLine_refundId_fkey" FOREIGN KEY ("refundId") REFERENCES "Refund"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+ALTER TABLE "RefundLine" ADD CONSTRAINT "RefundLine_refundId_orderId_fkey" FOREIGN KEY ("refundId", "orderId") REFERENCES "Refund"("id", "orderId") ON DELETE RESTRICT ON UPDATE RESTRICT;
 
 -- AddForeignKey
-ALTER TABLE "RefundLine" ADD CONSTRAINT "RefundLine_orderItemId_fkey" FOREIGN KEY ("orderItemId") REFERENCES "OrderItem"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+ALTER TABLE "RefundLine" ADD CONSTRAINT "RefundLine_orderItemId_orderId_fkey" FOREIGN KEY ("orderItemId", "orderId") REFERENCES "OrderItem"("id", "orderId") ON DELETE RESTRICT ON UPDATE RESTRICT;
 
 -- AddForeignKey
-ALTER TABLE "RefundLine" ADD CONSTRAINT "RefundLine_unitId_fkey" FOREIGN KEY ("unitId") REFERENCES "EsimUnit"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+ALTER TABLE "RefundLine" ADD CONSTRAINT "RefundLine_unitId_orderItemId_fkey" FOREIGN KEY ("unitId", "orderItemId") REFERENCES "EsimUnit"("id", "orderItemId") ON DELETE RESTRICT ON UPDATE RESTRICT;
 
 -- AddForeignKey
 ALTER TABLE "RefundLine" ADD CONSTRAINT "RefundLine_creditRecordedById_fkey" FOREIGN KEY ("creditRecordedById") REFERENCES "User"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
@@ -691,10 +710,10 @@ ALTER TABLE "RefundLine" ADD CONSTRAINT "RefundLine_creditRecordedById_fkey" FOR
 ALTER TABLE "SettlementEntry" ADD CONSTRAINT "SettlementEntry_orderId_fkey" FOREIGN KEY ("orderId") REFERENCES "Order"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "SettlementEntry" ADD CONSTRAINT "SettlementEntry_orderItemId_fkey" FOREIGN KEY ("orderItemId") REFERENCES "OrderItem"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+ALTER TABLE "SettlementEntry" ADD CONSTRAINT "SettlementEntry_orderItemId_orderId_fkey" FOREIGN KEY ("orderItemId", "orderId") REFERENCES "OrderItem"("id", "orderId") ON DELETE RESTRICT ON UPDATE RESTRICT;
 
 -- AddForeignKey
-ALTER TABLE "OrderItemFinance" ADD CONSTRAINT "OrderItemFinance_orderItemId_fkey" FOREIGN KEY ("orderItemId") REFERENCES "OrderItem"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+ALTER TABLE "OrderItemFinance" ADD CONSTRAINT "OrderItemFinance_orderItemId_orderId_fkey" FOREIGN KEY ("orderItemId", "orderId") REFERENCES "OrderItem"("id", "orderId") ON DELETE RESTRICT ON UPDATE RESTRICT;
 
 -- AddForeignKey
 ALTER TABLE "OrderItemFinance" ADD CONSTRAINT "OrderItemFinance_orderId_fkey" FOREIGN KEY ("orderId") REFERENCES "Order"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
@@ -746,9 +765,15 @@ CREATE INDEX "InboundEvent_createdAt_unprocessed_idx"
 CREATE INDEX "OutboxEvent_createdAt_unpublished_idx"
   ON "OutboxEvent" ("createdAt") WHERE "publishedAt" IS NULL;
 
+-- Prisma creates list columns as nullable and ignores this when comparing.
+ALTER TABLE "Destination" ALTER COLUMN "countryCodes" SET NOT NULL;
+
 -- Checks. A null passes. Settlement amounts, earnings and profit have none: they can be negative.
 ALTER TABLE "ProviderProduct"
-  ADD CONSTRAINT "ProviderProduct_netPriceUsd_check" CHECK ("netPriceUsd" >= 0);
+  ADD CONSTRAINT "ProviderProduct_netPriceUsd_check" CHECK ("netPriceUsd" >= 0),
+  ADD CONSTRAINT "ProviderProduct_usageDays_check" CHECK ("usageDays" > 0),
+  ADD CONSTRAINT "ProviderProduct_validityDays_check" CHECK ("validityDays" > 0),
+  ADD CONSTRAINT "ProviderProduct_isUnlimited_check" CHECK ("isUnlimited" = ("dataGb" IS NULL));
 
 ALTER TABLE "ProviderCostChange"
   ADD CONSTRAINT "ProviderCostChange_oldUsd_check" CHECK ("oldUsd" >= 0),
@@ -763,7 +788,8 @@ ALTER TABLE "ListingOption"
   ADD CONSTRAINT "ListingOption_tier_check" CHECK ("tier" IN (1, 2));
 
 ALTER TABLE "ListingVariation"
-  ADD CONSTRAINT "ListingVariation_lastPushedPriceMyr_check" CHECK ("lastPushedPriceMyr" >= 0);
+  ADD CONSTRAINT "ListingVariation_lastPushedPriceMyr_check" CHECK ("lastPushedPriceMyr" >= 0),
+  ADD CONSTRAINT "ListingVariation_options_check" CHECK ("option1Id" <> "option2Id");
 
 ALTER TABLE "ChannelPrice"
   ADD CONSTRAINT "ChannelPrice_overrideMyr_check" CHECK ("overrideMyr" >= 0);
@@ -778,7 +804,10 @@ ALTER TABLE "Order"
 
 ALTER TABLE "OrderItem"
   ADD CONSTRAINT "OrderItem_unitPriceMyr_check" CHECK ("unitPriceMyr" >= 0),
-  ADD CONSTRAINT "OrderItem_quantity_check" CHECK ("quantity" > 0);
+  ADD CONSTRAINT "OrderItem_quantity_check" CHECK ("quantity" > 0),
+  -- The foreign key on the pair is skipped when productId is null, so this closes that gap.
+  ADD CONSTRAINT "OrderItem_variationId_check"
+    CHECK ("variationId" IS NULL OR "productId" IS NOT NULL);
 
 ALTER TABLE "EsimUnit"
   ADD CONSTRAINT "EsimUnit_unitIndex_check" CHECK ("unitIndex" > 0);
@@ -792,9 +821,15 @@ ALTER TABLE "RefundLine"
   ADD CONSTRAINT "RefundLine_providerCreditUsd_check" CHECK ("providerCreditUsd" >= 0),
   -- Keeps "not recorded yet" (null) apart from "recorded as 0".
   ADD CONSTRAINT "RefundLine_creditStatus_check"
-    CHECK (("creditStatus" = 'RECORDED') = ("providerCreditUsd" IS NOT NULL));
+    CHECK (("creditStatus" = 'RECORDED') = ("providerCreditUsd" IS NOT NULL)),
+  -- The unique index on active units ignores nulls, so without this one unit could be credited
+  -- twice through lines that don't name it.
+  ADD CONSTRAINT "RefundLine_recorded_unitId_check"
+    CHECK ("creditStatus" <> 'RECORDED' OR "unitId" IS NOT NULL);
 
 ALTER TABLE "OrderItemFinance"
   ADD CONSTRAINT "OrderItemFinance_costMyr_check" CHECK ("costMyr" >= 0),
   ADD CONSTRAINT "OrderItemFinance_providerCreditMyr_check" CHECK ("providerCreditMyr" >= 0),
-  ADD CONSTRAINT "OrderItemFinance_buyerRefundMyr_check" CHECK ("buyerRefundMyr" >= 0);
+  ADD CONSTRAINT "OrderItemFinance_buyerRefundMyr_check" CHECK ("buyerRefundMyr" >= 0),
+  ADD CONSTRAINT "OrderItemFinance_profitMyr_check"
+    CHECK ("profitMyr" = "earnedMyr" - "costMyr" + "providerCreditMyr");

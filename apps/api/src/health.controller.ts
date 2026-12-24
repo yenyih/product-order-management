@@ -1,5 +1,4 @@
 import { Controller, Get, Logger, ServiceUnavailableException } from '@nestjs/common';
-import { findDbError } from './db/db-error.js';
 import { PrismaService } from './db/prisma.service.js';
 import { ValkeyService } from './valkey/valkey.service.js';
 
@@ -26,8 +25,8 @@ async function withTimeout(check: Promise<void>): Promise<void> {
 
 /** Names the problem only: error messages can contain hosts, users or connection strings. */
 function reason(error: unknown): string {
-  const dbError = findDbError(error);
-  if (dbError) return dbError.code ? `${dbError.kind} (${dbError.code})` : dbError.kind;
+  const { code } = Object(error) as { code?: unknown };
+  if (typeof code === 'string') return code;
   return error instanceof Error ? error.name : 'unknown error';
 }
 

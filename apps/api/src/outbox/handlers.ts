@@ -18,8 +18,11 @@ export class RetryLater extends Error {
   }
 }
 
-/** Reads current state by id: a job can arrive late or more than once. */
-export type OutboxHandler = (entityId: string) => Promise<void>;
+/**
+ * Reads current state by id: a job can arrive late or more than once. Event ids grow with time, so
+ * they tell which of two jobs for one entity is newer.
+ */
+export type OutboxHandler = (entityId: string, eventId: string) => Promise<void>;
 
 @Injectable()
 export class OutboxHandlers {
@@ -31,10 +34,10 @@ export class OutboxHandlers {
     this.handlers.set(type, handle);
   }
 
-  async handle(type: OutboxType, entityId: string): Promise<void> {
+  async handle(type: OutboxType, entityId: string, eventId: string): Promise<void> {
     const handle = this.handlers.get(type);
     if (!handle) throw new Error(`No handler registered for "${type}"`);
-    await handle(entityId);
+    await handle(entityId, eventId);
   }
 
   typesWithoutHandler(): OutboxType[] {

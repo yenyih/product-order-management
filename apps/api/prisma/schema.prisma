@@ -401,8 +401,14 @@ model EsimPurchase {
   profileStateAt       DateTime?      @db.Timestamptz(3)
   activatedAt          DateTime?      @db.Timestamptz(3)
   latestActivationTime DateTime?      @db.Timestamptz(3)
+  /// While SUBMITTED, a refusal that isn't final yet, because an earlier send may have succeeded.
   failureCode          String?
+  /// Counted before each send, so a crash can't hide one. A refusal proves that nothing was bought
+  /// only while this is 1.
+  sendCount            Int            @default(0)
+  /// The first send.
   submittedAt          DateTime?      @db.Timestamptz(3)
+  lastSentAt           DateTime?      @db.Timestamptz(3)
   resolvedAt           DateTime?      @db.Timestamptz(3)
   createdAt            DateTime       @default(now()) @db.Timestamptz(3)
   updatedAt            DateTime       @default(now()) @updatedAt @db.Timestamptz(3)
@@ -597,6 +603,7 @@ model OutboxEvent {
   updatedAt    DateTime  @default(now()) @updatedAt @db.Timestamptz(3)
 
   @@index([publishedAt])
+  @@index([entityId, type, createdAt])
 }
 
 model IntegrationToken {

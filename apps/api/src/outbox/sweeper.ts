@@ -11,9 +11,10 @@ export interface Sweep {
   /**
    * A SELECT with one text column named "entityId", returning each entity whose work should be
    * finished by now but isn't. It must exclude work that was given up on: a handler that gives up
-   * ends only that job, so it first saves a final state for this to leave out.
+   * ends only that job, so it first saves a final state for this to leave out. A function if it
+   * depends on the time.
    */
-  due: Prisma.Sql;
+  due: Prisma.Sql | (() => Prisma.Sql);
 }
 
 /**
@@ -63,7 +64,7 @@ export class Sweeper {
       `sweep:${name}`,
       (tx) => tx.$executeRaw`
         INSERT INTO "OutboxEvent" (type, "entityId")
-        SELECT ${type}, due."entityId" FROM (${due}) due
+        SELECT ${type}, due."entityId" FROM (${typeof due === 'function' ? due() : due}) due
         WHERE NOT EXISTS (
           SELECT 1 FROM "OutboxEvent" queued
           WHERE queued."publishedAt" IS NULL

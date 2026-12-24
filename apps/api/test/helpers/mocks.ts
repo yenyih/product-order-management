@@ -5,7 +5,15 @@ export interface TestProviderMock extends Mocks {
   scenario: (target: string, behaviour: string, count?: number) => Promise<void>;
   /** Moves an order on, and sends the matching events. */
   changeStatus: (orderNo: string, status: 'installed' | 'activated' | 'used_up') => Promise<void>;
-  orders: () => Promise<{ orderNo: string; channelOrderNo: string; iccid?: string }[]>;
+  orders: () => Promise<
+    {
+      orderNo: string;
+      channelOrderNo: string;
+      idempotencyKey: string;
+      productCode: string;
+      iccid?: string;
+    }[]
+  >;
   reset: () => Promise<void>;
 }
 

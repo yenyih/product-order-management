@@ -7,6 +7,7 @@ import { Redis } from 'ioredis';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, inject, it, vi } from 'vitest';
 import { PrismaService } from '../src/db/prisma.service.js';
 import { Prisma } from '../src/generated/prisma/client.js';
+import { PurchaseHandler } from '../src/fulfilment/purchase.handler.js';
 import { Cleanup } from '../src/outbox/cleanup.js';
 import { JobConsumer } from '../src/outbox/consumer.js';
 import type { OutboxType } from '../src/outbox/events.js';
@@ -42,7 +43,7 @@ afterAll(async () => {
 beforeEach(async () => {
   await db.$executeRaw`TRUNCATE "OutboxEvent", "InboundEvent"`;
   await valkey.flushdb();
-  worker = await startTestWorker();
+  worker = await startWorker();
 });
 
 afterEach(async () => {
@@ -50,6 +51,8 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+/** The tests use purchase events as samples, with handlers of their own. */
+const startWorker = () => startTestWorker({ without: [PurchaseHandler] });
 const add = (...entityIds: string[]) => addTyped('purchase.requested', ...entityIds);
 const addTyped = (type: OutboxType, ...entityIds: string[]) =>
   db.runInTransaction((tx) =>
@@ -145,7 +148,7 @@ describe('OutboxRelay', () => {
 
   it('publishes each event once when two relays compete', async () => {
     await add(...numbered(150));
-    const other = await startTestWorker();
+    const other = await startWorker();
     try {
       // Stop the first relay after its claim, so the second one runs while it is busy.
       const send = worker.queues.send.bind(worker.queues);
@@ -201,7 +204,7 @@ describe('OutboxRelay', () => {
     expect((await waitingJobs()).map((job) => job.id)).toEqual([event!.id]);
 
     // Another worker leaves it alone until the claim ends.
-    const other = await startTestWorker();
+    const other = await startWorker();
     try {
       expect(await other.relay.runOnce()).toBe(0);
       await expireClaims();
@@ -343,7 +346,7 @@ describe('Sweeper', () => {
 
   it('does nothing while another worker holds the lock', async () => {
     await addInbound('due');
-    const other = await startTestWorker();
+    const other = await startWorker();
     try {
       await db.runInTransaction(async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('sweep:inbound-events'))`;
@@ -459,7 +462,7 @@ describe('handlers', () => {
 describe('purchase limit', () => {
   it('is shared by all workers', async () => {
     vi.stubEnv('PROVIDER_CREATE_QPS', '3');
-    const others = [await startTestWorker(), await startTestWorker()];
+    const others = [await startWorker(), await startWorker()];
     const workers: JobWorker[] = others.map(
       ({ app }) =>
         app.get(JobConsumer).createWorkers({ autorun: false }).find(({ name }) => name === 'purchases')!,
@@ -570,11 +573,11 @@ describe('startTestWorker', () => {
   it.each([undefined, '7'])('leaves PROVIDER_CREATE_QPS at %s when closed', async (before) => {
     await worker.close();
     vi.stubEnv('PROVIDER_CREATE_QPS', before);
-    const other = await startTestWorker();
+    const other = await startWorker();
     await other.close();
     expect(process.env.PROVIDER_CREATE_QPS).toBe(before);
     vi.unstubAllEnvs();
-    worker = await startTestWorker();
+    worker = await startWorker();
   });
 });
 
@@ -600,7 +603,7 @@ describe('when Valkey is down', () => {
 
   it('starts anyway, leaves events alone and sends them by itself afterwards', async () => {
     proxy.cut();
-    proxied = await startTestWorker();
+    proxied = await startWorker();
     const calls: string[] = [];
     proxied.handlers.registerHandler('purchase.requested', async (id) => {
       calls.push(id);
@@ -616,7 +619,7 @@ describe('when Valkey is down', () => {
   });
 
   it('sends events later when Valkey stops between the claim and the send', async () => {
-    proxied = await startTestWorker();
+    proxied = await startWorker();
     await proxied.queues.all[0]!.waitUntilReady();
     const service = proxied.app.get(ValkeyService);
     const ping = service.ping.bind(service);
@@ -652,7 +655,7 @@ describe('when Valkey is down', () => {
   });
 
   it('still shuts down, after the running handler ends', async () => {
-    proxied = await startTestWorker();
+    proxied = await startWorker();
     let ended = false;
     const started = new Promise<void>((resolve) => {
       proxied!.handlers.registerHandler('purchase.requested', async () => {
@@ -676,7 +679,7 @@ describe('when Valkey is down', () => {
 
   it('still shuts down when it never reached Valkey', async () => {
     proxy.cut();
-    proxied = await startTestWorker();
+    proxied = await startWorker();
     proxied.app.get(OutboxWorker).start();
     await proxied.close();
     proxied = undefined;

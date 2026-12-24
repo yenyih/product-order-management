@@ -25,6 +25,11 @@ export async function lockUnits(tx: Tx, ids: string[]): Promise<string[]> {
     SELECT id FROM "EsimUnit" WHERE id = ANY(${ids}::uuid[]) ORDER BY id FOR UPDATE`);
 }
 
+export async function lockPurchases(tx: Tx, ids: string[]): Promise<string[]> {
+  return idsOf(await tx.$queryRaw<Row[]>`
+    SELECT id FROM "EsimPurchase" WHERE id = ANY(${ids}::uuid[]) ORDER BY id FOR UPDATE`);
+}
+
 /** Locks and returns every unit of one order. Lock the order first. */
 export function lockOrderUnits(
   tx: Tx,

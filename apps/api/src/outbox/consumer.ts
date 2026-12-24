@@ -64,7 +64,7 @@ export class JobConsumer {
   }
 
   private async process(job: OutboxJob, token?: string): Promise<void> {
-    const handling = this.handlers.handle(job.name, job.data.entityId);
+    const handling = this.handlers.handle(job.name, job.data.entityId, job.id!);
     this.running.add(handling);
     try {
       await handling;

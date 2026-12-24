@@ -1,4 +1,4 @@
-import type { INestApplicationContext } from '@nestjs/common';
+import type { INestApplicationContext, Type } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { JobConsumer } from '../../src/outbox/consumer.js';
 import { OutboxHandlers } from '../../src/outbox/handlers.js';
@@ -26,13 +26,18 @@ export interface TestWorker {
 
 /**
  * Boots the worker's modules against the databases of the last `startTestApp`. Nothing runs by
- * itself: call `runAllJobs()`, or `app.get(OutboxWorker).start()` for the real loops.
+ * itself: call `runAllJobs()`, or `app.get(OutboxWorker).start()` for the real loops. Providers in
+ * `without` are left out, e.g. a feature's handler, so that a test can register its own.
  */
-export async function startTestWorker(): Promise<TestWorker> {
+export async function startTestWorker({
+  without = [],
+}: { without?: Type[] } = {}): Promise<TestWorker> {
   // High, so that `runAllJobs` never has to wait for the purchase limit.
   const setQps = process.env.PROVIDER_CREATE_QPS === undefined;
   process.env.PROVIDER_CREATE_QPS ??= '1000';
-  const module = await Test.createTestingModule({ imports: [WorkerModule] }).compile();
+  const builder = Test.createTestingModule({ imports: [WorkerModule] });
+  without.forEach((provider) => builder.overrideProvider(provider).useValue({}));
+  const module = await builder.compile();
   const app = await module.init();
   const relay = app.get(OutboxRelay);
   const queues = app.get(JobQueues);

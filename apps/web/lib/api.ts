@@ -1,0 +1,75 @@
+import { loginPath } from './return-path.ts';
+
+/** Anything but a good answer. `message` can be shown to staff as it is. */
+export class ApiError extends Error {
+  override name = 'ApiError';
+
+  constructor(
+    /** 0 if there was no answer. */
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly details?: unknown,
+  ) {
+    super(message);
+  }
+}
+
+const UNSURE = 'If you were saving something, reload to see whether it was saved.';
+
+/** The API's one shape. Anything else comes from a proxy, or from an API that isn't there. */
+function errorOf(status: number, text: string): ApiError {
+  try {
+    const { code, message, details } = JSON.parse(text) as Record<string, unknown>;
+    if (typeof code === 'string' && typeof message === 'string') {
+      return new ApiError(status, code, message, details);
+    }
+  } catch {
+    // Not JSON.
+  }
+  return new ApiError(status, 'NO_ANSWER', `The server is not working right now. ${UNSURE}`);
+}
+
+/**
+ * Calls the API under /admin, through this app. Throws ApiError. Without a session it goes to the
+ * login, which comes back to this page, and never resolves: whoever waits is about to be left.
+ */
+export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  let response: Response;
+  let text: string;
+  try {
+    response = await fetch(path, {
+      ...init,
+      headers: { ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...init.headers },
+      cache: 'no-store',
+    });
+    text = await response.text();
+  } catch {
+    throw new ApiError(0, 'NO_CONNECTION', `The server could not be reached. ${UNSURE}`);
+  }
+  if (response.ok) return (text === '' ? undefined : JSON.parse(text)) as T;
+  const error = errorOf(response.status, text);
+  // Not for a wrong password, which is a 401 too.
+  if (error.status === 401 && error.code === 'UNAUTHORIZED') {
+    window.location.assign(loginPath(window.location));
+    return new Promise<never>(() => {});
+  }
+  throw error;
+}
+
+export const apiPost = <T = void>(path: string, body: object = {}): Promise<T> =>
+  apiFetch<T>(path, { method: 'POST', body: JSON.stringify(body) });
+
+/** `path` with those of `query` that have a value. */
+export function withQuery(path: string, query: Record<string, string | undefined>): string {
+  const given = Object.entries(query).filter((entry): entry is [string, string] => !!entry[1]);
+  const search = new URLSearchParams(given).toString();
+  return search ? `${path}?${search}` : path;
+}
+
+/** What every list answers with. */
+export interface Page<T> {
+  items: T[];
+  /** Null on the last page. */
+  nextCursor: string | null;
+}

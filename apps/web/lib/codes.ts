@@ -1,0 +1,216 @@
+import { ApiError } from './api.ts';
+import type { Role } from './endpoints/auth.ts';
+import type {
+  AttentionCode,
+  Channel,
+  Delivery,
+  FinanceState,
+  OrderStatus,
+  PurchaseStatus,
+  RefundStatus,
+  UnitStatus,
+} from './endpoints/orders.ts';
+import type { CreditStatus, Usage } from './endpoints/refunds.ts';
+
+// Every code of the API in plain English. Screens never show a code by itself: what isn't here yet
+// is shown as "Unknown" with the code behind it, so that staff can report it.
+
+/** What a colour says. The words always say it too. */
+export type Tone = 'neutral' | 'busy' | 'good' | 'warning' | 'bad';
+export type Label = [text: string, tone: Tone];
+
+export const CHANNELS: Record<Channel, string> = {
+  WEBSITE: 'Website',
+  SHOPEE: 'Shopee',
+  LAZADA: 'Lazada',
+};
+
+export const ROLES: Record<Role, string> = {
+  ADMIN: 'Admin',
+  OPERATIONS: 'Operations',
+  FINANCE: 'Finance',
+};
+
+export const ORDER_STATUS: Record<OrderStatus, Label> = {
+  NEEDS_ATTENTION: ['Needs attention', 'warning'],
+  PENDING_PAYMENT: ['Not paid yet', 'neutral'],
+  PROCESSING: ['In progress', 'busy'],
+  PARTIALLY_DELIVERED: ['Partly delivered', 'busy'],
+  DELIVERED: ['Delivered', 'good'],
+  CANCELLED: ['Cancelled', 'neutral'],
+  REFUNDED: ['Refunded', 'neutral'],
+};
+
+export const UNIT_STATUS: Record<UnitStatus, Label> = {
+  PENDING: ['Not bought yet', 'neutral'],
+  PURCHASING: ['Being bought', 'busy'],
+  ISSUED: ['Ready to send', 'busy'],
+  DELIVERED: ['Delivered', 'good'],
+  FAILED: ['Purchase failed', 'bad'],
+  CANCELLED: ['Cancelled', 'neutral'],
+  REFUNDED: ['Refunded', 'neutral'],
+};
+
+export const PURCHASE_STATUS: Record<PurchaseStatus, Label> = {
+  CREATED: ['Not sent yet', 'neutral'],
+  SUBMITTED: ['Waiting for the provider', 'busy'],
+  SUCCEEDED: ['Bought', 'good'],
+  FAILED: ['Failed', 'bad'],
+  SURPLUS: ['Spare eSIM', 'warning'],
+  CANCELLED: ['Not sent, cancelled', 'neutral'],
+};
+
+export const REFUND_STATUS: Record<RefundStatus, Label> = {
+  REQUESTED: ['Requested', 'warning'],
+  APPROVED: ['Approved', 'busy'],
+  BUYER_REFUNDED: ['Buyer refunded', 'busy'],
+  CLOSED: ['Closed', 'good'],
+  REJECTED: ['Rejected', 'neutral'],
+  WITHDRAWN: ['Withdrawn', 'neutral'],
+};
+
+export const FINANCE_STATE: Record<FinanceState, Label> = {
+  ESTIMATED: ['Estimated', 'warning'],
+  FINAL: ['Final', 'good'],
+};
+
+export const DELIVERY_STATUS: Record<Delivery['status'], Label> = {
+  PENDING: ['Being sent', 'busy'],
+  SENT: ['Sent', 'good'],
+  FAILED: ['Not sent', 'bad'],
+};
+
+export const DELIVERY_MEDIUM: Record<Delivery['medium'], string> = {
+  EMAIL: 'Email',
+  CHAT: 'Marketplace chat',
+  STAFF_LINK: 'Link sent by staff',
+};
+
+export const USAGE: Record<Usage, Label> = {
+  NOT_ACTIVATED: ['Not activated', 'good'],
+  USED: ['Used', 'warning'],
+  UNKNOWN: ['Use not known', 'warning'],
+};
+
+export const CREDIT_STATUS: Record<CreditStatus, Label> = {
+  NOT_NEEDED: ['No credit needed', 'neutral'],
+  PENDING: ['Credit not recorded', 'warning'],
+  RECORDED: ['Credit recorded', 'good'],
+};
+
+export const FETCH_KIND: Record<string, string> = { ORDER: 'Order', REFUND: 'Refund' };
+
+/** Short, for lists and headings. The order's page adds the API's own explanation. */
+export const ATTENTION: Record<AttentionCode, string> = {
+  UNKNOWN_SKU: 'Choose the product of an item',
+  ORDER_CHANGED: 'Compare with the marketplace: it reports something else',
+  CANCELLED_AFTER_PURCHASE: 'Settle the refund: cancelled after we bought',
+  PAID_AFTER_CANCEL: 'Check the buyer’s money: paid after cancelling',
+  PURCHASE_FAILED: 'Buy again: a purchase failed',
+  LATE_PURCHASE: 'Check: a failed purchase went through after all',
+  SURPLUS_ESIM: 'Claim a credit: we were sold a spare eSIM',
+  BOUGHT_FOR_ENDED_UNIT: 'Claim a credit: bought for a cancelled or refunded unit',
+  ESIM_CONFLICT: 'Ask the provider: it reported two different eSIMs',
+  PURCHASE_DELAYED: 'Wait or ask the provider: an eSIM is late',
+  NO_BUYER_EMAIL: 'Send the link: we can’t reach the buyer',
+  FIRST_SEEN_LATE: 'Check whether the buyer was served without us',
+  CONFIRM_FAILED: 'Confirm the order in the marketplace',
+  DELIVERY_FAILED: 'Send again: the message to the buyer failed',
+  REFUND_NEEDS_UNIT: 'Confirm which eSIM is refunded',
+  ACTIVATED_AFTER_REFUND: 'Check: a refunded eSIM is in use',
+  REFUND_CONFLICT: 'Compare the refund with the marketplace',
+};
+
+/** How ending a refunded eSIM at the provider went. */
+const TERMINATION: Record<string, string> = {
+  DONE: 'The provider has ended this eSIM. It no longer works.',
+  NOT_SUPPORTED:
+    'The provider can’t end this kind of eSIM. A buyer who saved the QR code can still use it.',
+  NOT_ALLOWED: 'The provider does not allow ending this eSIM in its present state.',
+  NOT_USED: 'Not used so far, so the provider can’t end it yet. We try again if it is activated.',
+  MISMATCH:
+    'The provider says that this eSIM and its order do not belong together. Ask the provider.',
+  FAILED: 'Ending this eSIM failed for 24 hours. Ask the provider to end it.',
+};
+
+/** The provider's words for an eSIM on a phone. */
+const PROFILE_STATE: Record<string, string> = {
+  Released: 'Not installed',
+  Downloaded: 'Being installed',
+  Installed: 'Installed',
+  Enabled: 'Installed and on',
+  Disabled: 'Installed, switched off',
+  Deleted: 'Deleted from the phone',
+  Error: 'Error on the phone',
+  Unavailable: 'Withdrawn by the provider',
+};
+
+/** Why a purchase failed: the provider's code, or one of ours. */
+const PURCHASE_FAILURE: Record<string, string> = {
+  NOT_FOUND: 'the provider has no such order',
+  '4001': 'the provider does not know this product',
+  '4002': 'the provider no longer sells this product',
+  '4009': 'the provider has no price for us for this product',
+  '4010': 'our balance at the provider is too low. Top it up, then try again',
+  '4013': 'the provider does not sell this product to us',
+  '5013': 'our account at the provider has no currency set',
+};
+
+const lookUp = (texts: Record<string, string>, code: string): string =>
+  Object.hasOwn(texts, code) ? texts[code]! : `Unknown (${code})`;
+
+/** The text and tone of a status. */
+export const labelOf = (labels: Record<string, Label>, code: string): Label =>
+  Object.hasOwn(labels, code) ? labels[code]! : [`Unknown (${code})`, 'neutral'];
+
+export const channelName = (channel: string) => lookUp(CHANNELS, channel);
+export const attentionTitle = (code: string) => lookUp(ATTENTION, code);
+export const terminationText = (result: string) => lookUp(TERMINATION, result);
+export const profileText = (state: string) => lookUp(PROFILE_STATE, state);
+
+export const purchaseFailure = (code: string): string =>
+  Object.hasOwn(PURCHASE_FAILURE, code) ? PURCHASE_FAILURE[code]! : `the provider answered ${code}`;
+
+/** Why a message wasn't sent. */
+export function deliveryFailure(error: string): string {
+  // Marks a try that no longer counts, as after the address was corrected.
+  const code = error.replace(/^RESET: /, '');
+  if (code === 'TAKEN_OVER') return 'it was interrupted, and tried again';
+  if (code === 'MAIL_TIMEOUT' || code === 'MAIL_UNREACHABLE' || code === 'MAIL_ERROR') {
+    return 'the mail service did not answer';
+  }
+  const status = /^MAIL_HTTP_(\d+)$/.exec(code)?.[1];
+  if (status) return `the mail service refused it (${status})`;
+  if (code.startsWith('CHAT: ')) return `the marketplace’s chat refused it (${code.slice(6)})`;
+  return code ? `reason: ${code}` : 'no reason given';
+}
+
+/** An error of the API for staff. `lines` say more, such as what is wrong with which field. */
+export function errorText(error: unknown): { text: string; lines: string[] } {
+  if (!(error instanceof ApiError)) {
+    return { text: 'Something went wrong on this page. Reload it, then try again.', lines: [] };
+  }
+  const { code, message, details } = error;
+  const parts: unknown[] = Array.isArray(details) ? details : [];
+  switch (code) {
+    // Its own message names the codes.
+    case 'CODE_NEEDS_WORK':
+      return { text: 'Something still has to be done first:', lines: attentionIn(parts) };
+    case 'CHANGED_SINCE':
+      return {
+        text: 'This has changed since you opened it. Reload, and look again.',
+        lines: attentionIn(parts),
+      };
+    case 'INVALID_INPUT':
+      return { text: 'Check what you entered.', lines: parts.flatMap(problemIn) };
+    default:
+      return { text: /[.!?:]$/.test(message) ? message : `${message}.`, lines: [] };
+  }
+}
+
+const attentionIn = (codes: unknown[]) => codes.map((code) => attentionTitle(String(code)));
+
+function problemIn(detail: unknown): string[] {
+  const { message } = Object(detail) as { message?: unknown };
+  return typeof message === 'string' ? [message] : [];
+}

@@ -5,5 +5,6 @@ docs
 **/dist
 **/.next
 **/coverage
+**/test-results
 **/.env
 apps/api/src/generated

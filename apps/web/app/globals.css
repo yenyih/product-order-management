@@ -1,0 +1,27 @@
+@import 'tailwindcss';
+
+@theme {
+  /* One accent, for what can be pressed. The other colours only say how something is doing. */
+  --color-accent: var(--color-blue-700);
+  --color-accent-strong: var(--color-blue-800);
+  --color-accent-soft: var(--color-blue-50);
+  --color-line: var(--color-slate-200);
+  --color-muted: var(--color-slate-600);
+  --font-sans:
+    ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+}
+
+@layer base {
+  html {
+    color-scheme: light;
+  }
+  body {
+    @apply bg-slate-50 text-sm text-slate-900 antialiased;
+  }
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-accent;
+  }
+  a {
+    @apply text-accent underline-offset-2 hover:underline;
+  }
+}

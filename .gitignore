@@ -9,3 +9,4 @@ test-results/
 playwright-report/
 apps/api/src/generated/
 *.tsbuildinfo
+next-env.d.ts

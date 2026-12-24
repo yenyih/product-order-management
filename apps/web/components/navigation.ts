@@ -1,0 +1,8 @@
+import type { Permission } from '@/lib/endpoints/auth';
+
+/** The pages in the side bar, for whoever has the permission. Add a new screen here. */
+export const NAVIGATION: { href: string; text: string; permission: Permission }[] = [
+  { href: '/orders', text: 'Orders', permission: 'orders.view' },
+  { href: '/refunds', text: 'Refunds', permission: 'orders.view' },
+  { href: '/failed-imports', text: 'Failed imports', permission: 'orders.view' },
+];

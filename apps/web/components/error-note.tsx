@@ -1,0 +1,48 @@
+'use client';
+
+import { useState } from 'react';
+import { ApiError } from '@/lib/api';
+import { errorText } from '@/lib/codes';
+import { Button } from './button';
+
+/**
+ * What went wrong. If the page may be out of date, it offers to read it again, which leaves
+ * everything that was entered as it is.
+ */
+export function ErrorNote({
+  error,
+  onReload,
+}: {
+  error: unknown;
+  onReload?: () => Promise<unknown>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const { text, lines } = errorText(error);
+  const status = error instanceof ApiError ? error.status : null;
+  const mayBeOld =
+    status !== null && (status === 0 || status === 404 || status === 409 || status >= 500);
+  const reload = async () => {
+    setBusy(true);
+    await onReload!();
+    setBusy(false);
+  };
+  return (
+    <div role="alert" className="rounded-md border border-red-300 bg-red-50 px-3 py-2 text-red-900">
+      <p>{text}</p>
+      {lines.length > 0 && (
+        <ul className="mt-1 list-disc pl-5">
+          {lines.map((line) => (
+            <li key={line}>{line}</li>
+          ))}
+        </ul>
+      )}
+      {onReload && mayBeOld && (
+        <div className="mt-2">
+          <Button busy={busy} onClick={() => void reload()}>
+            Reload
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}

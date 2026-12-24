@@ -10,6 +10,7 @@ import { OutboxWorker } from './outbox/outbox-worker.js';
 import { JobQueues } from './outbox/queues.js';
 import { OutboxRelay } from './outbox/relay.js';
 import { ValkeyModule } from './valkey/valkey.module.js';
+import { InboundModule } from './webhooks/inbound.handler.js';
 
 @Module({
   imports: [
@@ -19,6 +20,7 @@ import { ValkeyModule } from './valkey/valkey.module.js';
     OutboxModule,
     CatalogueModule,
     FulfilmentModule,
+    InboundModule,
   ],
   // Here rather than in OutboxModule, so the API can't end up with queue connections. On
   // shutdown Nest stops the root module first, so jobs finish before anything they use closes.

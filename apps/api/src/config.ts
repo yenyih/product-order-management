@@ -69,6 +69,11 @@ export function websiteConfig() {
   };
 }
 
+/** What the provider signs its webhooks with. Only the API has to set it. */
+export function webhookSecret(): string {
+  return required('PROVIDER_WEBHOOK_SECRET');
+}
+
 /** What the provider client needs. Only processes that use it have to set these. */
 export function providerConfig() {
   return {

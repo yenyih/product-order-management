@@ -13,6 +13,7 @@ const SENSITIVE = [
   'secret',
   'sign',
   'qrCode',
+  'iccid',
   'buyerEmail',
   'email',
 ];

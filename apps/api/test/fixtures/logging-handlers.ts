@@ -3,6 +3,7 @@ import 'reflect-metadata';
 import { Logger, Module, type OnModuleInit } from '@nestjs/common';
 import { OutboxHandlers } from '../../src/outbox/handlers.js';
 import { OutboxModule } from '../../src/outbox/outbox.module.js';
+import { InboundModule } from '../../src/webhooks/inbound.handler.js';
 import { WorkerModule } from '../../src/worker.module.js';
 
 /** Stands for a service that a handler calls, which knows nothing about jobs. */
@@ -46,4 +47,6 @@ class LoggingHandlersModule implements OnModuleInit {
 }
 
 const imports = Reflect.getMetadata('imports', WorkerModule) as unknown[];
-Reflect.defineMetadata('imports', [...imports, LoggingHandlersModule], WorkerModule);
+// Without the module whose handler this one replaces.
+const others = imports.filter((each) => each !== InboundModule);
+Reflect.defineMetadata('imports', [...others, LoggingHandlersModule], WorkerModule);

@@ -8,6 +8,7 @@ import {
   type ProviderOrder,
   type ProviderProductList,
   type ProviderProfile,
+  SUCCESS,
   type TerminateResult,
   type UsageResult,
 } from './provider.types.js';
@@ -31,7 +32,6 @@ interface Reply {
   data: Record<string, unknown>;
 }
 
-const SUCCESS = '0000';
 /** The wrapper around every business error: the subCode says which one. */
 const BUSINESS_ERROR = '5000';
 const TOKEN_REFUSED = ['2003', '2004'];

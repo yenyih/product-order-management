@@ -1,5 +1,8 @@
 import type { splitCatalogue } from '@esim/domain';
 
+/** The code of every reply and event that isn't an error. */
+export const SUCCESS = '0000';
+
 export type CreateResult =
   | { kind: 'ACCEPTED'; providerOrderNo: string }
   /** The outcome is unknown: send the same idempotencyKey again. */
@@ -26,6 +29,9 @@ export interface ProviderOrder {
   latestActivationTime?: string;
   activatedStartTime?: string;
 }
+
+/** The provider shows an order that it couldn't issue, and didn't charge for, as failed. */
+export const isUsable = (order: ProviderOrder) => order.profileStatus !== 'failed';
 
 /** The provider's whole catalogue: the rows we can use, and those we can't. */
 export type ProviderProductList = ReturnType<typeof splitCatalogue>;

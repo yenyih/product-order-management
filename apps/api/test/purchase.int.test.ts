@@ -15,6 +15,7 @@ import { startTestApp, type TestApp } from './helpers/containers.js';
 import { createListing, createOrder, createProduct, createPurchase } from './helpers/factories.js';
 import { countQueries } from './helpers/count-queries.js';
 import { startTestProvider, type TestProviderMock } from './helpers/mocks.js';
+import { seeded } from './helpers/random.js';
 import { startTestWorker, type TestWorker } from './helpers/worker.js';
 
 /** In the mock's catalogue. */
@@ -119,24 +120,6 @@ async function submitAgainIn(purchaseId: string): Promise<number> {
   );
   expect(error).toBeInstanceOf(RetryLater);
   return (error as RetryLater).delayMs;
-}
-
-/**
- * Random numbers from 0 to 1 that repeat for the same seed (mulberry32). A failed test prints it;
- * set PURCHASE_TEST_SEED to use it again.
- */
-function seeded(onTestFailed: (listener: () => void) => void) {
-  const seed = Number(process.env.PURCHASE_TEST_SEED ?? Date.now() % 2 ** 32);
-  onTestFailed(() => console.error(`PURCHASE_TEST_SEED=${seed}`));
-  let state = seed;
-  const random = () => {
-    state = (state + 0x6d2b79f5) | 0;
-    let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
-    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
-    return ((mixed ^ (mixed >>> 14)) >>> 0) / 2 ** 32;
-  };
-  const pick = <T>(choices: readonly T[]): T => choices[Math.floor(random() * choices.length)]!;
-  return { random, pick };
 }
 
 /** The first send has reached the provider or not, and nobody here knows which. */

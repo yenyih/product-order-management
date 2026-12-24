@@ -1,6 +1,7 @@
 export const QUEUE_NAMES = [
   'orders',
   'purchases',
+  'lookups',
   'delivery',
   'prices',
   'refunds',
@@ -13,6 +14,7 @@ export type OutboxType =
   | 'inbound.received'
   | 'order.fetch'
   | 'purchase.requested'
+  | 'purchase.check'
   | 'esim.issued'
   | 'order.fulfilled'
   | 'listing.prices_changed'
@@ -24,6 +26,8 @@ export const QUEUE_OF: Record<OutboxType, QueueName> = {
   'inbound.received': 'orders',
   'order.fetch': 'orders',
   'purchase.requested': 'purchases',
+  // On its own, so that lookups don't use up the limit on purchases.
+  'purchase.check': 'lookups',
   'esim.issued': 'delivery',
   'order.fulfilled': 'delivery',
   'listing.prices_changed': 'prices',

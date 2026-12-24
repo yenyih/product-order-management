@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, inject, i
 import { PrismaService } from '../src/db/prisma.service.js';
 import { Prisma } from '../src/generated/prisma/client.js';
 import { PurchaseHandler } from '../src/fulfilment/purchase.handler.js';
+import { ReconcileService } from '../src/fulfilment/reconcile.service.js';
 import { Cleanup } from '../src/outbox/cleanup.js';
 import { JobConsumer } from '../src/outbox/consumer.js';
 import type { OutboxType } from '../src/outbox/events.js';
@@ -18,6 +19,7 @@ import type { JobWorker } from '../src/outbox/queues.js';
 import { OutboxRelay } from '../src/outbox/relay.js';
 import { Sweeper } from '../src/outbox/sweeper.js';
 import { ValkeyService } from '../src/valkey/valkey.service.js';
+import { InboundHandler } from '../src/webhooks/inbound.handler.js';
 import { startTestApp, type TestApp } from './helpers/containers.js';
 import { countQueries } from './helpers/count-queries.js';
 import { type FreezableProxy, startFreezableProxy } from './helpers/freezable-proxy.js';
@@ -52,7 +54,7 @@ afterEach(async () => {
 });
 
 /** The tests use purchase events as samples, with handlers of their own. */
-const startWorker = () => startTestWorker({ without: [PurchaseHandler] });
+const startWorker = () => startTestWorker({ without: [PurchaseHandler, InboundHandler] });
 const add = (...entityIds: string[]) => addTyped('purchase.requested', ...entityIds);
 const addTyped = (type: OutboxType, ...entityIds: string[]) =>
   db.runInTransaction((tx) =>
@@ -103,6 +105,7 @@ describe('OutboxRelay', () => {
     ['inbound.received', 'orders'],
     ['order.fetch', 'orders'],
     ['purchase.requested', 'purchases'],
+    ['purchase.check', 'lookups'],
     ['esim.issued', 'delivery'],
     ['order.fulfilled', 'delivery'],
     ['listing.prices_changed', 'prices'],
@@ -525,6 +528,13 @@ describe('OutboxWorker', () => {
     await valkey.flushdb();
     await add('unit-2');
     await vi.waitFor(() => expect(calls).toEqual(['unit-1', 'unit-2']), 10_000);
+  });
+
+  it('looks for purchases without an outcome', async () => {
+    muteLogger('warn');
+    const reconcile = vi.spyOn(worker.app.get(ReconcileService), 'runOnce');
+    worker.app.get(OutboxWorker).start();
+    await vi.waitFor(() => expect(reconcile).toHaveBeenCalledTimes(1));
   });
 
   it('relays again at once after a full batch', async () => {

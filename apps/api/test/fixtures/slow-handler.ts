@@ -6,6 +6,7 @@ import { Module, type OnModuleInit } from '@nestjs/common';
 import { PrismaService } from '../../src/db/prisma.service.js';
 import { OutboxHandlers } from '../../src/outbox/handlers.js';
 import { OutboxModule } from '../../src/outbox/outbox.module.js';
+import { InboundModule } from '../../src/webhooks/inbound.handler.js';
 import { WorkerModule } from '../../src/worker.module.js';
 
 @Module({ imports: [OutboxModule] })
@@ -28,4 +29,6 @@ class SlowHandlerModule implements OnModuleInit {
 }
 
 const imports = Reflect.getMetadata('imports', WorkerModule) as unknown[];
-Reflect.defineMetadata('imports', [...imports, SlowHandlerModule], WorkerModule);
+// Without the module whose handler this one replaces.
+const others = imports.filter((each) => each !== InboundModule);
+Reflect.defineMetadata('imports', [...others, SlowHandlerModule], WorkerModule);

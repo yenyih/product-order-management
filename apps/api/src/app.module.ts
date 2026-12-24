@@ -7,6 +7,7 @@ import { LoggingModule } from './logging/logging.module.js';
 import { WebsiteOrdersModule } from './orders/website-orders.controller.js';
 import { OutboxModule } from './outbox/outbox.module.js';
 import { ValkeyModule } from './valkey/valkey.module.js';
+import { ProviderWebhookModule } from './webhooks/provider-webhook.controller.js';
 
 @Module({
   imports: [
@@ -15,6 +16,7 @@ import { ValkeyModule } from './valkey/valkey.module.js';
     ValkeyModule,
     OutboxModule,
     WebsiteOrdersModule,
+    ProviderWebhookModule,
   ],
   controllers: [HealthController],
   providers: [{ provide: APP_FILTER, useClass: ApiErrorFilter }],

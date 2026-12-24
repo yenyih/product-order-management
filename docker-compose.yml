@@ -12,6 +12,7 @@ x-api: &api
     PROVIDER_BASE_URL: http://mocks:4000/openapi
     PROVIDER_ACCOUNT_ID: ${PROVIDER_ACCOUNT_ID:-CHANNEL_001}
     PROVIDER_SECRET: ${PROVIDER_SECRET:-local-only-provider-secret}
+    PROVIDER_WEBHOOK_SECRET: ${PROVIDER_WEBHOOK_SECRET:-${PROVIDER_SECRET:-local-only-provider-secret}}
     TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:-bG9jYWwtb25seS10b2tlbi1rZXktbm90LXNlY3JldCE=}
   depends_on:
     postgres:

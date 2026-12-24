@@ -78,6 +78,8 @@ export class OrderIntakeService {
 
       let purchaseIds: string[] = [];
       let moved = false;
+      /** Nothing was sent, so nothing waits any more. */
+      let cancelledAll = false;
       if (order.paymentState === 'PAID' && stored.cancelledAt) {
         reasons.push('PAID_AFTER_CANCEL');
       } else if (order.paymentState === 'PAID' && !stored.paidAt) {
@@ -94,6 +96,7 @@ export class OrderIntakeService {
         await tx.order.update({ where: { id: orderId }, data: { cancelledAt: new Date() } });
         const { wasSent } = await cancelUnits(tx, orderId);
         if (wasSent) reasons.push('CANCELLED_AFTER_PURCHASE');
+        cancelledAll = !wasSent;
       }
 
       const changed = created || replaced || moved;
@@ -108,6 +111,7 @@ export class OrderIntakeService {
       if (changed || reasons.length > 0) {
         // The new contents decide again whether a SKU is unknown.
         const settled: AttentionReason[] = replaced ? ['UNKNOWN_SKU'] : [];
+        if (cancelledAll) settled.push('PURCHASE_DELAYED');
         await refreshOrderStatus(tx, orderId, { remove: settled, add: reasons });
       }
       return { orderId, created };

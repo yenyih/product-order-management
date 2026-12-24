@@ -11,7 +11,11 @@ export interface TestProviderMock extends Mocks {
       channelOrderNo: string;
       idempotencyKey: string;
       productCode: string;
+      latestActivationTime: string;
+      profileStatus: string;
       iccid?: string;
+      qrCode?: string;
+      imsi?: string;
     }[]
   >;
   reset: () => Promise<void>;

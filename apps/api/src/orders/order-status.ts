@@ -16,7 +16,11 @@ export type AttentionReason =
   /** The provider sold us no eSIM for a unit. Staff can start another attempt. */
   | 'PURCHASE_FAILED'
   /** The provider sold us an eSIM after all for a failed purchase, and a newer one was sent. */
-  | 'LATE_PURCHASE';
+  | 'LATE_PURCHASE'
+  /** The provider sold us two eSIMs for one unit. Staff claim a credit for the spare one. */
+  | 'SURPLUS_ESIM'
+  /** A paid unit has waited 30 minutes for the outcome of its purchase. */
+  | 'PURCHASE_DELAYED';
 
 /** `Order.attentionReason` with `reason` in it, after any earlier ones. */
 export function addReason(reasons: string | null, reason: AttentionReason): string {
@@ -77,4 +81,16 @@ export async function refreshOrderStatus(
   );
   if (status === order.status && attentionReason === order.attentionReason) return;
   await tx.order.update({ where: { id: orderId }, data: { status, attentionReason } });
+}
+
+/**
+ * Adds `reason` to many orders in one statement. The caller has locked them, and knows that they
+ * don't have it yet.
+ */
+export async function flagOrders(tx: Tx, orderIds: string[], reason: AttentionReason): Promise<void> {
+  // An order with any reason needs attention, whatever its units say.
+  await tx.$executeRaw`
+    UPDATE "Order" SET "attentionReason" = concat_ws(',', "attentionReason", ${reason}::text),
+      status = 'NEEDS_ATTENTION', "updatedAt" = now()
+    WHERE id = ANY(${orderIds}::uuid[])`;
 }

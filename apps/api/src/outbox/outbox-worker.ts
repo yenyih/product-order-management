@@ -1,4 +1,5 @@
 import { Injectable, Logger, type OnModuleDestroy } from '@nestjs/common';
+import { ReconcileService } from '../fulfilment/reconcile.service.js';
 import { Cleanup } from './cleanup.js';
 import { JobConsumer } from './consumer.js';
 import { OutboxHandlers } from './handlers.js';
@@ -26,6 +27,7 @@ export class OutboxWorker implements OnModuleDestroy {
     private readonly cleanup: Cleanup,
     private readonly consumer: JobConsumer,
     private readonly handlers: OutboxHandlers,
+    private readonly reconcile: ReconcileService,
   ) {}
 
   /**
@@ -48,6 +50,7 @@ export class OutboxWorker implements OnModuleDestroy {
       }),
       startTimer('unknown event types', 30 * SECOND_MS, () => this.relay.reportUnknownTypes()),
       startTimer('sweeper', 5 * MINUTE_MS, () => this.sweeper.runOnce()),
+      startTimer('reconcile', MINUTE_MS, () => this.reconcile.runOnce()),
       startTimer('cleanup', 60 * MINUTE_MS, () => this.cleanup.runOnce()),
     ];
   }

@@ -1,0 +1,24 @@
+{
+  "name": "esim-product-order-management",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@8.15.5",
+  "engines": {
+    "node": ">=22.22"
+  },
+  "scripts": {
+    "dev": "pnpm build && pnpm -r --parallel run dev",
+    "build": "pnpm -r run build",
+    "lint": "eslint .",
+    "typecheck": "pnpm --filter @esim/domain build && pnpm -r run typecheck",
+    "test:unit": "pnpm --filter @esim/domain build && pnpm -r run test:unit",
+    "test:int": "pnpm --filter @esim/domain build && pnpm --filter @esim/api run test:int"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "22.20.8",
+    "eslint": "10.17.0",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.77.0"
+  }
+}

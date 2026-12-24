@@ -1,0 +1,11 @@
+docs/
+node_modules/
+dist/
+.next/
+coverage/
+.env
+.superpowers/
+test-results/
+playwright-report/
+apps/api/src/generated/
+*.tsbuildinfo

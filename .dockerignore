@@ -1,0 +1,9 @@
+.git
+.superpowers
+docs
+**/node_modules
+**/dist
+**/.next
+**/coverage
+**/.env
+apps/api/src/generated

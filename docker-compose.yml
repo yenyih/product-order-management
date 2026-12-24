@@ -1,0 +1,72 @@
+name: esim
+
+x-api: &api
+  image: esim-api
+  environment:
+    DATABASE_URL: postgresql://${POSTGRES_USER:-esim}:${POSTGRES_PASSWORD:-esim-local-only}@postgres:5432/${POSTGRES_DB:-esim}
+    VALKEY_URL: redis://valkey:6379
+  depends_on:
+    postgres:
+      condition: service_healthy
+    valkey:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-esim}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-esim-local-only}
+      POSTGRES_DB: ${POSTGRES_DB:-esim}
+    ports:
+      - 127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: the temporary server used during first-time setup listens on the socket only.
+      test: pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    command: valkey-server --appendonly yes --maxmemory-policy noeviction
+    ports:
+      - 127.0.0.1:${VALKEY_HOST_PORT:-6380}:6379
+    volumes:
+      - valkey-data:/data
+    healthcheck:
+      test: valkey-cli ping
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    <<: *api
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    ports:
+      - 127.0.0.1:${API_HOST_PORT:-3000}:3000
+    healthcheck:
+      test: wget -q -O /dev/null http://127.0.0.1:3000/health
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  worker:
+    <<: *api
+    # Runs the image built for `api`.
+    pull_policy: never
+    command: node dist/worker.js
+    healthcheck:
+      # The worker touches this file every 5 s; unhealthy once it is older than 20 s.
+      test: test "$$(($$(date +%s) - $$(stat -c %Y /tmp/worker-heartbeat)))" -lt 20
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  postgres-data:
+  valkey-data:

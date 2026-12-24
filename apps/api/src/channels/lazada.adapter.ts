@@ -7,6 +7,7 @@ import type { NormalisedOrder } from '../orders/order-intake.service.js';
 import type { PaymentState } from '../orders/order-status.js';
 import { digestOf } from '../webhooks/digest.js';
 import {
+  type BetweenPages,
   type ChannelAdapter,
   MalformedPushError,
   MarketplaceError,
@@ -45,15 +46,14 @@ const CANCELLED = 'canceled';
 const UNPAID = 'unpaid';
 /**
  * The other statuses that the error list of /orders/get names, with `shipping` from its `status`
- * parameter. All come after the payment.
+ * parameter. All come after the payment. These are still to be sent.
  */
-const AFTER_PAYMENT = new Set([
-  'pending',
-  'topack',
-  'packed',
-  'repacked',
-  'ready_to_ship',
-  'toship',
+const TO_SEND = new Set(['pending', 'topack', 'packed', 'repacked', 'ready_to_ship', 'toship']);
+/**
+ * These are past the point where we would buy for them. By then someone may have served the buyer
+ * another way, or the money is on its way back.
+ */
+const LATE = new Set([
   'shipping',
   'shipped',
   'delivered',
@@ -149,9 +149,15 @@ const flag = z
   .nullish()
   .transform((value) => ['1', 'true'].includes(String(value).toLowerCase()));
 
-const pushSchema = z.object({ message_type: z.int(), seller_id: idText.optional(), data: z.unknown() });
-const orderPushSchema = z.object({ trade_order_id: plainId });
-const reversePushSchema = z.object({ reverse_order_id: plainId });
+const pushSchema = z.object({
+  message_type: z.int(),
+  seller_id: idText.optional(),
+  data: z.unknown(),
+  timestamp: z.unknown().optional(),
+});
+const changeTime = { status_update_time: z.unknown().optional() };
+const orderPushSchema = z.object({ trade_order_id: plainId, ...changeTime });
+const reversePushSchema = z.object({ reverse_order_id: plainId, ...changeTime });
 
 const orderSchema = z.object({
   data: z.object({
@@ -222,7 +228,9 @@ const deliveredSchema = z.object({
     data: z
       .object({
         orders: z.array(
-          z.object({ order_item_list: z.array(z.object({ item_err_code: idText })) }),
+          z.object({
+            order_item_list: z.array(z.object({ order_item_id: plainId, item_err_code: idText })),
+          }),
         ),
       })
       .nullish(),
@@ -265,19 +273,28 @@ export class LazadaAdapter implements ChannelAdapter {
   parsePush(body: unknown): ReturnType<ChannelAdapter['parsePush']> {
     const push = pushSchema.safeParse(body).data;
     if (!push) throw new MalformedPushError();
-    // Repeats differ in their timestamp, which is therefore left out.
-    const dedupeKey = digestOf([push.message_type, push.seller_id, push.data]);
+    // Repeats differ in their timestamp, which is therefore left out. But a push that doesn't say
+    // when the status changed could be a new one: taken for a repeat, it would be lost.
+    const keyOf = (change?: unknown) =>
+      digestOf([
+        push.message_type,
+        push.seller_id,
+        push.data,
+        ...(change === undefined ? [push.timestamp] : []),
+      ]);
     if (push.message_type === ORDER_PUSH) {
       const order = orderPushSchema.safeParse(push.data).data;
       if (!order) throw new MalformedPushError();
+      const dedupeKey = keyOf(order.status_update_time);
       return { dedupeKey, kind: 'ORDER', externalId: order.trade_order_id };
     }
     if (push.message_type === REVERSE_PUSH) {
       const reverse = reversePushSchema.safeParse(push.data).data;
       if (!reverse) throw new MalformedPushError();
+      const dedupeKey = keyOf(reverse.status_update_time);
       return { dedupeKey, kind: 'REFUND', externalId: reverse.reverse_order_id };
     }
-    return { dedupeKey, kind: 'IGNORED', externalId: '' };
+    return { dedupeKey: keyOf(true), kind: 'IGNORED', externalId: '' };
   }
 
   async fetchOrder(externalOrderId: string): Promise<NormalisedOrder> {
@@ -299,6 +316,7 @@ export class LazadaAdapter implements ChannelAdapter {
       orderedAt: order.created_at,
       paidAt:
         paymentState === 'PAID' && paidTimes.length > 0 ? new Date(Math.max(...paidTimes)) : null,
+      isLate: paymentState === 'PAID' && open.some(({ status }) => LATE.has(status)),
       // A cancelled order keeps its items, so that staff see what it was.
       items: (open.length > 0 ? open : items).map((item) => ({
         externalLineId: item.order_item_id,
@@ -308,6 +326,10 @@ export class LazadaAdapter implements ChannelAdapter {
         // Every unit is an item of its own (docId=121327).
         quantity: 1,
       })),
+      cancelledLineIds:
+        open.length > 0
+          ? items.filter((item) => !open.includes(item)).map((item) => item.order_item_id)
+          : [],
     };
   }
 
@@ -316,7 +338,11 @@ export class LazadaAdapter implements ChannelAdapter {
    * its place, and the ones behind it would move up and be missed. Only within one second does it
    * count on.
    */
-  async listOrdersSince(from: Date, to: Date): Promise<string[]> {
+  async listOrdersSince(
+    from: Date,
+    to: Date,
+    betweenPages: BetweenPages = async () => {},
+  ): Promise<string[]> {
     const name = '/orders/get';
     const ids = new Set<string>();
     const next = async (after: Date, offset: number): Promise<void> => {
@@ -333,6 +359,7 @@ export class LazadaAdapter implements ChannelAdapter {
       if (orders.length < ORDER_PAGE) return;
       const last = orders.at(-1)!.updated_at;
       if (last < after) throw new MarketplaceError(name, 'the orders are not sorted');
+      await betweenPages();
       await next(last, last.getTime() === after.getTime() ? offset + ORDER_PAGE : 0);
     };
     await next(new Date(Math.floor(from.getTime() / 1000) * 1000), 0);
@@ -365,7 +392,11 @@ export class LazadaAdapter implements ChannelAdapter {
     };
   }
 
-  async listRefundsSince(from: Date, to: Date): Promise<string[]> {
+  async listRefundsSince(
+    from: Date,
+    to: Date,
+    betweenPages: BetweenPages = async () => {},
+  ): Promise<string[]> {
     const name = '/reverse/getreverseordersforseller';
     const ids = new Set<string>();
     const next = async (page: number, seen: number, expected?: number): Promise<void> => {
@@ -384,6 +415,7 @@ export class LazadaAdapter implements ChannelAdapter {
       const count = seen + (items?.length ?? 0);
       if (count >= total) return;
       if (!items?.length) throw new MarketplaceError(name, `got ${count} of ${total} refunds`);
+      await betweenPages();
       await next(page + 1, count, total);
     };
     await next(1, 0);
@@ -452,9 +484,14 @@ export class LazadaAdapter implements ChannelAdapter {
    */
   async confirmFulfilment(externalOrderId: string): Promise<void> {
     const items = await this.items(externalOrderId);
-    const open = items.filter(
-      ({ status, is_digital }) => is_digital && status !== CANCELLED && status !== 'delivered',
-    );
+    const digital = items.filter(({ status, is_digital }) => is_digital && status !== CANCELLED);
+    if (digital.length === 0) {
+      this.logger.warn(
+        `Lazada order ${externalOrderId} has no digital item, so it can't be confirmed: staff do it`,
+      );
+      return;
+    }
+    const open = digital.filter(({ status }) => status !== 'delivered');
     if (open.length === 0) return;
     const name = '/order/digital/delivered';
     const request = {
@@ -469,11 +506,13 @@ export class LazadaAdapter implements ChannelAdapter {
     const { success, errorCode, data } = read(name, deliveredSchema, reply).result;
     // Success means only that the request was read. Each item has a code of its own.
     if (!success || !data) throw new MarketplaceError(name, plainCode(errorCode));
-    const codes = data.orders.flatMap(({ order_item_list }) =>
-      order_item_list.map(({ item_err_code }) => item_err_code),
-    );
-    const refused = codes.find((code) => code !== '0');
-    if (refused) throw new MarketplaceError(name, `item error ${plainCode(refused)}`);
+    const results = data.orders.flatMap(({ order_item_list }) => order_item_list);
+    const refused = results.find(({ item_err_code }) => item_err_code !== '0');
+    if (refused) throw new MarketplaceError(name, `item error ${plainCode(refused.item_err_code)}`);
+    const answered = new Set(results.map(({ order_item_id }) => order_item_id));
+    if (!open.every((item) => answered.has(item.order_item_id))) {
+      throw new MarketplaceError(name, 'no result for an item');
+    }
   }
 
   async fetchSettlement(externalOrderId: string): ReturnType<ChannelAdapter['fetchSettlement']> {
@@ -612,7 +651,9 @@ const ORDER_UNKNOWN = '16';
  * count as unpaid, so that nothing is bought yet. That never undoes a paid order.
  */
 function paymentStateOf(open: Item[], isCashOnDelivery: boolean): PaymentState {
-  const unknown = open.find(({ status }) => status !== UNPAID && !AFTER_PAYMENT.has(status));
+  const unknown = open.find(
+    ({ status }) => status !== UNPAID && !TO_SEND.has(status) && !LATE.has(status),
+  );
   if (unknown) {
     throw new MarketplaceError('/order/items/get', `unknown status ${plainCode(unknown.status)}`);
   }

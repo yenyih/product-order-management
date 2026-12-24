@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { loadConfig, orderPageConfig, websiteConfig } from './config.js';
+import { loadConfig, marketplaceGoLiveAt, orderPageConfig, websiteConfig } from './config.js';
 
 beforeEach(() => {
   vi.stubEnv('DATABASE_URL', 'postgresql://localhost/none');
@@ -58,3 +58,16 @@ it.each(['', 'too-short', 's'.repeat(31)])('rejects ORDER_PAGE_SECRET "%s"', (va
   vi.stubEnv('ORDER_PAGE_URL', 'https://shop.example/order');
   expect(() => orderPageConfig()).toThrow('ORDER_PAGE_SECRET');
 });
+
+it('reads the time from which marketplace orders count', () => {
+  vi.stubEnv('MARKETPLACE_GO_LIVE_AT', '2026-12-24T09:00:00+08:00');
+  expect(marketplaceGoLiveAt()).toEqual(new Date('2026-12-24T01:00:00Z'));
+});
+
+it.each(['', '2026-12-24', '2026-12-24T09:00:00', 'soon', '2026-13-01T00:00:00Z'])(
+  'rejects MARKETPLACE_GO_LIVE_AT "%s"',
+  (value) => {
+    vi.stubEnv('MARKETPLACE_GO_LIVE_AT', value);
+    expect(() => marketplaceGoLiveAt()).toThrow('MARKETPLACE_GO_LIVE_AT');
+  },
+);

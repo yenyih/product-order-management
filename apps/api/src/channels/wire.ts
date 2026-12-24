@@ -4,9 +4,27 @@ import { z } from 'zod';
 import { isLikelyTime } from '../clock.js';
 import { MarketplaceError } from './channel-adapter.js';
 
+// The third argument is part of JavaScript since Node 21, but not yet of TypeScript's own types.
+type Reviver = (key: string, value: unknown, context?: { source?: string }) => unknown;
+
 /**
- * Ids are numbers in some replies and text in others. A number too large for JavaScript is refused,
- * as it has already lost its last digits.
+ * As JSON.parse, but a whole number too large for JavaScript becomes text, with all its digits.
+ * Ids can be that large.
+ */
+export function parseJson(text: string): unknown {
+  const keepDigits: Reviver = (_, value, context) =>
+    typeof value === 'number' &&
+    !Number.isSafeInteger(value) &&
+    context?.source &&
+    /^-?\d+$/.test(context.source)
+      ? context.source
+      : value;
+  return JSON.parse(text, keepDigits);
+}
+
+/**
+ * Ids are numbers in some replies and text in others. A number too large for JavaScript is refused:
+ * it has already lost its last digits, unless `parseJson` read it.
  */
 export const idText = z
   .union([z.string(), z.int()])

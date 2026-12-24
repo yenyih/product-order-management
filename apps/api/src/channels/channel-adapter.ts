@@ -19,11 +19,14 @@ export interface ChannelAdapter {
   };
   /** Throws NotFoundError if the marketplace has no such order. */
   fetchOrder(externalOrderId: string): Promise<NormalisedOrder>;
-  /** The orders created or changed from `from` to `to`, both included; at most 15 days. */
-  listOrdersSince(from: Date, to: Date): Promise<string[]>;
+  /**
+   * The orders created or changed from `from` to `to`, both included; at most 15 days. It waits for
+   * `betweenPages` before each call after the first, and stops if that throws.
+   */
+  listOrdersSince(from: Date, to: Date, betweenPages?: BetweenPages): Promise<string[]>;
   fetchRefund(externalRefundId: string): Promise<NormalisedRefund>;
   /** As `listOrdersSince`. */
-  listRefundsSince(from: Date, to: Date): Promise<string[]>;
+  listRefundsSince(from: Date, to: Date, betweenPages?: BetweenPages): Promise<string[]>;
   /** `skus` holds the marketplace's own id for each of our SKUs. */
   publishListing(listing: PublishInput): Promise<{ externalItemId: string; skus: Record<string, string> }>;
   /**
@@ -39,6 +42,8 @@ export interface ChannelAdapter {
   /** `final`: the marketplace won't change the figures any more. */
   fetchSettlement(externalOrderId: string): Promise<{ final: boolean; entries: SettlementInput[] }>;
 }
+
+export type BetweenPages = () => Promise<void>;
 
 export type NormalisedRefund = {
   externalRefundId: string;

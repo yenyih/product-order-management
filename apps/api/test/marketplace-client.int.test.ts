@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { money, toText } from '@esim/domain';
 import { Logger } from '@nestjs/common';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ChannelAdapter, Marketplace } from '../src/channels/channel-adapter.js';
+import { type ChannelAdapter, type Marketplace, NotFoundError } from '../src/channels/channel-adapter.js';
 import { LazadaAdapter } from '../src/channels/lazada.adapter.js';
 import { MarketplaceTokens } from '../src/channels/marketplace-tokens.js';
 import { ShopeeAdapter } from '../src/channels/shopee.adapter.js';
@@ -189,6 +189,19 @@ describe.each(KITS)('$channel client', (kit) => {
       expect(await calls(refreshCall)).toBe(1);
     });
 
+    it('are reported when the row they belong to has changed meanwhile', async () => {
+      const id = await create();
+      const save = db.integrationToken.updateMany.bind(db.integrationToken);
+      vi.spyOn(db.integrationToken, 'updateMany').mockImplementation(((args: {
+        data: { refreshTokenEncrypted?: string };
+      }) =>
+        args.data.refreshTokenEncrypted
+          ? db.integrationToken.deleteMany().then(() => save(args as Parameters<typeof save>[0]))
+          : save(args as Parameters<typeof save>[0])) as unknown as typeof save);
+      expect((await newAdapter().fetchOrder(id)).externalOrderId).toBe(id);
+      expect(errors()).toEqual([expect.stringContaining(`The new ${channel} tokens were not saved`)]);
+    });
+
     it('that cannot be read are kept, and reported', async () => {
       const id = await create();
       await newAdapter().fetchOrder(id);
@@ -295,6 +308,14 @@ describe.each(KITS)('$channel client', (kit) => {
     });
   });
 
+  it('knows an unknown order from any other error', async () => {
+    const adapter = newAdapter();
+    await expect(adapter.fetchOrder('260000000000001')).rejects.toBeInstanceOf(NotFoundError);
+    const error = await adapter.fetchRefund('260000000000001').catch((failure: unknown) => failure);
+    expect(error).not.toBeInstanceOf(NotFoundError);
+    expect(error).toMatchObject({ name: 'MarketplaceError' });
+  });
+
   it('publishes a listing, and returns the id of each SKU', async () => {
     const variations = ['1GB', '2GB'].flatMap((option1) =>
       ['1 Day', '2 Days'].map((option2) => ({
@@ -366,6 +387,84 @@ describe.each(KITS)('$channel client', (kit) => {
 
 describe('Shopee client', () => {
   const adapter = () => new ShopeeAdapter(new MarketplaceTokens(db, new Clock()));
+
+  describe('lists that change while they are read', () => {
+    const DAY_S = 24 * 3600;
+    const at = (seconds: number) => new Date(seconds * 1000);
+    const create = () =>
+      mocks.marketplace('shopee', 'create', { items: [{ sku: `SHP-${PRODUCT_CODE}` }] });
+    const move = (id: string, updatedAt: number) =>
+      mocks.marketplace('shopee', 'change', { id, updatedAt });
+    /** `count` orders, spread evenly from `start` over `span` seconds. */
+    const spread = async (count: number, start: number, span: number) => {
+      const ids = await Promise.all(Array.from({ length: count }, create));
+      await Promise.all(
+        ids.map((id, index) => move(id, start + Math.floor((index * span) / count))),
+      );
+      return ids;
+    };
+
+    it.each([
+      ['in a poll', 20 * 60],
+      ['during a catch-up of 24 hours', DAY_S],
+    ])('miss no order that stands behind the one that changed, %s', async (_, span) => {
+      const now = Math.floor(Date.now() / 1000);
+      // A catch-up reads a day that is long over.
+      const from = now - (span === DAY_S ? 3 * DAY_S : span);
+      const ids = await spread(230, from, span);
+      const left = [...ids];
+      const found = await adapter().listOrdersSince(at(from), at(from + span - 1), async () => {
+        // The first orders change one by one, and all behind them move up in the list.
+        const id = left.shift();
+        if (id) await move(id, now + 60);
+      });
+      const moved = ids.slice(0, ids.length - left.length);
+      expect(moved.length).toBeGreaterThan(0);
+      const missing = ids.filter((id) => !found.includes(id));
+      // Those that left are listed under their new time, which a later poll covers.
+      expect(missing.filter((id) => !moved.includes(id))).toEqual([]);
+      const later = await adapter().listOrdersSince(at(now), at(now + 120));
+      expect(missing.filter((id) => !later.includes(id))).toEqual([]);
+    });
+
+    it('read page by page what changed within one second', async () => {
+      const now = Math.floor(Date.now() / 1000);
+      const ids = await spread(250, now - 50, 1);
+      const found = await adapter().listOrdersSince(at(now - 600), at(now));
+      expect(found.sort()).toEqual(ids.sort());
+    });
+
+    it('take one call when all fits on a page, and pause only between calls', async () => {
+      await create();
+      const between = vi.fn(async () => {});
+      const now = Math.floor(Date.now() / 1000);
+      await adapter().listOrdersSince(at(now - DAY_S), at(now + 1), between);
+      const { calls } = await mocks.marketplaceState('shopee');
+      expect(calls.filter((call) => call.endsWith('get_order_list'))).toHaveLength(1);
+      expect(between).not.toHaveBeenCalled();
+    });
+
+    it('miss no return either', async () => {
+      const orderId = await create();
+      const refund = (id?: string) =>
+        mocks.marketplace('shopee', 'refund', { ...(id ? { id } : { orderId }) });
+      const now = Math.floor(Date.now() / 1000);
+      const ids = await Promise.all(
+        Array.from({ length: 130 }, async (_, index) => {
+          const id = await refund();
+          await mocks.marketplace('shopee', 'refund', { id, updatedAt: now - 1000 + index });
+          return id;
+        }),
+      );
+      const left = [...ids];
+      const found = await adapter().listRefundsSince(at(now - 1000), at(now), async () => {
+        const id = left.shift();
+        if (id) await mocks.marketplace('shopee', 'refund', { id, updatedAt: now + 60 });
+      });
+      const moved = ids.slice(0, ids.length - left.length);
+      expect(ids.filter((id) => !found.includes(id) && !moved.includes(id))).toEqual([]);
+    });
+  });
   const items = [{ sku: `SHP-${PRODUCT_CODE}`, quantity: 2, price: '17.28' }];
 
   it('reads the settlement, which is final once the order is completed', async () => {
@@ -417,6 +516,23 @@ describe('Lazada client', () => {
     await adapter().confirmFulfilment(id);
     await adapter().confirmFulfilment(id);
     expect((await mocks.marketplaceState('lazada')).confirmed).toEqual([second]);
+  });
+
+  it('says so when an order has no digital item to confirm', async () => {
+    await mocks.scenario('lazada.new_order', 'not_digital');
+    const id = await create();
+    await adapter().confirmFulfilment(id);
+    expect(logs.warn.mock.calls.flat()).toContainEqual(expect.stringContaining('no digital item'));
+    expect((await mocks.marketplaceState('lazada')).confirmed).toEqual([]);
+  });
+
+  it('is not content with an answer that leaves out an item', async () => {
+    const id = await create();
+    await mocks.scenario('lazada.fulfil', 'missing_result');
+    await expect(adapter().confirmFulfilment(id)).rejects.toThrow('no result for an item');
+    await adapter().confirmFulfilment(id);
+    expect(logs.warn).not.toHaveBeenCalled();
+    expect(new Set((await mocks.marketplaceState('lazada')).confirmed).size).toBe(2);
   });
 
   it('refunds the units of several lines separately', async () => {

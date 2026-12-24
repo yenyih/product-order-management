@@ -1,7 +1,9 @@
 import { Injectable, Module } from '@nestjs/common';
 import { ClockModule } from '../clock.js';
+import { OutboxModule } from '../outbox/outbox.module.js';
 import type { ChannelAdapter, Marketplace } from './channel-adapter.js';
 import { LazadaAdapter } from './lazada.adapter.js';
+import { MarketplaceFetches } from './marketplace-fetches.js';
 import { MarketplaceTokens } from './marketplace-tokens.js';
 import { ShopeeAdapter } from './shopee.adapter.js';
 
@@ -20,8 +22,8 @@ export class ChannelAdapters {
 }
 
 @Module({
-  imports: [ClockModule],
-  providers: [MarketplaceTokens, ShopeeAdapter, LazadaAdapter, ChannelAdapters],
-  exports: [ChannelAdapters],
+  imports: [ClockModule, OutboxModule],
+  providers: [MarketplaceTokens, ShopeeAdapter, LazadaAdapter, ChannelAdapters, MarketplaceFetches],
+  exports: [ChannelAdapters, MarketplaceFetches],
 })
 export class ChannelsModule {}

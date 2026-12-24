@@ -2,6 +2,7 @@ import { Injectable, Logger, Module, type OnModuleInit } from '@nestjs/common';
 import { z } from 'zod';
 import { ChannelsModule, ChannelAdapters } from '../channels/channels.module.js';
 import { MalformedPushError, type Marketplace } from '../channels/channel-adapter.js';
+import { MarketplaceFetches } from '../channels/marketplace-fetches.js';
 import { Clock, ClockModule, isLikelyTime } from '../clock.js';
 import { PrismaService } from '../db/prisma.service.js';
 import {
@@ -11,10 +12,8 @@ import {
 } from '../fulfilment/esim-status.service.js';
 import { FulfilmentModule } from '../fulfilment/fulfilment.module.js';
 import { IssueService, type ResultError } from '../fulfilment/issue.service.js';
-import type { OutboxEventInput } from '../outbox/events.js';
 import { OutboxHandlers } from '../outbox/handlers.js';
 import { OutboxModule } from '../outbox/outbox.module.js';
-import { OutboxService } from '../outbox/outbox.service.js';
 import { SUCCESS } from '../provider/provider.types.js';
 
 const HOUR_MS = 60 * 60_000;
@@ -41,8 +40,8 @@ interface Handled {
   errors: InboundError[];
   /** A part of the event has to wait, and all of it is applied again later. */
   isEarly?: boolean;
-  /** Work for others, saved together with the end of the event. */
-  events?: OutboxEventInput[];
+  /** What a push named, saved together with the end of the event. */
+  toFetch?: { marketplace: Marketplace; kind: 'ORDER' | 'REFUND'; externalId: string };
 }
 
 /** PostgreSQL can't index much longer values. */
@@ -119,7 +118,7 @@ export class InboundHandler implements OnModuleInit {
     private readonly clock: Clock,
     private readonly handlers: OutboxHandlers,
     private readonly adapters: ChannelAdapters,
-    private readonly outbox: OutboxService,
+    private readonly fetches: MarketplaceFetches,
   ) {}
 
   onModuleInit(): void {
@@ -143,7 +142,7 @@ export class InboundHandler implements OnModuleInit {
       return this.finish(eventId, now, ['GAVE_UP']);
     }
 
-    const { errors, isEarly, events } = handled;
+    const { errors, isEarly, toFetch } = handled;
     if (isEarly) {
       // The sweep brings it back until then.
       if (age < WAIT_FOR_ESIM_MS) return;
@@ -153,21 +152,23 @@ export class InboundHandler implements OnModuleInit {
     if (unique.length > 0) {
       this.logger.warn(`Inbound event ${eventId} could not be used: ${unique.join()}`);
     }
-    await this.finish(eventId, now, unique, events);
+    await this.finish(eventId, now, unique, toFetch);
   }
 
   private async finish(
     eventId: string,
     processedAt: Date,
     errors: InboundError[],
-    events: OutboxEventInput[] = [],
+    toFetch?: Handled['toFetch'],
   ): Promise<void> {
     await this.db.runInTransaction(async (tx) => {
       const { count } = await tx.inboundEvent.updateMany({
         where: { id: eventId, processedAt: null },
         data: { processedAt, error: errors.join() || null },
       });
-      if (count === 1 && events.length > 0) await this.outbox.add(tx, events);
+      if (count === 0 || !toFetch) return;
+      const { marketplace, kind, externalId } = toFetch;
+      await this.fetches.request(tx, marketplace, kind, [externalId]);
     });
   }
 
@@ -176,10 +177,7 @@ export class InboundHandler implements OnModuleInit {
     try {
       const { kind, externalId } = this.adapters.of(marketplace).parsePush(payload);
       if (kind === 'IGNORED') return { errors: ['UNKNOWN_EVENT_TYPE'] };
-      return {
-        errors: [],
-        events: [{ type: 'order.fetch', entityId: `${marketplace}:${kind}:${externalId}` }],
-      };
+      return { errors: [], toFetch: { marketplace, kind, externalId } };
     } catch (error) {
       if (error instanceof MalformedPushError) return MALFORMED;
       throw error;

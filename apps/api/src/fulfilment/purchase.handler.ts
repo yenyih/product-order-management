@@ -3,6 +3,7 @@ import { Clock } from '../clock.js';
 import { PrismaService } from '../db/prisma.service.js';
 import { Prisma } from '../generated/prisma/client.js';
 import { OutboxHandlers, RetryLater } from '../outbox/handlers.js';
+import { hasNewerEvent } from '../outbox/newer-event.js';
 import { Sweeper } from '../outbox/sweeper.js';
 import { PurchaseService } from './purchase.service.js';
 
@@ -35,24 +36,15 @@ export class PurchaseHandler implements OnModuleInit {
     try {
       await this.purchases.submit(purchaseId);
     } catch (error) {
-      // The sweep can't see jobs that wait, and adds another for as long as the outcome is unknown.
-      // Only the newest goes on, or they would pile up. If that one has already ended, e.g. because
-      // the unit was on hold when it ran, no job is left, and the sweep adds the next one.
-      if (error instanceof RetryLater && (await this.hasNewerEvent(purchaseId, eventId))) return;
+      // The newer one goes on in its place. It may have ended already, e.g. because the unit was on
+      // hold when it ran.
+      if (
+        error instanceof RetryLater &&
+        (await hasNewerEvent(this.db, 'purchase.requested', purchaseId, eventId))
+      ) {
+        return;
+      }
       throw error;
-    }
-  }
-
-  private async hasNewerEvent(purchaseId: string, eventId: string): Promise<boolean> {
-    try {
-      const newer = await this.db.outboxEvent.findFirst({
-        where: { type: 'purchase.requested', entityId: purchaseId, id: { gt: eventId } },
-        select: { id: true },
-      });
-      return newer !== null;
-    } catch {
-      // The job then waits as it asked to. An error here would use up one of its tries.
-      return false;
     }
   }
 }

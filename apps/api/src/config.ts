@@ -97,6 +97,18 @@ export function marketplaceConfig() {
   };
 }
 
+/** Orders placed on a marketplace before this were served without us. Only the worker needs it. */
+export function marketplaceGoLiveAt(): Date {
+  const value = required('MARKETPLACE_GO_LIVE_AT');
+  const time = new Date(value);
+  if (!/^\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:\d\d)$/.test(value) || Number.isNaN(time.getTime())) {
+    throw new Error(
+      `Invalid MARKETPLACE_GO_LIVE_AT "${value}": use a time such as 2026-12-24T09:00:00+08:00`,
+    );
+  }
+  return time;
+}
+
 export function shopeeConfig() {
   return {
     baseUrl: required('SHOPEE_BASE_URL').replace(/\/+$/, ''),

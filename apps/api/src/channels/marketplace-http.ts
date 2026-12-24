@@ -1,5 +1,6 @@
 import type { Logger } from '@nestjs/common';
 import { MarketplaceError } from './channel-adapter.js';
+import { parseJson } from './wire.js';
 
 type Json = Record<string, unknown>;
 
@@ -46,9 +47,12 @@ export async function sendToMarketplace(
       redirect: 'manual',
       signal: AbortSignal.timeout(timeoutMs),
     });
-    const body: unknown = await response.json().catch((error: unknown) => {
-      if (response.ok) throw error;
-    });
+    const body: unknown = await response
+      .text()
+      .then(parseJson)
+      .catch((error: unknown) => {
+        if (response.ok) throw error;
+      });
     const code = isObject(body) ? codeOf(body) : undefined;
     // A 5xx is an outage, also when a body comes with it.
     if (!response.ok && (response.status >= 500 || !code)) {

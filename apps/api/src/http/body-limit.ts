@@ -5,7 +5,9 @@ import { MARKETPLACES } from '../channels/channel-adapter.js';
 /** The provider can put many eSIMs in one event. */
 const LARGE_BODIES = 'POST /webhooks/provider';
 
-const routeOf = (req: IncomingMessage) => `${req.method} ${req.url?.split('?', 1)[0]}`;
+/** As the router compares them: any letter case, and a slash at the end or not. */
+const routeOf = (req: IncomingMessage) =>
+  `${req.method} ${req.url?.split('?', 1)[0]?.toLowerCase().replace(/\/$/, '')}`;
 
 const takesLargeBody = (req: IncomingMessage) =>
   routeOf(req) === LARGE_BODIES &&

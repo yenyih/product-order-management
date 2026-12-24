@@ -7,7 +7,7 @@ import { Redis } from 'ioredis';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, inject, it, vi } from 'vitest';
 import { FetchHandler } from '../src/channels/fetch.handler.js';
 import { FulfilledHandler } from '../src/channels/fulfilled.handler.js';
-import { MarketplacePoller } from '../src/channels/poller.js';
+import { MarketplacePoller, POLL_SOURCES } from '../src/channels/poller.js';
 import { PrismaService } from '../src/db/prisma.service.js';
 import { Prisma } from '../src/generated/prisma/client.js';
 import { DeliveryHandler } from '../src/fulfilment/delivery.handler.js';
@@ -50,7 +50,7 @@ beforeEach(async () => {
   await db.$executeRaw`TRUNCATE "OutboxEvent", "InboundEvent"`;
   await valkey.flushdb();
   // It has nobody to ask here, and would log that.
-  vi.spyOn(MarketplacePoller.prototype, 'runOnce').mockResolvedValue(false);
+  vi.spyOn(MarketplacePoller.prototype, 'poll').mockResolvedValue(false);
   worker = await startWorker();
 });
 
@@ -548,9 +548,24 @@ describe('OutboxWorker', () => {
 
   it('polls the marketplaces, and at once again while there is more to catch up on', async () => {
     muteLogger('warn');
-    const poll = vi.mocked(MarketplacePoller.prototype.runOnce).mockResolvedValueOnce(true);
+    const poll = vi.mocked(MarketplacePoller.prototype.poll).mockResolvedValueOnce(true);
     worker.app.get(OutboxWorker).start();
-    await vi.waitFor(() => expect(poll).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(poll).toHaveBeenCalledTimes(POLL_SOURCES.length + 1));
+  });
+
+  it('polls each source by itself, so that a slow one holds up no other', async () => {
+    muteLogger('warn');
+    const [slow, busy] = POLL_SOURCES;
+    let end = () => {};
+    let runs = 0;
+    const poll = vi.mocked(MarketplacePoller.prototype.poll).mockImplementation(async (source) => {
+      if (source === slow) await new Promise<void>((resolve) => (end = resolve));
+      return source === busy && ++runs < 5;
+    });
+    worker.app.get(OutboxWorker).start();
+    await vi.waitFor(() => expect(runs).toBe(5));
+    expect(poll.mock.calls.filter(([source]) => source === slow)).toHaveLength(1);
+    end();
   });
 
   it('relays again at once after a full batch', async () => {

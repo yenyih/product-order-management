@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { Body, Controller, Headers, HttpCode, HttpStatus, Module, Post } from '@nestjs/common';
 import type { Marketplace } from '../channels/channel-adapter.js';
 import { ChannelAdapters, ChannelsModule } from '../channels/channels.module.js';
+import { parseJson } from '../channels/wire.js';
 import { ApiError } from '../http/api-error.js';
 import { OutboxModule } from '../outbox/outbox.module.js';
 import { InboundService } from './inbound.service.js';
@@ -47,7 +48,7 @@ export class MarketplaceWebhookController {
     let payload: unknown = null;
     let dedupeKey: string;
     try {
-      payload = JSON.parse(body.toString('utf8'));
+      payload = parseJson(body.toString('utf8'));
       ({ dedupeKey } = adapter.parsePush(payload));
     } catch {
       // Accepted all the same, or it would be sent again. The worker marks it as malformed.

@@ -20,6 +20,12 @@ export type NormalisedOrder = {
   buyerEmail: string | null;
   orderedAt: Date;
   paidAt: Date | null;
+  /**
+   * Paid, and already shipped, finished or being returned. If that is how we first see it paid,
+   * someone may have served the buyer without us.
+   */
+  isLate?: boolean;
+  /** What is still wanted. */
   items: {
     /** Unique within the order. */
     externalLineId: string;
@@ -27,8 +33,12 @@ export type NormalisedOrder = {
     /** Empty when the channel sends none; our own listing's title is then used. */
     title: string;
     unitPriceMyr: Decimal;
+    /** The settlement will give the exact price. */
+    priceIsEstimate?: boolean;
     quantity: number;
   }[];
+  /** Lines that were cancelled while the others go on. They are not in `items`. */
+  cancelledLineIds?: string[];
 };
 
 /** A website order was sent again under the same ID with different content. */
@@ -50,7 +60,8 @@ export class OrderIntakeService {
    * order any number of times, also at once, and with versions that arrive out of order. Only what
    * was paid for is bought: a version that differs replaces the stored one until the order is paid.
    * From then on the contents are frozen, and a marketplace order that differs is flagged for
-   * staff. A website order that differs always throws OrderConflictError.
+   * staff. A website order that differs always throws OrderConflictError. A cancelled item is no
+   * such difference: it is cancelled here too, and the others go on.
    */
   async upsert(received: NormalisedOrder): Promise<{ orderId: string; created: boolean }> {
     const order = {
@@ -63,16 +74,32 @@ export class OrderIntakeService {
       const created = await insertOrder(tx, order);
       let stored = await lockOrder(tx, order);
       const orderId = stored.id;
-      if (!created && isStale(stored, order)) return { orderId, created };
+      // An item that was cancelled stays so. Even a version too old to count otherwise can say it.
+      const cancelled =
+        created || stored.cancelledAt || order.paymentState === 'CANCELLED'
+          ? null
+          : await cancelLines(tx, orderId, order.cancelledLineIds ?? []);
+      const isOld = !created && isStale(stored, order);
+      if (isOld && !cancelled) return { orderId, created };
 
       const reasons: AttentionReason[] = [];
       const settled: AttentionReason[] = [];
+      if (cancelled) {
+        if (cancelled.wasSent) reasons.push('CANCELLED_AFTER_PURCHASE');
+        if (!cancelled.hasUnknownSku) settled.push('UNKNOWN_SKU');
+        if ((await readyUnits(tx, orderId)).length === 0) {
+          settled.push('NO_BUYER_EMAIL', 'DELIVERY_FAILED');
+        }
+        if (!(await hasDelay(tx, orderId, await this.clock.now(tx)))) {
+          settled.push('PURCHASE_DELAYED');
+        }
+      }
       let replaced = false;
       let differs = false;
       /** Units that were waiting for the buyer's email address. */
       let ready: string[] = [];
       // A cancelled version only cancels, whatever else it says.
-      if (!created && order.paymentState !== 'CANCELLED') {
+      if (!created && !isOld && order.paymentState !== 'CANCELLED') {
         if (hasNewAddress(stored, order)) {
           stored = await replaceAddress(tx, stored, order.buyerEmail!);
           settled.push('DELIVERY_FAILED');
@@ -81,7 +108,7 @@ export class OrderIntakeService {
         const compared = await compare(tx, stored, order);
         differs = compared.differs;
         if (differs && order.channel === 'WEBSITE') throw new OrderConflictError();
-        replaced = (differs || compared.hasNewlyKnownSku) && (await canReplace(tx, stored));
+        replaced = (differs || compared.isOutdated) && (await canReplace(tx, stored));
         if (replaced) await removeContents(tx, orderId, order);
         else if (await addMissingBuyer(tx, stored, order)) {
           settled.push('NO_BUYER_EMAIL');
@@ -105,8 +132,10 @@ export class OrderIntakeService {
           where: { id: orderId },
           data: { paidAt: order.paidAt ?? new Date() },
         });
-        // The stored contents aren't the ones paid for, and couldn't be replaced. Staff decide.
-        if (differs && !replaced) await holdUnits(tx, orderId);
+        // Staff decide if the stored contents aren't the ones paid for and couldn't be replaced, or
+        // if the order may have been served without us.
+        if (order.isLate) reasons.push('FIRST_SEEN_LATE');
+        if (order.isLate || (differs && !replaced)) await holdUnits(tx, orderId);
         else purchaseIds = await insertPurchases(tx, orderId, order);
       } else if (order.paymentState === 'CANCELLED' && !stored.cancelledAt) {
         moved = true;
@@ -119,7 +148,7 @@ export class OrderIntakeService {
         if (!(await hasDelay(tx, orderId, now))) settled.push('PURCHASE_DELAYED');
       }
 
-      const changed = created || replaced || moved;
+      const changed = created || replaced || moved || cancelled !== null;
       const events = ready.map(
         (entityId): OutboxEventInput => ({ type: 'esim.issued', entityId }),
       );
@@ -219,17 +248,18 @@ async function insertItems(
 ): Promise<{ hasUnknownSku: boolean }> {
   const rows = await tx.$queryRaw<{ productId: string | null }[]>`
     INSERT INTO "OrderItem" ("orderId", "externalLineId", sku, "variationId", "productId",
-                             "titleSnapshot", "unitPriceMyr", quantity)
+                             "titleSnapshot", "unitPriceMyr", "priceIsEstimate", quantity)
     SELECT ${orderId}::uuid, i.line_id, i.sku, v.id, v."productId",
            COALESCE(NULLIF(i.title, ''), l.title || ', ' || o1.label || ', ' || o2.label, i.sku),
-           i.price::numeric, i.quantity
+           i.price::numeric, i.is_estimate, i.quantity
     FROM unnest(
       ${items.map((item) => item.externalLineId)}::text[],
       ${items.map((item) => item.sku)}::text[],
       ${items.map((item) => item.title)}::text[],
       ${items.map((item) => toText(item.unitPriceMyr))}::text[],
+      ${items.map((item) => item.priceIsEstimate ?? false)}::boolean[],
       ${items.map((item) => item.quantity)}::int[]
-    ) AS i(line_id, sku, title, price, quantity)
+    ) AS i(line_id, sku, title, price, is_estimate, quantity)
     LEFT JOIN "ListingVariation" v ON v.sku = i.sku AND v.channel = ${channel}::"Channel"
     LEFT JOIN "Listing" l ON l.id = v."listingId"
     LEFT JOIN "ListingOption" o1 ON o1.id = v."option1Id"
@@ -289,11 +319,19 @@ async function holdUnits(tx: Tx, orderId: string): Promise<void> {
  * Cancels what the provider hasn't been asked for, and holds back the rest, delivered or not, so
  * that the order page stops showing it.
  * A worker claims a unit before it sends the purchase, so only a unit still PENDING is safe to
- * cancel.
+ * cancel. With `itemIds`, only the units of those items.
  */
-async function cancelUnits(tx: Tx, orderId: string): Promise<{ wasSent: boolean }> {
-  const units = await lockOrderUnits(tx, orderId);
-  const purchases = await lockOrderPurchases(tx, orderId);
+async function cancelUnits(
+  tx: Tx,
+  orderId: string,
+  itemIds?: Set<string>,
+): Promise<{ wasSent: boolean }> {
+  const all = await lockOrderUnits(tx, orderId);
+  const units = itemIds ? all.filter((unit) => itemIds.has(unit.orderItemId)) : all;
+  const unitIds = new Set(units.map((unit) => unit.id));
+  const purchases = (await lockOrderPurchases(tx, orderId)).filter(({ unitId }) =>
+    unitIds.has(unitId),
+  );
   const sent = purchases.filter(({ status }) => status !== 'CREATED' && status !== 'CANCELLED');
   const boughtUnits = new Set(
     sent.filter(({ status }) => status !== 'FAILED').map((purchase) => purchase.unitId),
@@ -319,32 +357,76 @@ async function cancelUnits(tx: Tx, orderId: string): Promise<{ wasSent: boolean 
   return { wasSent: sent.length > 0 || hold.length > 0 };
 }
 
+/**
+ * Cancels these items of a stored order, and takes them out of its total. Null if there is nothing
+ * new in it: staff may have settled an item since, and a repeat must not undo that.
+ */
+async function cancelLines(
+  tx: Tx,
+  orderId: string,
+  externalLineIds: string[],
+): Promise<{ wasSent: boolean; hasUnknownSku: boolean } | null> {
+  if (externalLineIds.length === 0) return null;
+  const items = await tx.orderItem.findMany({
+    where: { orderId, externalLineId: { in: externalLineIds }, cancelledAt: null },
+    select: { id: true },
+  });
+  if (items.length === 0) return null;
+  const ids = items.map(({ id }) => id);
+  const { wasSent } = await cancelUnits(tx, orderId, new Set(ids));
+  await tx.orderItem.updateMany({ where: { id: { in: ids } }, data: { cancelledAt: new Date() } });
+  const [{ hasUnknownSku }] = await tx.$queryRaw<[{ hasUnknownSku: boolean }]>`
+    UPDATE "Order" o SET "grossMyr" = left_over.gross, "updatedAt" = now()
+    FROM (
+      SELECT COALESCE(sum("unitPriceMyr" * quantity), 0) AS gross,
+             COALESCE(bool_or("productId" IS NULL), false) AS "hasUnknownSku"
+      FROM "OrderItem" WHERE "orderId" = ${orderId}::uuid AND "cancelledAt" IS NULL
+    ) left_over
+    WHERE o.id = ${orderId}::uuid
+    RETURNING left_over."hasUnknownSku"`;
+  return { wasSent, hasUnknownSku };
+}
+
 interface StoredItem {
   externalLineId: string;
   sku: string;
   unitPriceMyr: string;
   quantity: number;
+  priceIsEstimate: boolean;
+  isCancelled: boolean;
   /** The SKU was unknown when it was stored, and is on the channel now. */
   isNewlyKnown: boolean;
 }
 
-/** Compares what a repeat sells, and to whom, with the stored order. Titles don't count. */
+/**
+ * Compares what a repeat sells, and to whom, with the stored order. Titles don't count, and neither
+ * do cancelled items: an older version may still list them. `isOutdated`: we know more about the
+ * same items now than when they were stored.
+ */
 async function compare(
   tx: Tx,
   stored: StoredOrder,
   order: NormalisedOrder,
-): Promise<{ differs: boolean; hasNewlyKnownSku: boolean }> {
-  const items = await tx.$queryRaw<StoredItem[]>`
+): Promise<{ differs: boolean; isOutdated: boolean }> {
+  const storedItems = await tx.$queryRaw<StoredItem[]>`
     SELECT i."externalLineId", i.sku, i."unitPriceMyr"::text, i.quantity,
+           i."priceIsEstimate", i."cancelledAt" IS NOT NULL AS "isCancelled",
            i."productId" IS NULL AND EXISTS (
              SELECT 1 FROM "ListingVariation" v
              WHERE v.sku = i.sku AND v.channel = ${order.channel}::"Channel"
            ) AS "isNewlyKnown"
     FROM "OrderItem" i WHERE i."orderId" = ${stored.id}::uuid`;
-  const byLine = new Map(items.map((item) => [item.externalLineId, item]));
+  const byLine = new Map(storedItems.map((item) => [item.externalLineId, item]));
+  const cancelled = new Set([
+    ...(order.cancelledLineIds ?? []),
+    ...storedItems.filter((item) => item.isCancelled).map((item) => item.externalLineId),
+  ]);
+  const isOpen = (item: { externalLineId: string }) => !cancelled.has(item.externalLineId);
+  const items = storedItems.filter(isOpen);
+  const received = order.items.filter(isOpen);
   const sameItems =
-    items.length === order.items.length &&
-    order.items.every((item) => {
+    items.length === received.length &&
+    received.every((item) => {
       const before = byLine.get(item.externalLineId);
       return (
         before !== undefined &&
@@ -355,7 +437,12 @@ async function compare(
     });
   return {
     differs: !sameItems || !isSameBuyer(stored, order),
-    hasNewlyKnownSku: items.some((item) => item.isNewlyKnown),
+    isOutdated:
+      items.some((item) => item.isNewlyKnown) ||
+      received.some(
+        ({ externalLineId, priceIsEstimate = false }) =>
+          byLine.get(externalLineId)?.priceIsEstimate !== priceIsEstimate,
+      ),
   };
 }
 

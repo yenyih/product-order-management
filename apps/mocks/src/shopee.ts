@@ -8,6 +8,7 @@ import {
   MarketplaceMock,
   type MarketplaceOptions,
   hmac,
+  idNumber,
   isSame,
   parseObject,
 } from './marketplace.js';
@@ -110,6 +111,11 @@ export class ShopeeMock extends MarketplaceMock {
     return day + randomBytes(4).toString('hex').toUpperCase();
   }
 
+  /** Its order ids are text anyway. */
+  protected largeOrderId(): string {
+    return this.newOrderId();
+  }
+
   protected newRefundId(): string {
     return `R${this.newOrderId()}`;
   }
@@ -122,6 +128,10 @@ export class ShopeeMock extends MarketplaceMock {
       completed_scenario: '',
       update_time: order.updatedAt,
     });
+  }
+
+  protected minimalPush(order: MarketOrder): object {
+    return { code: 3, data: { ordersn: order.id }, timestamp: Math.floor(Date.now() / 1000) };
   }
 
   protected refundPush(refund: MarketRefund): object {
@@ -205,6 +215,7 @@ export class ShopeeMock extends MarketplaceMock {
         const optional: Record<string, unknown> = {
           buyer_username: order.buyerName,
           pay_time: order.paidAt ?? null,
+          total_amount: order.paidAt ? Number(grossOf(order).toFixed(2)) : null,
           item_list: order.items.map(shopeeItem),
           ...order.extra,
         };
@@ -258,8 +269,8 @@ export class ShopeeMock extends MarketplaceMock {
       user: { username: order.buyerName, email: '***********r1@shopee.com' },
       item: [
         {
-          item_id: item.itemId,
-          model_id: item.skuId,
+          item_id: idNumber(item.itemId),
+          model_id: idNumber(item.skuId),
           name: item.title,
           item_sku: '',
           variation_sku: item.sku,
@@ -317,20 +328,22 @@ export class ShopeeMock extends MarketplaceMock {
   private escrow({ order_sn }: Params): ApiReply {
     const order = this.orders.get(String(order_sn));
     if (!order) return failed('error_not_found', 'Wrong parameters');
-    const gross = order.items.reduce((sum, { price, quantity }) => sum + Number(price) * quantity, 0);
     return ok({
       order_sn: order.id,
-      order_income: { escrow_amount: Math.round(gross * 90) / 100 },
+      order_income: { escrow_amount: Math.round(grossOf(order) * 90) / 100 },
     });
   }
 }
 
+const grossOf = ({ items }: MarketOrder) =>
+  items.reduce((sum, { price, quantity }) => sum + Number(price) * quantity, 0);
+
 /** An item outside a promotion: its `order_item_id` is the item's id, so two variations share it. */
 const shopeeItem = (item: Item) => ({
-  item_id: item.itemId,
+  item_id: idNumber(item.itemId),
   item_name: item.title,
   item_sku: '',
-  model_id: item.skuId,
+  model_id: idNumber(item.skuId),
   model_name: item.variation,
   model_sku: item.sku,
   model_quantity_purchased: item.quantity,
@@ -338,7 +351,7 @@ const shopeeItem = (item: Item) => ({
   model_discounted_price: Number(item.price),
   promotion_type: '',
   add_on_deal_id: 0,
-  order_item_id: item.itemId,
-  line_item_id: item.itemId,
+  order_item_id: idNumber(item.itemId),
+  line_item_id: idNumber(item.itemId),
   ...item.extra,
 });

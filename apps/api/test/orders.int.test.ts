@@ -1052,3 +1052,179 @@ describe('an order that changes before it is bought', () => {
     expect((await counts()).purchases).toBe(51);
   });
 });
+
+describe('an order first seen late', () => {
+  it('is held, with nothing bought, and stays that way', async () => {
+    await intake.upsert(shopee({ isLate: true }));
+    expect(await onlyOrder()).toMatchObject({
+      status: 'NEEDS_ATTENTION',
+      attentionReason: 'FIRST_SEEN_LATE',
+      paidAt: new Date(PAID_AT),
+    });
+    expect(await counts()).toMatchObject({ units: 2, purchases: 0, purchaseEvents: 0 });
+    expect(await db.esimUnit.count({ where: { deliveryHold: true } })).toBe(2);
+    const before = await everything();
+    await intake.upsert(shopee({ isLate: true }));
+    await intake.upsert(shopee());
+    expect(await everything()).toEqual(before);
+  });
+
+  it('is not one we already knew as paid', async () => {
+    await intake.upsert(shopee());
+    const before = await everything();
+    await intake.upsert(shopee({ isLate: true }));
+    expect(await everything()).toEqual(before);
+  });
+});
+
+describe('cancelled items', () => {
+  type Item = NormalisedOrder['items'][number];
+  const line = (id: string, change: Partial<Item> = {}): Item => ({
+    ...shopee().items[0]!,
+    externalLineId: id,
+    quantity: 1,
+    ...change,
+  });
+  const both = () => [line('1'), line('2')];
+  const oneLeft = () => ({ items: [line('2')], cancelledLineIds: ['1'] });
+  const unitOf = (externalLineId: string) =>
+    db.esimUnit.findFirstOrThrow({
+      where: { orderItem: { externalLineId } },
+      include: { purchases: true },
+    });
+  const setUnit = async (
+    externalLineId: string,
+    status: 'PURCHASING' | 'ISSUED' | 'DELIVERED' | 'FAILED',
+    purchase: 'SUBMITTED' | 'SUCCEEDED' | 'FAILED',
+  ) => {
+    const { id } = await unitOf(externalLineId);
+    await db.esimUnit.update({ where: { id }, data: { status } });
+    await db.esimPurchase.updateMany({ where: { unitId: id }, data: { status: purchase } });
+  };
+
+  it.each([
+    ['PURCHASING', 'SUBMITTED'],
+    ['ISSUED', 'SUCCEEDED'],
+    ['DELIVERED', 'SUCCEEDED'],
+    ['FAILED', 'FAILED'],
+  ] as const)('go on hold when their unit is %s, and the others go on', async (status, purchase) => {
+    await intake.upsert(shopee({ items: both() }));
+    await setUnit('1', status, purchase);
+    await intake.upsert(shopee(oneLeft()));
+    expect(await unitOf('1')).toMatchObject({
+      status,
+      deliveryHold: true,
+      purchases: [{ status: purchase }],
+    });
+    expect(await unitOf('2')).toMatchObject({
+      status: 'PENDING',
+      deliveryHold: false,
+      purchases: [{ status: 'CREATED' }],
+    });
+    expect((await onlyOrder()).attentionReason).toBe('CANCELLED_AFTER_PURCHASE');
+    expect((await onlyOrder()).grossMyr.toFixed()).toBe('20');
+
+    // Staff settle it. The same version again must not undo that.
+    await db.esimUnit.updateMany({ data: { deliveryHold: false } });
+    await db.order.updateMany({ data: { attentionReason: null, status: 'PROCESSING' } });
+    const before = await everything();
+    await intake.upsert(shopee(oneLeft()));
+    expect(await everything()).toEqual(before);
+  });
+
+  it('wait for a worker that is sending their purchase, and are then held', async () => {
+    await intake.upsert(shopee({ items: both() }));
+    const { id } = await unitOf('1');
+    let cancelling: Promise<unknown> | undefined;
+    await db.$transaction(async (tx) => {
+      await tx.esimUnit.update({ where: { id }, data: { status: 'PURCHASING' } });
+      cancelling = intake.upsert(shopee(oneLeft()));
+      await vi.waitFor(async () => {
+        const [row] = await db.$queryRaw<{ waiting: number }[]>`
+          SELECT count(*)::int AS waiting FROM pg_stat_activity
+          WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+        expect(row!.waiting).toBe(1);
+      });
+      await tx.esimPurchase.updateMany({ where: { unitId: id }, data: { status: 'SUBMITTED' } });
+    });
+    await cancelling;
+    expect(await unitOf('1')).toMatchObject({ status: 'PURCHASING', deliveryHold: true });
+    expect((await onlyOrder()).attentionReason).toBe('CANCELLED_AFTER_PURCHASE');
+  });
+
+  it('are cancelled too by a version that is otherwise too old to count', async () => {
+    await intake.upsert(shopee({ items: both() }));
+    await intake.upsert(shopee({ ...UNPAID, ...oneLeft() }));
+    expect(await unitOf('1')).toMatchObject({ status: 'CANCELLED' });
+    expect(await unitOf('2')).toMatchObject({ status: 'PENDING' });
+    expect(await onlyOrder()).toMatchObject({ status: 'PROCESSING', paidAt: new Date(PAID_AT) });
+  });
+
+  it('are no change when an older version still lists them', async () => {
+    await intake.upsert(shopee({ items: both() }));
+    await intake.upsert(shopee(oneLeft()));
+    const before = await everything();
+    await intake.upsert(shopee({ items: both() }));
+    expect(await everything()).toEqual(before);
+  });
+
+  it('do not hide a change of another item', async () => {
+    await intake.upsert(shopee({ items: both() }));
+    await intake.upsert(
+      shopee({ ...oneLeft(), items: [line('2', { unitPriceMyr: money('1') })] }),
+    );
+    expect((await onlyOrder()).attentionReason).toBe('ORDER_CHANGED');
+    expect(await unitOf('1')).toMatchObject({ status: 'CANCELLED' });
+  });
+
+  it('take UNKNOWN_SKU with them, and the order can still end as delivered', async () => {
+    await intake.upsert(shopee({ items: [line('1', { sku: 'NO-SUCH-SKU' }), line('2')] }));
+    expect((await onlyOrder()).attentionReason).toBe('UNKNOWN_SKU');
+    await setUnit('2', 'DELIVERED', 'SUCCEEDED');
+    await intake.upsert(shopee(oneLeft()));
+    expect(await onlyOrder()).toMatchObject({ status: 'DELIVERED', attentionReason: null });
+  });
+
+  it('are left alone once the whole order is cancelled', async () => {
+    await intake.upsert(shopee({ items: both() }));
+    await intake.upsert(shopee({ ...CANCELLED, items: both() }));
+    const [[saved]] = await everything();
+    await intake.upsert(shopee(oneLeft()));
+    expect((await onlyOrder()).grossMyr).toEqual(saved!.grossMyr);
+    expect((await onlyOrder()).attentionReason).toBe('PAID_AFTER_CANCEL');
+  });
+
+  it('take as many statements for 50 as for 1', async () => {
+    const run = async (size: number) => {
+      const id = { externalOrderId: `S-${size}` };
+      const items = times(size + 1, (index) => line(String(index)));
+      await intake.upsert(shopee({ ...id, items }));
+      const cancelledLineIds = items.slice(1).map((item) => item.externalLineId);
+      const version = shopee({ ...id, items: items.slice(0, 1), cancelledLineIds });
+      return (await countQueries(() => intake.upsert(version))).count;
+    };
+    expect(await run(50)).toBe(await run(1));
+  });
+});
+
+describe('estimated prices', () => {
+  const priced = (priceIsEstimate: boolean, change: Partial<NormalisedOrder> = {}) =>
+    shopee({ items: [{ ...shopee().items[0]!, priceIsEstimate }], ...change });
+  const isEstimate = async () => (await db.orderItem.findFirstOrThrow()).priceIsEstimate;
+
+  it('are marked, and exact ones are not', async () => {
+    await intake.upsert(priced(true));
+    expect(await isEstimate()).toBe(true);
+    await intake.upsert(shopee({ externalOrderId: 'S-2' }));
+    expect(await db.orderItem.count({ where: { priceIsEstimate: false } })).toBe(1);
+  });
+
+  it('are settled by the paid version, and are never a changed order', async () => {
+    await intake.upsert(priced(true, UNPAID));
+    await intake.upsert(priced(false));
+    expect(await isEstimate()).toBe(false);
+    expect((await counts()).purchases).toBe(2);
+    await intake.upsert(priced(true));
+    expect((await onlyOrder()).attentionReason).toBeNull();
+  });
+});

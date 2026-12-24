@@ -79,7 +79,8 @@ export class OrderPageController {
   private rowsOf(tokenHash: string): Promise<Row[]> {
     return this.db.$queryRaw<Row[]>`
       SELECT i.id AS "itemId", i."titleSnapshot" AS title, i.quantity,
-             o."cancelledAt" IS NOT NULL AS "isCancelled", u.status::text AS status,
+             COALESCE(o."cancelledAt", i."cancelledAt") IS NOT NULL AS "isCancelled",
+             u.status::text AS status,
              u."deliveryHold" AS "isHeld", p."qrCode"
       FROM "Order" o
       JOIN "OrderItem" i ON i."orderId" = o.id

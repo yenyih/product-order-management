@@ -6,6 +6,7 @@ import type { NormalisedOrder } from '../orders/order-intake.service.js';
 import type { PaymentState } from '../orders/order-status.js';
 import { digestOf } from '../webhooks/digest.js';
 import {
+  type BetweenPages,
   type ChannelAdapter,
   MalformedPushError,
   MarketplaceError,
@@ -62,6 +63,12 @@ const PAYMENT_STATES: Record<string, PaymentState> = {
 };
 
 /**
+ * Paid orders that are past the point where we would buy for them. By then someone may have served
+ * the buyer another way, or the money is on its way back.
+ */
+const LATE = new Set(['SHIPPED', 'TO_CONFIRM_RECEIVE', 'TO_RETURN', 'COMPLETED']);
+
+/**
  * https://open.shopee.com/developer-guide/227 (Return Status Flow): the refund is agreed in
  * ACCEPTED only. An agent who refuses it closes the request.
  */
@@ -99,9 +106,15 @@ const ITEM_DETAILS = {
 /** eSIMs don't run out. */
 const STOCK = 9999;
 
-const pushSchema = z.object({ code: z.int(), shop_id: idText.optional(), data: z.unknown() });
-const orderPushSchema = z.object({ ordersn: plainId, status: z.string(), update_time: z.int() });
-const returnPushSchema = z.object({ return_sn: plainId, updated_values: z.array(z.unknown()) });
+const pushSchema = z.object({
+  code: z.int(),
+  shop_id: idText.optional(),
+  data: z.unknown(),
+  timestamp: z.unknown().optional(),
+});
+/** Only what is used: a push must not be lost over another field. */
+const orderPushSchema = z.object({ ordersn: plainId, update_time: z.unknown().optional() });
+const returnPushSchema = z.object({ return_sn: plainId, updated_values: z.unknown().optional() });
 
 const itemSchema = z.object({
   item_id: idText,
@@ -111,6 +124,9 @@ const itemSchema = z.object({
   model_name: z.string().nullish(),
   model_sku: z.string().nullish(),
   model_quantity_purchased: z.int().positive(),
+  // A seller can cancel a part of an order (`can_partial_cancel_order`), down to single units.
+  cancelled_qty: z.int().nonnegative().nullish(),
+  cancel_requested_qty: z.int().nonnegative().nullish(),
   model_original_price: amount,
   model_discounted_price: amount,
   promotion_type: z.string().nullish(),
@@ -126,10 +142,13 @@ const orderSchema = z.object({
   update_time: unixSeconds,
   // Null, and by its own type perhaps 0, until the order is paid.
   pay_time: z.union([z.literal(0).transform(() => null), unixSeconds]).nullish(),
+  /** Null until the order is paid. */
+  total_amount: amount.nullish(),
   buyer_username: z.string().nullish(),
   recipient_address: z.object({ name: z.string().nullish() }).nullish(),
   item_list: z.array(itemSchema).min(1),
 });
+type Order = z.infer<typeof orderSchema>;
 const orderListSchema = z.object({ order_list: z.array(z.object({ order_sn: plainId })) });
 const orderPageSchema = orderListSchema.extend({
   more: z.boolean(),
@@ -194,20 +213,22 @@ export class ShopeeAdapter implements ChannelAdapter {
   parsePush(body: unknown): ReturnType<ChannelAdapter['parsePush']> {
     const push = pushSchema.safeParse(body).data;
     if (!push) throw new MalformedPushError();
-    // Repeats differ in their timestamp, which is therefore left out.
-    const dedupeKey = digestOf([push.code, push.shop_id, push.data]);
-    const ignored = { dedupeKey, kind: 'IGNORED', externalId: '' } as const;
+    // Repeats differ in their timestamp, which is therefore left out. But a push that doesn't say
+    // when or what changed could be a new one: taken for a repeat, it would be lost.
+    const keyOf = (change?: unknown) =>
+      digestOf([push.code, push.shop_id, push.data, ...(change === undefined ? [push.timestamp] : [])]);
+    const ignored = { dedupeKey: keyOf(true), kind: 'IGNORED', externalId: '' } as const;
     // The app can be authorised by other shops too.
     if (push.shop_id !== undefined && push.shop_id !== this.config.shopId) return ignored;
     if (push.code === ORDER_PUSH) {
       const order = orderPushSchema.safeParse(push.data).data;
       if (!order) throw new MalformedPushError();
-      return { dedupeKey, kind: 'ORDER', externalId: order.ordersn };
+      return { dedupeKey: keyOf(order.update_time), kind: 'ORDER', externalId: order.ordersn };
     }
     if (push.code === RETURN_PUSH) {
       const refund = returnPushSchema.safeParse(push.data).data;
       if (!refund) throw new MalformedPushError();
-      return { dedupeKey, kind: 'REFUND', externalId: refund.return_sn };
+      return { dedupeKey: keyOf(refund.updated_values), kind: 'REFUND', externalId: refund.return_sn };
     }
     return ignored;
   }
@@ -215,6 +236,8 @@ export class ShopeeAdapter implements ChannelAdapter {
   async fetchOrder(externalOrderId: string): Promise<NormalisedOrder> {
     const order = await this.orderDetail(externalOrderId);
     const paymentState = this.paymentStateOf(order);
+    const open = order.item_list.filter((item) => openQuantityOf(item) > 0);
+    const mayDiffer = mayHaveVoucher(order);
     return {
       channel: 'SHOPEE',
       externalOrderId,
@@ -224,42 +247,42 @@ export class ShopeeAdapter implements ChannelAdapter {
       buyerEmail: null,
       orderedAt: order.create_time,
       paidAt: paymentState === 'PAID' ? (order.pay_time ?? null) : null,
-      items: order.item_list.map((item) => ({
+      isLate: paymentState === 'PAID' && LATE.has(order.order_status),
+      // A cancelled order keeps its items, so that staff see what it was.
+      items: (open.length > 0 ? open : order.item_list).map((item) => ({
         externalLineId: lineIdOf(item),
         // An item without variations carries the SKU itself.
         sku: item.model_sku || item.item_sku || '',
         title: [item.item_name, item.model_name].filter(Boolean).join(', '),
         unitPriceMyr: unitPriceOf(item),
-        quantity: item.model_quantity_purchased,
+        priceIsEstimate: mayDiffer || isInBundle(item),
+        quantity: openQuantityOf(item) || item.model_quantity_purchased,
       })),
+      cancelledLineIds:
+        open.length > 0
+          ? order.item_list.filter((item) => !open.includes(item)).map(lineIdOf)
+          : [],
     };
   }
 
-  /**
-   * UNCONFIRMED: whether an order that changes while the pages are read can make the cursor skip
-   * another. It takes more than 100 changes in one window, and the next poll reads most of it again.
-   */
-  async listOrdersSince(from: Date, to: Date): Promise<string[]> {
-    const range = {
-      time_range_field: 'update_time',
-      time_from: seconds(from),
-      time_to: seconds(to, Math.ceil),
-      page_size: String(PAGE_SIZE),
-    };
-    const ids = new Set<string>();
-    const next = async (cursor: string): Promise<void> => {
-      const name = 'order/get_order_list';
-      const page = read(name, orderPageSchema, await this.get(name, { ...range, cursor }));
-      page.order_list.forEach((order) => ids.add(order.order_sn));
-      if (!page.more) return;
+  listOrdersSince(from: Date, to: Date, betweenPages?: BetweenPages): Promise<string[]> {
+    const name = 'order/get_order_list';
+    const readPage: ReadPage = async (time_from, time_to, cursor) => {
+      const reply = await this.get(name, {
+        time_range_field: 'update_time',
+        time_from: String(time_from),
+        time_to: String(time_to),
+        page_size: String(PAGE_SIZE),
+        cursor,
+      });
+      const { order_list, more, next_cursor } = read(name, orderPageSchema, reply);
       // Asking for the same page again would never end.
-      if (!page.next_cursor || page.next_cursor === cursor) {
+      if (more && (!next_cursor || next_cursor === cursor)) {
         throw new MarketplaceError(name, 'more pages, but no way to the next');
       }
-      await next(page.next_cursor);
+      return { ids: order_list.map((order) => order.order_sn), next: more ? next_cursor! : null };
     };
-    await next('');
-    return [...ids];
+    return readWindow(from, to, readPage, betweenPages);
   }
 
   async fetchRefund(externalRefundId: string): Promise<NormalisedRefund> {
@@ -292,24 +315,24 @@ export class ShopeeAdapter implements ChannelAdapter {
     };
   }
 
-  async listRefundsSince(from: Date, to: Date): Promise<string[]> {
-    const range = {
-      update_time_from: seconds(from),
-      update_time_to: seconds(to, Math.ceil),
-      page_size: String(PAGE_SIZE),
-    };
-    const ids = new Set<string>();
-    const next = async (page: number): Promise<void> => {
-      const name = 'returns/get_return_list';
-      const reply = await this.get(name, { ...range, page_no: String(page) });
+  listRefundsSince(from: Date, to: Date, betweenPages?: BetweenPages): Promise<string[]> {
+    const name = 'returns/get_return_list';
+    const readPage: ReadPage = async (time_from, time_to, position) => {
+      // "Default is 0". UNCONFIRMED: if pages count from 1, this reads the first one twice.
+      const page = Number(position);
+      const reply = await this.get(name, {
+        update_time_from: String(time_from),
+        update_time_to: String(time_to),
+        page_size: String(PAGE_SIZE),
+        page_no: String(page),
+      });
       const { more, return: returns } = read(name, returnPageSchema, reply);
-      returns.forEach((each) => ids.add(each.return_sn));
-      if (more && returns.length === 0) throw new MarketplaceError(name, 'more pages, but this is empty');
-      if (more) await next(page + 1);
+      if (more && returns.length === 0) {
+        throw new MarketplaceError(name, 'more pages, but this is empty');
+      }
+      return { ids: returns.map((each) => each.return_sn), next: more ? String(page + 1) : null };
     };
-    // "Default is 0". UNCONFIRMED: if pages count from 1, this reads the first one twice.
-    await next(0);
-    return [...ids];
+    return readWindow(from, to, readPage, betweenPages);
   }
 
   async publishListing(listing: PublishInput): ReturnType<ChannelAdapter['publishListing']> {
@@ -406,13 +429,13 @@ export class ShopeeAdapter implements ChannelAdapter {
     };
   }
 
-  private async orderDetail(orderSn: string): Promise<z.infer<typeof orderSchema>> {
+  private async orderDetail(orderSn: string): Promise<Order> {
     const name = 'order/get_order_detail';
     const reply = await this.get(name, {
       order_sn_list: orderSn,
       // Without it, a PENDING order looks as if it could be shipped.
       request_order_status_pending: 'true',
-      response_optional_fields: 'buyer_username,recipient_address,item_list,pay_time',
+      response_optional_fields: 'buyer_username,recipient_address,item_list,pay_time,total_amount',
     });
     const { order_list } = read(name, orderListSchema, reply);
     const index = order_list.findIndex((order) => order.order_sn === orderSn);
@@ -423,7 +446,8 @@ export class ShopeeAdapter implements ChannelAdapter {
     return order;
   }
 
-  private paymentStateOf({ order_status, pay_time }: z.infer<typeof orderSchema>): PaymentState {
+  private paymentStateOf(order: Order): PaymentState {
+    const { order_status, pay_time, item_list } = order;
     const state = Object.hasOwn(PAYMENT_STATES, order_status) && PAYMENT_STATES[order_status];
     if (!state) {
       throw new MarketplaceError(
@@ -431,8 +455,12 @@ export class ShopeeAdapter implements ChannelAdapter {
         `unknown order status ${plainCode(order_status)}`,
       );
     }
+    if (state !== 'PAID') return state;
+    if (item_list.every((item) => openQuantityOf(item) === 0)) return 'CANCELLED';
+    // As for IN_CANCEL: the request may end either way.
+    if (item_list.some((item) => item.cancel_requested_qty)) return 'UNPAID';
     // pay_time "is NULL when order is not paid yet": cash on delivery ships before it is paid.
-    return state === 'PAID' && !pay_time ? 'UNPAID' : state;
+    return pay_time ? 'PAID' : 'UNPAID';
   }
 
   private get(name: string, params: Params): Promise<Record<string, unknown>> {
@@ -521,13 +549,51 @@ const isTokenRefused = (reply: MarketplaceReply) =>
 const isRefreshTokenRefused = (reply: MarketplaceReply) =>
   reply.code !== '' && /refresh.?token/i.test(`${reply.code} ${messageOf(reply)}`);
 
-/** Codes are shared with other problems, so the message decides (from each call's error list). */
+/**
+ * v2.order.get_order_detail documents "Wrong parameters, detail: the order is not found.". The code
+ * alone stands for any wrong parameter.
+ */
 const isNotFound = (reply: MarketplaceReply) =>
-  reply.code === 'error_not_found' ||
-  (['error_param', 'error_data'].includes(reply.code) &&
-    /not found|doesn't exist|not exist/i.test(messageOf(reply)));
+  reply.code === 'error_not_found' && /the order is not found/i.test(messageOf(reply));
 
-const seconds = (date: Date, round = Math.floor) => String(round(date.getTime() / 1000));
+/** Times are in seconds, both included. `position` is '' for the first page. */
+type ReadPage = (
+  from: number,
+  to: number,
+  position: string,
+) => Promise<{ ids: string[]; next: string | null }>;
+
+/**
+ * Everything in a time window. An entry that changes while pages are read leaves its place in the
+ * list, and the one behind the page moves up and is missed. So a window that doesn't fit on one page
+ * is halved until each part does. Entries that leave are listed under their new time later on. Only
+ * within one second, which can't be halved, are pages read on: there, more than 100 entries and a
+ * change in between can still hide one.
+ */
+async function readWindow(
+  from: Date,
+  to: Date,
+  readPage: ReadPage,
+  betweenPages: BetweenPages = async () => {},
+): Promise<string[]> {
+  const ids = new Set<string>();
+  let isFirst = true;
+  const take = async (start: number, end: number, position = ''): Promise<void> => {
+    if (!isFirst) await betweenPages();
+    isFirst = false;
+    const page = await readPage(start, end, position);
+    page.ids.forEach((id) => ids.add(id));
+    if (page.next === null) return;
+    const middle = Math.floor((start + end) / 2);
+    if (middle === start) return take(start, end, page.next);
+    await take(start, middle);
+    await take(middle, end);
+  };
+  const start = Math.floor(from.getTime() / 1000);
+  // Shopee wants the start to be earlier than the end.
+  await take(start, Math.max(Math.ceil(to.getTime() / 1000), start + 1));
+  return [...ids];
+}
 
 /**
  * No single field is unique: outside bundle deals, two variations of one item share their
@@ -542,10 +608,29 @@ const lineIdOf = ({ item_id, model_id, add_on_deal_id, line_item_id }: Item) =>
  * It is 0 for a bundle deal, whose discount belongs to no single item. The price before that deal
  * then stands in, until the settlement brings the real figure.
  */
-const unitPriceOf = ({ promotion_type, ...item }: Item): Decimal =>
-  promotion_type === 'bundle_deal' && item.model_discounted_price.isZero()
+const unitPriceOf = (item: Item): Decimal =>
+  isInBundle(item) && item.model_discounted_price.isZero()
     ? item.model_original_price
     : item.model_discounted_price;
+
+const isInBundle = ({ promotion_type }: Item) => promotion_type === 'bundle_deal';
+
+const openQuantityOf = (item: Item) =>
+  Math.max(0, item.model_quantity_purchased - (item.cancelled_qty ?? 0));
+
+/**
+ * Whether the seller may have paid for a voucher, which the prices don't show. Only the escrow names
+ * vouchers, and it still changes while an order is open. Without one the buyer pays the sum of the
+ * prices (`total_amount`), so any other total counts, also if Shopee gave the voucher or shipping is
+ * in it. The settlement gives the final figure.
+ */
+const mayHaveVoucher = ({ total_amount, item_list }: Order): boolean => {
+  const sum = item_list.reduce(
+    (total, item) => total.plus(item.model_discounted_price.times(item.model_quantity_purchased)),
+    money('0'),
+  );
+  return !total_amount?.equals(sum);
+};
 
 /** The order lines that a returned item stands for, or null if there aren't as many units. */
 function linesOf(

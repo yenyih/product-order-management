@@ -25,8 +25,8 @@ const FAIL = /^fail:\d{4}$/;
 const ISSUE_FAIL = /^issue_fail:(?!0000)\d{4}$/;
 
 /** A marketplace's calls, and what each can do. `fail` is an HTTP 500, as in an outage. */
-const MARKETPLACE_TARGET = 
-  /^(shopee|lazada)\.(token|orders|refunds|products|finance|fulfil|push)$/;
+const MARKETPLACE_TARGET =
+  /^(shopee|lazada)\.(token|orders|refunds|products|finance|fulfil|push|new_order)$/;
 const MARKETPLACE_BEHAVIOURS = [
   'success',
   'fail',
@@ -34,7 +34,12 @@ const MARKETPLACE_BEHAVIOURS = [
   'token_expired',
   'timeout_after_accept',
 ];
-const PUSH_BEHAVIOURS = ['success', 'duplicate_webhook', 'no_webhook'];
+/** For `lazada.fulfil`: the reply says nothing about one of the items. */
+const FULFIL_BEHAVIOURS = [...MARKETPLACE_BEHAVIOURS, 'missing_result'];
+/** `minimal_push`: only what a push can't do without, and none of its other fields. */
+const PUSH_BEHAVIOURS = ['success', 'duplicate_webhook', 'no_webhook', 'minimal_push'];
+/** For orders made with `create`. `large_ids` are above what a JavaScript number can hold. */
+const NEW_ORDER_BEHAVIOURS = ['success', 'large_ids', 'not_digital'];
 
 export interface Scenario {
   target: string;
@@ -72,7 +77,16 @@ export class Scenarios {
 }
 
 function marketplaceProblem(target: string, behaviour: string): string | undefined {
-  const known = target.endsWith('.push') ? PUSH_BEHAVIOURS : MARKETPLACE_BEHAVIOURS;
+  if (target === 'shopee.new_order' && behaviour === 'not_digital') {
+    return 'Shopee does not say whether an item is digital';
+  }
+  const known = target.endsWith('.push')
+    ? PUSH_BEHAVIOURS
+    : target.endsWith('.new_order')
+      ? NEW_ORDER_BEHAVIOURS
+      : target === 'lazada.fulfil'
+        ? FULFIL_BEHAVIOURS
+        : MARKETPLACE_BEHAVIOURS;
   return known.includes(behaviour) ? undefined : `behaviour must be one of ${known.join(', ')}`;
 }
 

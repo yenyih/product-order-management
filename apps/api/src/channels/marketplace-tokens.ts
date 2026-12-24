@@ -167,8 +167,14 @@ export class MarketplaceTokens {
       renewalError: null,
     };
     const save = async () => {
-      await this.db.integrationToken.updateMany({ where, data });
+      const { count } = await this.db.integrationToken.updateMany({ where, data });
       this.unsaved.delete(marketplace);
+      if (count === 1) return;
+      // Someone else has replaced or deleted the row, e.g. to authorise the shop again.
+      this.logger.error(
+        `The new ${marketplace} tokens were not saved: the stored ones have changed meanwhile. If ` +
+          'the next renewal fails, the seller has to authorise the shop again',
+      );
     };
     await this.keepTrying(save, 1).catch((error: unknown) => {
       this.unsaved.set(marketplace, () =>

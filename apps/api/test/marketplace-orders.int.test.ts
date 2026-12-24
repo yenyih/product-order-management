@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { Logger } from '@nestjs/common';
 import { UnrecoverableError } from 'bullmq';
 import { Redis } from 'ioredis';
@@ -8,7 +9,8 @@ import request from 'supertest';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Marketplace } from '../src/channels/channel-adapter.js';
 import { ChannelAdapters } from '../src/channels/channels.module.js';
-import { MarketplacePoller } from '../src/channels/poller.js';
+import { MarketplaceFetches } from '../src/channels/marketplace-fetches.js';
+import { MarketplacePoller, POLL_SOURCES } from '../src/channels/poller.js';
 import { Clock } from '../src/clock.js';
 import type { PrismaService } from '../src/db/prisma.service.js';
 import { OrderIntakeService } from '../src/orders/order-intake.service.js';
@@ -131,7 +133,8 @@ const startWorker = async () => {
 beforeEach(async () => {
   await mocks.reset();
   await db.$executeRaw`
-    TRUNCATE "Order", "OutboxEvent", "InboundEvent", "IntegrationToken", "SyncCursor" CASCADE`;
+    TRUNCATE "Order", "OutboxEvent", "InboundEvent", "IntegrationToken", "SyncCursor",
+      "MarketplaceFetch" CASCADE`;
   await valkey.flushdb();
   // A webhook could come at any time, which `runAllJobs` doesn't expect. See `withWebhooks`.
   await mocks.scenario('create', 'no_webhook', 1000);
@@ -162,7 +165,11 @@ async function withWebhooks(check: () => Promise<void>) {
   expect(await worker.failedJobs()).toEqual([]);
 }
 const logged = (level: keyof typeof logs): string[] => logs[level].mock.calls.map(([line]: unknown[]) => String(line));
-const poller = () => worker.app.get(MarketplacePoller);
+/** Polls every source once, as the worker's timers do. True if any has more to catch up on. */
+const pollAll = async (by = worker) => {
+  const poller = by.app.get(MarketplacePoller);
+  return (await Promise.all(POLL_SOURCES.map((source) => poller.poll(source)))).includes(true);
+};
 
 describe.each(KITS)('$channel', (kit) => {
   const { channel, name, sku, sign, orderPush } = kit;
@@ -211,19 +218,35 @@ describe.each(KITS)('$channel', (kit) => {
       .filter((id) => id.startsWith(`${channel}:${kind}:`));
   /** The first poll only sets the cursors. */
   const startPolling = async () => {
-    await poller().runOnce();
+    await pollAll();
     await db.outboxEvent.deleteMany();
   };
-  /** Runs the fetch job of `id` by hand, so that its waiting shows. Returns what it threw. */
-  const fetchJob = async (id: string) => {
-    const event = await db.outboxEvent.create({
-      data: { type: 'order.fetch', entityId: `${channel}:ORDER:${id}`, publishedAt: new Date() },
+  const fetchRow = (id: string, kind: 'ORDER' | 'REFUND' = 'ORDER') =>
+    db.marketplaceFetch.findUnique({
+      where: { channel_kind_externalId: { channel, kind, externalId: id } },
     });
-    return () =>
-      worker.handlers.handle('order.fetch', event.entityId, event.id).then(
-        () => undefined,
-        (error: Error) => error,
-      );
+  /** Asks for the order, as a push or a poll does. */
+  const ask = (...ids: string[]) =>
+    db.runInTransaction((tx) =>
+      worker.app.get(MarketplaceFetches).request(tx, channel, 'ORDER', ids),
+    );
+  /** Runs one fetch job of `id` by hand, so that its waiting shows. Returns what it threw. */
+  const runFetch = async (id: string, eventId?: string) => {
+    const entityId = `${channel}:ORDER:${id}`;
+    const newest = await db.outboxEvent.findFirstOrThrow({
+      where: { type: 'order.fetch', entityId },
+      orderBy: { id: 'desc' },
+    });
+    return worker.handlers.handle('order.fetch', entityId, eventId ?? newest.id).then(
+      () => undefined,
+      (error: Error) => error,
+    );
+  };
+  /** Each run asks for the order again, unless an earlier request is still open. */
+  const fetchJob = async (id: string) => async () => {
+    if ((await fetchRow(id))?.status !== 'PENDING') await ask(id);
+    await db.outboxEvent.updateMany({ data: { publishedAt: new Date() } });
+    return runFetch(id);
   };
 
   describe('push', () => {
@@ -331,7 +354,7 @@ describe.each(KITS)('$channel', (kit) => {
       await startPolling();
       await create();
       await pushed(1);
-      await poller().runOnce();
+      await pollAll();
       await runJobs();
       // Whichever came first, both named the order.
       expect(await fetches()).toHaveLength(2);
@@ -415,6 +438,7 @@ describe.each(KITS)('$channel', (kit) => {
       expect(await run()).toBeUndefined();
       expect(await orders()).toEqual([]);
       expect(logged('error')).toEqual([expect.stringContaining('the currency is not MYR')]);
+      expect(await fetchRow(id)).toMatchObject({ status: 'FAILED' });
     });
 
     it('flags an order whose buyer has only a masked address', async () => {
@@ -464,6 +488,7 @@ describe.each(KITS)('$channel', (kit) => {
     it('gives up after 24 hours, as a failed job', async () => {
       await mocks.scenario(`${name}.orders`, 'fail', 10);
       const run = await fetchJob(await create());
+      expect(await run()).toBeInstanceOf(RetryLater);
       shift = DAY - MINUTE;
       expect(await run()).toBeInstanceOf(RetryLater);
       shift = DAY + MINUTE;
@@ -480,13 +505,181 @@ describe.each(KITS)('$channel', (kit) => {
       expect(await order()).toBeTruthy();
     });
 
-    it('ends quietly when the marketplace does not know the order', async () => {
-      const run = await fetchJob('260000000000001');
+    it('treats an unknown order as any other error, for 24 hours', async () => {
+      const id = '260000000000001';
+      const run = await fetchJob(id);
       expect(await run()).toBeInstanceOf(RetryLater);
-      shift = 6 * MINUTE;
-      expect(await run()).toBeUndefined();
+      shift = DAY - MINUTE;
+      expect(await run()).toBeInstanceOf(RetryLater);
       expect(logged('error')).toEqual([]);
+      shift = DAY + MINUTE;
+      expect(await run()).toBeInstanceOf(UnrecoverableError);
+      expect(await fetchRow(id)).toMatchObject({ status: 'FAILED', attempts: 3 });
       expect(await orders()).toEqual([]);
+    });
+
+    it('is done once the order is stored, and asks no more', async () => {
+      const id = await create();
+      await pushed(1);
+      await runJobs();
+      expect(await fetchRow(id)).toMatchObject({ status: 'DONE', attempts: 1, lastError: null });
+      const { calls } = await mocks.marketplaceState(name);
+      expect(await runFetch(id)).toBeUndefined();
+      expect((await mocks.marketplaceState(name)).calls).toEqual(calls);
+    });
+
+    it('does not lose a request that comes during a fetch', async () => {
+      const id = await create({ state: 'unpaid' });
+      await ask(id);
+      const adapter = worker.app.get(ChannelAdapters).of(channel);
+      const fetchOrder = adapter.fetchOrder.bind(adapter);
+      vi.spyOn(adapter, 'fetchOrder').mockImplementationOnce(async (orderId) => {
+        const before = await fetchOrder(orderId);
+        await change(id, { state: 'paid' });
+        await ask(id);
+        return before;
+      });
+      expect(await runFetch(id)).toBeUndefined();
+      expect((await order()).paidAt).toBeNull();
+      expect(await fetchRow(id)).toMatchObject({ status: 'PENDING' });
+      expect(await runFetch(id)).toBeUndefined();
+      expect((await order()).paidAt).not.toBeNull();
+      expect(await fetchRow(id)).toMatchObject({ status: 'DONE' });
+    });
+
+    it('comes back when its job is lost, but not next to a recent one', async () => {
+      const [lost, done, failed] = await Promise.all([create(), create(), create()]);
+      await db.outboxEvent.deleteMany();
+      await ask(lost!, done!, failed!);
+      await db.marketplaceFetch.updateMany({
+        where: { externalId: done },
+        data: { status: 'DONE' },
+      });
+      await db.marketplaceFetch.updateMany({
+        where: { externalId: failed },
+        data: { status: 'FAILED' },
+      });
+      await db.outboxEvent.updateMany({ data: { publishedAt: new Date() } });
+      const sweep = async () => (await worker.app.get(Sweeper).runOnce())['marketplace-fetches'];
+      shift = 9 * MINUTE;
+      expect(await sweep()).toBe(0);
+      shift = 11 * MINUTE;
+      expect(await sweep()).toBe(1);
+      expect((await fetches()).at(-1)).toBe(`${channel}:ORDER:${lost}`);
+      // Published, so only its age keeps the next sweep from adding one more.
+      await db.outboxEvent.updateMany({ data: { publishedAt: new Date() } });
+      await db.$executeRaw`
+        UPDATE "OutboxEvent" SET "createdAt" = now() + interval '5 minutes'
+        WHERE id = (SELECT max(id::text)::uuid FROM "OutboxEvent")`;
+      expect(await sweep()).toBe(0);
+    });
+
+    it('ends a job that fails while a newer one exists', async () => {
+      const id = await create();
+      await mocks.scenario(`${name}.orders`, 'fail', 10);
+      await ask(id);
+      const { id: older } = await db.outboxEvent.findFirstOrThrow({ where: { type: 'order.fetch' } });
+      await ask(id);
+      expect(await runFetch(id, older)).toBeUndefined();
+      expect(await runFetch(id)).toBeInstanceOf(RetryLater);
+      expect(await fetchRow(id)).toMatchObject({
+        status: 'PENDING',
+        attempts: 2,
+        lastError: expect.stringContaining('HTTP 500'),
+      });
+    });
+
+    it('starts again after it was given up, when a push or a poll names the order', async () => {
+      const id = await create();
+      await mocks.scenario(`${name}.orders`, 'fail', 10);
+      const run = await fetchJob(id);
+      await run();
+      shift = DAY + MINUTE;
+      await run();
+      expect(await fetchRow(id)).toMatchObject({ status: 'FAILED' });
+      expect(logged('error')).toEqual([expect.stringContaining('given up after 24 hours')]);
+      // A job that is left over does nothing.
+      expect(await runFetch(id)).toBeUndefined();
+      expect(await orders()).toEqual([]);
+
+      await ask(id);
+      expect(await fetchRow(id)).toMatchObject({
+        status: 'PENDING',
+        attempts: 0,
+        firstTriedAt: null,
+        lastError: null,
+      });
+      await mocks.clearScenarios();
+      expect(await run()).toBeUndefined();
+      expect(await order()).toMatchObject({ externalOrderId: id });
+    });
+
+    it('is not given up when the order was named again during the last try', async () => {
+      const id = await create();
+      await mocks.scenario(`${name}.orders`, 'fail');
+      const run = await fetchJob(id);
+      await run();
+      shift = DAY + MINUTE;
+      const adapter = worker.app.get(ChannelAdapters).of(channel);
+      vi.spyOn(adapter, 'fetchOrder').mockImplementationOnce(async () => {
+        await ask(id);
+        throw new Error('down');
+      });
+      expect(await run()).toBeUndefined();
+      expect(await fetchRow(id)).toMatchObject({ status: 'PENDING' });
+      expect(logged('error')).toEqual([]);
+    });
+
+    it('takes the same orders from many requests at once', async () => {
+      const ids = Array.from({ length: 40 }, (_, index) => `ID${index}`);
+      await Promise.all(
+        Array.from({ length: 10 }, (_, index) =>
+          ask(...(index % 2 ? ids : [...ids].reverse()), ids[0]!),
+        ),
+      );
+      expect(await db.marketplaceFetch.count()).toBe(40);
+      expect(await db.marketplaceFetch.count({ where: { status: 'PENDING' } })).toBe(40);
+    });
+
+    it('leaves out an order from before the start, and says so once', async () => {
+      const id = await create();
+      vi.stubEnv('MARKETPLACE_GO_LIVE_AT', new Date(Date.now() + HOUR).toISOString());
+      const later = await startWorker();
+      try {
+        await ask(id);
+        const { id: eventId } = await db.outboxEvent.findFirstOrThrow({
+          where: { type: 'order.fetch' },
+        });
+        await later.handlers.handle('order.fetch', `${channel}:ORDER:${id}`, eventId);
+      } finally {
+        await later.close();
+        vi.unstubAllEnvs();
+      }
+      expect(await orders()).toEqual([]);
+      expect(await fetchRow(id)).toMatchObject({ status: 'DONE' });
+      expect(logged('log').filter((line) => line.includes('MARKETPLACE_GO_LIVE_AT'))).toHaveLength(1);
+    });
+
+    it('keeps every digit of ids that a JavaScript number cannot hold', async () => {
+      await mocks.scenario(`${name}.new_order`, 'large_ids');
+      const id = await create({ items: [{ sku }, { sku }] });
+      await pushed(1);
+      await runJobs();
+      const saved = await order();
+      expect(saved.externalOrderId).toBe(id);
+      const [sold] = (await mocks.marketplaceState(name)).orders;
+      const lines = saved.items.map(({ externalLineId }) => externalLineId);
+      expect(new Set(lines).size).toBe(2);
+      const expected = sold!.items.map((item) =>
+        channel === 'LAZADA' ? item.lines[0]!.id : `${item.itemId}-${item.skuId}-0-${item.itemId}`,
+      );
+      expect(lines).toEqual(expected.sort());
+      expect(expected[0]).toMatch(/^90\d{14}/);
+      // Also on the way back.
+      await worker.app.get(ChannelAdapters).of(channel).confirmFulfilment(id);
+      if (channel === 'LAZADA') {
+        expect((await mocks.marketplaceState(name)).confirmed.sort()).toEqual(expected);
+      }
     });
 
     it('waits for the database too, without quoting it in the log', async () => {
@@ -515,10 +708,10 @@ describe.each(KITS)('$channel', (kit) => {
 
   describe('polling', () => {
     it('starts now, and finds an order whose push never came', async () => {
-      await poller().runOnce();
+      await pollAll();
       expect(Math.abs((await cursor()).lastPolledAt.getTime() - Date.now())).toBeLessThan(10_000);
       const id = await createSilently();
-      await poller().runOnce();
+      await pollAll();
       expect(await fetches()).toEqual([`${channel}:ORDER:${id}`]);
       expect(await inbound()).toEqual([]);
       await runJobs();
@@ -528,10 +721,10 @@ describe.each(KITS)('$channel', (kit) => {
 
     it('reads the last 15 minutes again each time', async () => {
       const list = vi.spyOn(worker.app.get(ChannelAdapters).of(channel), 'listOrdersSince');
-      await poller().runOnce();
+      await pollAll();
       const first = (await cursor()).lastPolledAt;
       shift = 5 * MINUTE;
-      await poller().runOnce();
+      await pollAll();
       const second = (await cursor()).lastPolledAt;
       const [from, to] = list.mock.calls[1]!;
       expect(first.getTime() - from.getTime()).toBe(15 * MINUTE);
@@ -546,13 +739,13 @@ describe.each(KITS)('$channel', (kit) => {
       const id = await createSilently();
       await mocks.scenario(`${name}.orders`, 'fail');
       shift = 5 * MINUTE;
-      await poller().runOnce();
+      await pollAll();
       expect((await cursor()).lastPolledAt).toEqual(before.lastPolledAt);
       expect(await fetches()).toEqual([]);
       expect(logged('error')).toEqual([
         expect.stringMatching(new RegExp(`^Polling ${channel}:ORDER failed: .*HTTP 500$`)),
       ]);
-      await poller().runOnce();
+      await pollAll();
       expect(await fetches()).toEqual([`${channel}:ORDER:${id}`]);
     });
 
@@ -561,9 +754,9 @@ describe.each(KITS)('$channel', (kit) => {
       const before = await cursor();
       await createSilently();
       vi.spyOn(worker.app.get(OutboxService), 'add').mockRejectedValueOnce(new Error('crash'));
-      await poller().runOnce();
+      await pollAll();
       expect((await cursor()).lastPolledAt).toEqual(before.lastPolledAt);
-      await poller().runOnce();
+      await pollAll();
       expect(await fetches()).toHaveLength(1);
     });
 
@@ -573,20 +766,20 @@ describe.each(KITS)('$channel', (kit) => {
       const ids = await Promise.all(Array.from({ length: 101 }, () => create()));
       await mocks.scenario(`${name}.orders`, 'success');
       await mocks.scenario(`${name}.orders`, 'fail');
-      await poller().runOnce();
+      await pollAll();
       expect(await fetches()).toEqual([]);
 
-      await poller().runOnce();
+      await pollAll();
       expect((await fetches()).sort()).toEqual(ids.map((id) => `${channel}:ORDER:${id}`).sort());
     });
 
     it('saves any number of orders with the same number of statements', async () => {
       await startPolling();
       await createSilently();
-      const one = await countQueries(() => poller().runOnce());
+      const one = await countQueries(() => pollAll());
       await silent(49);
       await Promise.all(Array.from({ length: 49 }, () => create()));
-      const fifty = await countQueries(() => poller().runOnce());
+      const fifty = await countQueries(() => pollAll());
       expect((await fetches()).length).toBe(51);
       expect(fifty.count).toBe(one.count);
     });
@@ -596,9 +789,9 @@ describe.each(KITS)('$channel', (kit) => {
       const start = (await cursor()).lastPolledAt.getTime();
       const list = vi.spyOn(worker.app.get(ChannelAdapters).of(channel), 'listOrdersSince');
       shift = 2.5 * DAY;
-      expect(await poller().runOnce()).toBe(true);
-      expect(await poller().runOnce()).toBe(true);
-      expect(await poller().runOnce()).toBe(false);
+      expect(await pollAll()).toBe(true);
+      expect(await pollAll()).toBe(true);
+      expect(await pollAll()).toBe(false);
       const windows = list.mock.calls.map(([from, to]) => [
         from.getTime() - start,
         to.getTime() - start,
@@ -620,10 +813,10 @@ describe.each(KITS)('$channel', (kit) => {
         const list = vi.spyOn(other.app.get(ChannelAdapters).of(channel), 'listOrdersSince');
         // The second worker's whole run falls inside the first one's.
         vi.spyOn(adapter, 'listOrdersSince').mockImplementationOnce(async () => {
-          await other.app.get(MarketplacePoller).runOnce();
+          await pollAll(other);
           return [id];
         });
-        await poller().runOnce();
+        await pollAll();
         expect(list).not.toHaveBeenCalled();
         expect(await fetches()).toEqual([`${channel}:ORDER:${id}`]);
       } finally {
@@ -640,14 +833,15 @@ describe.each(KITS)('$channel', (kit) => {
         await db.syncCursor.updateMany({ data: { leasedUntil: new Date(Date.now() + HOUR) } });
         return ['LATE'];
       });
-      await poller().runOnce();
+      await pollAll();
       expect(await fetches()).toEqual([]);
       expect((await cursor()).lastPolledAt).toEqual(lastPolledAt);
+      expect(logged('error')).toContainEqual(expect.stringContaining('took longer than its lease'));
 
-      await poller().runOnce();
+      await pollAll();
       expect(list).toHaveBeenCalledTimes(1);
       shift = HOUR + MINUTE;
-      await poller().runOnce();
+      await pollAll();
       expect(await fetches()).toEqual([`${channel}:ORDER:${id}`]);
     });
 
@@ -657,7 +851,7 @@ describe.each(KITS)('$channel', (kit) => {
       const orderId = await create();
       const refundId = await mocks.marketplace(name, 'refund', { orderId });
       await mocks.scenario(`${name}.orders`, 'fail');
-      await poller().runOnce();
+      await pollAll();
       expect(await fetches('ORDER')).toEqual([]);
       expect(await fetches('REFUND')).toEqual([`${channel}:REFUND:${refundId}`]);
     });
@@ -673,32 +867,223 @@ describe.each(KITS)('$channel', (kit) => {
       `Refunds are not handled yet: ${channel}:REFUND:${refundId}`,
     );
     expect(await db.refund.count()).toBe(0);
+    // Left for the refund task to find.
+    expect(await fetchRow(refundId, 'REFUND')).toMatchObject({ status: 'PENDING', attempts: 0 });
   });
 
-  it('confirms a fulfilled order, but not one of the website', async () => {
-    const id = await create();
-    await (await fetchJob(id))();
-    const confirm = vi
-      .spyOn(worker.app.get(ChannelAdapters).of(channel), 'confirmFulfilment')
-      .mockResolvedValue();
-    const event = { type: 'order.fulfilled' as const, publishedAt: new Date() };
-    const { id: orderId } = await order();
-    const { id: eventId } = await db.outboxEvent.create({ data: { ...event, entityId: orderId } });
-    await worker.handlers.handle('order.fulfilled', orderId, eventId);
-    expect(confirm).toHaveBeenCalledExactlyOnceWith(id);
+  describe('telling the marketplace', () => {
+    /** An order whose only eSIM was delivered at the real time, however far `shift` is. */
+    const delivered = async () => {
+      const id = await create();
+      await (await fetchJob(id))();
+      await db.esimUnit.updateMany({ data: { status: 'DELIVERED' } });
+      await db.order.updateMany({ data: { status: 'DELIVERED' } });
+      const { id: orderId } = await order();
+      await db.outboxEvent.deleteMany();
+      await db.outboxEvent.create({
+        data: { type: 'order.fulfilled', entityId: orderId, publishedAt: new Date() },
+      });
+      return { id, orderId };
+    };
+    const confirmation = () =>
+      vi.spyOn(worker.app.get(ChannelAdapters).of(channel), 'confirmFulfilment').mockResolvedValue();
+    /** Runs the newest job. Returns what it threw. */
+    const tell = async (orderId: string) => {
+      const { id } = await db.outboxEvent.findFirstOrThrow({
+        where: { type: 'order.fulfilled', entityId: orderId },
+        orderBy: { id: 'desc' },
+      });
+      return worker.handlers.handle('order.fulfilled', orderId, id).then(
+        () => undefined,
+        (error: Error) => error,
+      );
+    };
+    const sweep = async () => (await worker.app.get(Sweeper).runOnce())['channel-confirmations'];
 
-    confirm.mockRejectedValueOnce(new Error('HTTP 500'));
-    await expect(
-      worker.handlers.handle('order.fulfilled', orderId, eventId),
-    ).rejects.toBeInstanceOf(RetryLater);
+    it('happens once per order, and never for the website', async () => {
+      const { id, orderId } = await delivered();
+      const confirm = confirmation();
+      expect(await tell(orderId)).toBeUndefined();
+      expect(await tell(orderId)).toBeUndefined();
+      expect(confirm).toHaveBeenCalledExactlyOnceWith(id);
+      expect((await order()).channelConfirmedAt).not.toBeNull();
 
-    await db.order.updateMany({ data: { channel: 'WEBSITE' } });
-    await worker.handlers.handle('order.fulfilled', orderId, eventId);
-    expect(confirm).toHaveBeenCalledTimes(2);
+      await db.order.updateMany({ data: { channel: 'WEBSITE', channelConfirmedAt: null } });
+      expect(await tell(orderId)).toBeUndefined();
+      expect(confirm).toHaveBeenCalledTimes(1);
+      shift = HOUR;
+      expect(await sweep()).toBe(0);
+    });
+
+    it('is brought back when its job is lost, until it has worked', async () => {
+      const { orderId } = await delivered();
+      confirmation();
+      expect(await sweep()).toBe(0);
+      shift = 11 * MINUTE;
+      expect(await sweep()).toBe(1);
+      expect(await tell(orderId)).toBeUndefined();
+      await db.outboxEvent.updateMany({ data: { publishedAt: new Date() } });
+      shift = HOUR;
+      expect(await sweep()).toBe(0);
+    });
+
+    it('is tried for 24 hours, then left to staff', async () => {
+      const { orderId } = await delivered();
+      const confirm = confirmation().mockRejectedValue(new Error('HTTP 500'));
+      expect(await tell(orderId)).toBeInstanceOf(RetryLater);
+      shift = DAY - MINUTE;
+      // The sweep's events don't start the 24 hours again.
+      expect(await sweep()).toBe(1);
+      expect(await tell(orderId)).toBeInstanceOf(RetryLater);
+      expect((await order()).attentionReason).toBeNull();
+      shift = DAY + MINUTE;
+      expect(await tell(orderId)).toBeInstanceOf(UnrecoverableError);
+      expect(await order()).toMatchObject({
+        status: 'NEEDS_ATTENTION',
+        attentionReason: 'CONFIRM_FAILED',
+        channelConfirmedAt: null,
+      });
+      expect(logged('error')).toEqual([expect.stringContaining(orderId)]);
+      await db.outboxEvent.updateMany({ data: { publishedAt: new Date() } });
+      shift = 2 * DAY;
+      expect(await sweep()).toBe(0);
+
+      // Whoever starts it once more can still succeed.
+      confirm.mockResolvedValue();
+      expect(await tell(orderId)).toBeUndefined();
+      expect(await order()).toMatchObject({ status: 'DELIVERED', attentionReason: null });
+    });
+
+    it('ends a job that fails while a newer one exists', async () => {
+      const { orderId } = await delivered();
+      confirmation().mockRejectedValue(new Error('HTTP 500'));
+      const { id: older } = await db.outboxEvent.findFirstOrThrow();
+      await db.outboxEvent.create({ data: { type: 'order.fulfilled', entityId: orderId } });
+      await expect(
+        worker.handlers.handle('order.fulfilled', orderId, older),
+      ).resolves.toBeUndefined();
+    });
+  });
+
+  describe('an order that is paid when we first see it', () => {
+    it('is held for staff if it is already finished', async () => {
+      const run = await fetchJob(await create({ state: 'completed' }));
+      expect(await run()).toBeUndefined();
+      expect(await order()).toMatchObject({
+        status: 'NEEDS_ATTENTION',
+        attentionReason: 'FIRST_SEEN_LATE',
+        paidAt: expect.any(Date),
+      });
+      expect((await order()).items[0]!.units).toMatchObject([
+        { status: 'PENDING', deliveryHold: true },
+      ]);
+      expect(await db.esimPurchase.count()).toBe(0);
+      const before = await order();
+      expect(await run()).toBeUndefined();
+      expect(await order()).toEqual(before);
+    });
+
+    it('is held as well if we knew it only as unpaid', async () => {
+      const id = await create({ state: 'unpaid' });
+      const run = await fetchJob(id);
+      await run();
+      // The mock sets the payment time.
+      await change(id, { state: 'paid' });
+      await change(id, { state: 'completed' });
+      await run();
+      expect((await order()).attentionReason).toBe('FIRST_SEEN_LATE');
+      expect(await db.esimPurchase.count()).toBe(0);
+    });
+
+    it('goes on as before if we already knew it as paid', async () => {
+      const id = await create();
+      const run = await fetchJob(id);
+      await run();
+      const before = await order();
+      await change(id, { state: 'completed' });
+      await run();
+      expect(await order()).toEqual(before);
+      expect(await db.esimPurchase.count()).toBe(1);
+    });
+  });
+
+  it('reads a push with only the fields that name its order', async () => {
+    const push = `${name}.push`;
+    await mocks.scenario(push, 'minimal_push');
+    const id = await create({ state: 'unpaid' });
+    await pushed(1);
+    await runJobs();
+    expect((await order()).paidAt).toBeNull();
+    // Without a status or time of its own, the next one must not count as a repeat.
+    await sleep(1001);
+    await mocks.scenario(push, 'minimal_push');
+    await change(id, { state: 'paid' });
+    await pushed(2);
+    await runJobs();
+    expect((await order()).paidAt).not.toBeNull();
+    expect(await inbound()).toMatchObject([{ error: null }, { error: null }]);
+  });
+
+  it.each(['a\\u0000b', 'a\\ud800b'])('ends a signed push with %s for good', async (text) => {
+    const body = JSON.stringify({ ...orderPush('ORDER1'), note: 'NOTE' }).replace('NOTE', text);
+    expect((await post(body)).status).toBe(200);
+    expect((await post(body)).status).toBe(200);
+    await runJobs();
+    expect(await inbound()).toMatchObject([{ error: 'MALFORMED', processedAt: expect.any(Date) }]);
+  });
+
+  it('takes a push at its address with a slash at the end or in other letters', async () => {
+    const body = JSON.stringify(orderPush('ORDER1'));
+    const headers = { 'Content-Type': 'application/json', Authorization: sign(body) };
+    const paths = [`/webhooks/${name}/`, `/Webhooks/${name.toUpperCase()}`, `/webhooks/${name}/?a=1`];
+    const replies = await Promise.all(
+      paths.map((path) => fetch(`${baseUrl}${path}`, { method: 'POST', headers, body })),
+    );
+    expect(replies.map(({ status }) => status)).toEqual([200, 200, 200]);
+  });
+
+  it('keeps its turn while a poll reads many pages', async () => {
+    await startPolling();
+    const lastPolledAt = (await cursor()).lastPolledAt;
+    const adapter = worker.app.get(ChannelAdapters).of(channel);
+    vi.spyOn(adapter, 'listOrdersSince').mockImplementationOnce(async (_from, _to, betweenPages) => {
+      const turn = async (): Promise<void> => {
+        if (shift >= 30 * MINUTE) return;
+        shift += 9 * MINUTE;
+        await betweenPages!();
+        await turn();
+      };
+      await turn();
+      return ['SLOW'];
+    });
+    await pollAll();
+    expect(await fetches()).toEqual([`${channel}:ORDER:SLOW`]);
+    expect((await cursor()).lastPolledAt.getTime()).toBeGreaterThan(lastPolledAt.getTime());
+    expect((await cursor()).leasedUntil).toBeNull();
+    expect(logged('error')).toEqual([]);
+  });
+
+  it('stops a poll between pages once another worker has its turn', async () => {
+    await startPolling();
+    const adapter = worker.app.get(ChannelAdapters).of(channel);
+    const taken = new Date(Date.now() + HOUR);
+    vi.spyOn(adapter, 'listOrdersSince').mockImplementationOnce(async (_from, _to, betweenPages) => {
+      await db.syncCursor.updateMany({
+        where: { source: `${channel}:ORDER` },
+        data: { leasedUntil: taken },
+      });
+      await betweenPages!();
+      return ['LATE'];
+    });
+    await pollAll();
+    expect(await fetches()).toEqual([]);
+    expect((await cursor()).leasedUntil).toEqual(taken);
+    expect(logged('error')).toEqual([expect.stringContaining('took longer than its lease')]);
   });
 });
 
 describe('Shopee orders', () => {
+  const { sku } = KITS[0]!;
   const create = (body: object) =>
     mocks.marketplace('shopee', 'create', { items: [{ sku: KITS[0]!.sku }], ...body });
   const fetchOrder = (id: string) => worker.app.get(ChannelAdapters).of('SHOPEE').fetchOrder(id);
@@ -719,6 +1104,55 @@ describe('Shopee orders', () => {
     expect((await fetchOrder(await create({ state }))).paymentState).toBe(expected);
   });
 
+  it.each([
+    ['READY_TO_SHIP', false],
+    ['PROCESSED', false],
+    ['RETRY_SHIP', false],
+    ['INVOICE_PENDING', false],
+    ['SHIPPED', true],
+    ['TO_CONFIRM_RECEIVE', true],
+    ['TO_RETURN', true],
+    ['COMPLETED', true],
+  ])('takes %s as late: %s', async (state, isLate) => {
+    expect(await fetchOrder(await create({ state }))).toMatchObject({ paymentState: 'PAID', isLate });
+  });
+
+  it('leaves out what is cancelled of an order, and names lines that are gone', async () => {
+    const extra = { line_item_id: 1, active_qty: 0, cancelled_qty: 2 };
+    const id = await create({
+      items: [
+        { sku, quantity: 2, extra },
+        { sku, quantity: 3, extra: { line_item_id: 2, active_qty: 2, cancelled_qty: 1 } },
+      ],
+    });
+    const { paymentState, items, cancelledLineIds } = await fetchOrder(id);
+    expect(paymentState).toBe('PAID');
+    expect(items.map(({ quantity }) => quantity)).toEqual([2]);
+    expect(cancelledLineIds).toEqual([expect.stringMatching(/-1$/)]);
+  });
+
+  it('waits while the cancellation of an item is open', async () => {
+    const id = await create({ items: [{ sku, extra: { cancel_requested_qty: 1 } }] });
+    expect((await fetchOrder(id)).paymentState).toBe('UNPAID');
+  });
+
+  it.each<[string, boolean, object]>([
+    ['the buyer paid the full price', false, {}],
+    ['a voucher lowered the total', true, { extra: { total_amount: 15 } }],
+    ['the total is not known yet', true, { extra: { total_amount: null } }],
+    [
+      'the item is part of a bundle',
+      true,
+      { items: [{ sku, price: '20.00', extra: { promotion_type: 'bundle_deal' } }] },
+    ],
+  ])('says whether a price is an estimate: %s', async (_, expected, body) => {
+    const id = await create({ items: [{ sku, price: '20.00' }], ...body });
+    const [item] = (await fetchOrder(id)).items;
+    expect(item!.priceIsEstimate).toBe(expected);
+    const { calls } = await mocks.marketplaceState('shopee');
+    expect(calls.join()).not.toContain('escrow');
+  });
+
   it('waits for the money of an order that ships before it is paid', async () => {
     const id = await create({ state: 'READY_TO_SHIP', extra: { pay_time: null } });
     expect(await fetchOrder(id)).toMatchObject({ paymentState: 'UNPAID', paidAt: null });
@@ -735,7 +1169,6 @@ describe('Shopee orders', () => {
   });
 
   it('takes the price after the seller discount, and before a bundle deal', async () => {
-    const { sku } = KITS[0]!;
     const id = await create({
       items: [
         { sku, extra: { model_original_price: 20, model_discounted_price: 17.28 } },
@@ -788,6 +1221,92 @@ describe('Lazada orders', () => {
     ['canceled', 'CANCELLED'],
   ])('reads status %s as %s', async (state, expected) => {
     expect((await fetchOrder(await create({ state }))).paymentState).toBe(expected);
+  });
+
+  it.each([
+    ['pending', false],
+    ['topack', false],
+    ['packed', false],
+    ['repacked', false],
+    ['ready_to_ship', false],
+    ['toship', false],
+    ['shipping', true],
+    ['shipped', true],
+    ['delivered', true],
+    ['failed', true],
+    ['failed_delivery', true],
+    ['lost', true],
+    ['lost_by_3pl', true],
+    ['damaged_by_3pl', true],
+    ['returned', true],
+    ['shipped_back', true],
+    ['shipped_back_success', true],
+    ['shipped_back_failed', true],
+    ['package_scrapped', true],
+  ])('takes %s as late: %s', async (state, isLate) => {
+    expect(await fetchOrder(await create({ state }))).toMatchObject({ paymentState: 'PAID', isLate });
+  });
+
+  describe('a cancelled item', () => {
+    /** Two items of 10.00 each. Returns a function that fetches the order and stores it. */
+    const two = async (state = 'paid') => {
+      const id = await create({ items: [{ sku, quantity: 2, price: '10.00' }], state });
+      const [first, second] = (await linesOf(id)).map((line) => line.id) as [string, string];
+      const store = async () =>
+        worker.app.get(OrderIntakeService).upsert(await fetchOrder(id));
+      return { id, first, second, store };
+    };
+    const stored = async () => {
+      const order = await db.order.findFirstOrThrow();
+      const items = await db.orderItem.findMany({
+        include: { units: { include: { purchases: true } } },
+      });
+      return {
+        gross: order.grossMyr.toFixed(2),
+        reason: order.attentionReason,
+        units: Object.fromEntries(
+          items.map(({ externalLineId, units: [unit] }) => [
+            externalLineId,
+            [unit!.status, unit!.deliveryHold, unit!.purchases[0]?.status],
+          ]),
+        ),
+      };
+    };
+
+    it('before intake is not stored', async () => {
+      const { id, first, second, store } = await two();
+      await change(id, { lineId: first, state: 'cancelled' });
+      await store();
+      await store();
+      expect(await stored()).toEqual({
+        gross: '10.00',
+        reason: null,
+        units: { [second]: ['PENDING', false, 'CREATED'] },
+      });
+    });
+
+    it.each(['unpaid', 'paid'])('of an order stored as %s is not bought', async (state) => {
+      const { id, first, second, store } = await two(state);
+      await store();
+      await change(id, { lineId: first, state: 'cancelled' });
+      await change(id, { lineId: second, state: 'paid' });
+      await store();
+      const expected = {
+        gross: '10.00',
+        reason: null,
+        units: {
+          [first]: ['CANCELLED', false, state === 'paid' ? 'CANCELLED' : undefined],
+          [second]: ['PENDING', false, 'CREATED'],
+        },
+      };
+      expect(await stored()).toEqual(expected);
+      const events = await db.outboxEvent.count();
+      await store();
+      expect(await stored()).toEqual(expected);
+      expect(await db.outboxEvent.count()).toBe(events);
+      await worker.runAllJobs();
+      expect(await mocks.orders()).toHaveLength(1);
+    });
   });
 
   it('makes two units of one SKU two items of quantity 1', async () => {

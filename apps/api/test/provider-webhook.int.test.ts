@@ -259,6 +259,7 @@ describe('POST /webhooks/provider', () => {
     ['no data', { code: '0000', data: null }],
     ['a success without an eSIM', { code: '0000', data: { eventType: 1, idempotencyKey: 'x' } }],
     ['a status event without entries', { code: '0000', data: { eventType: 4 } }],
+    ['a character the database cannot store', { code: '0000', data: { eventType: 9, note: 'a\u0000b' } }],
   ])('accepts %s, and ends it with an error that no sweep repeats', async (_, event) => {
     await handle(event);
     const [stored] = await db.inboundEvent.findMany();

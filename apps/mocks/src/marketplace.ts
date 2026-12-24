@@ -21,6 +21,7 @@ export interface Line {
 export interface Item extends MockSku {
   quantity: number;
   lines: Line[];
+  isDigital: boolean;
   /** Anything else the marketplace should say about the item. */
   extra: Record<string, unknown>;
 }
@@ -72,9 +73,24 @@ const isText = (value: unknown): value is string => typeof value === 'string' &&
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+// Part of JavaScript since Node 21, but not yet of TypeScript's own types.
+const { rawJSON } = JSON as unknown as { rawJSON: (text: string) => unknown };
+
+/** An id as the marketplace writes it: a number, whatever its size. The seed's made-up ones are text. */
+export const idNumber = (id: string) => (/^\d+$/.test(id) ? rawJSON(id) : id);
+
+/** Whole numbers that JavaScript can't hold stay text, with all their digits. */
+const keepDigits = (_: string, value: unknown, context?: { source?: string }) =>
+  typeof value === 'number' && !Number.isSafeInteger(value) && /^-?\d+$/.test(context?.source ?? '')
+    ? context!.source
+    : value;
+
+/** Odd and above 2^53, so that a JavaScript number can't hold it. */
+export const largeId = () => String(2n ** 53n + 2n * BigInt(randomInt(1e9)) + 1n);
+
 export function parseObject(text: string): Record<string, unknown> {
   try {
-    const json: unknown = JSON.parse(text || '{}');
+    const json: unknown = JSON.parse(text || '{}', keepDigits);
     return isObject(json) ? json : {};
   } catch {
     return {};
@@ -113,12 +129,16 @@ export abstract class MarketplaceMock {
   ) {}
 
   protected abstract newOrderId(): string;
+  /** For `large_ids`. */
+  protected abstract largeOrderId(): string;
   protected abstract newRefundId(): string;
   protected abstract respond(request: ApiRequest): ApiReply;
   /** What a push says, and the signature over exactly that text. */
   protected abstract orderPush(order: MarketOrder): object;
   protected abstract refundPush(refund: MarketRefund, order: MarketOrder): object;
   protected abstract signPush(body: string): string;
+  /** The same push with only the fields that name its order. */
+  protected abstract minimalPush(order: MarketOrder): object;
   /** Whether the marketplace takes this answer to a push as success. */
   protected abstract isTaken(status: number, body: string): boolean;
 
@@ -232,11 +252,14 @@ export abstract class MarketplaceMock {
     extra = {},
   }: Record<string, unknown>): ControlReply {
     if (!Array.isArray(items) || items.length === 0) return { error: 'items must be a list' };
-    const made = items.map((item) => this.newItem(isObject(item) ? item : {}, String(state)));
+    const behaviour = this.scenarios.take(`${this.marketplace.toLowerCase()}.new_order`);
+    const made = items.map((item) =>
+      this.newItem(isObject(item) ? item : {}, String(state), behaviour),
+    );
     if (made.includes(undefined)) return { error: 'an item needs a listed sku, or a price' };
     const at = now();
     const order: MarketOrder = {
-      id: this.newOrderId(),
+      id: behaviour === 'large_ids' ? this.largeOrderId() : this.newOrderId(),
       state: String(state),
       currency: String(currency),
       buyerName: String(buyerName),
@@ -255,22 +278,29 @@ export abstract class MarketplaceMock {
   private newItem(
     { sku, price, quantity = 1, extra = {} }: Record<string, unknown>,
     state: string,
+    behaviour: string,
   ): Item | undefined {
     if (!isText(sku)) return undefined;
     const listed = this.listed().get(sku);
     if (!listed && !isText(price)) return undefined;
+    const isLarge = behaviour === 'large_ids';
     return {
       ...(listed ?? { itemId: '900001', skuId: String(randomInt(1e9)), sku, title: sku, variation: '' }),
+      ...(isLarge && { itemId: largeId(), skuId: largeId() }),
       price: isText(price) ? price : listed!.price,
       quantity: Number(quantity),
-      lines: Array.from({ length: Number(quantity) }, () => ({ id: this.newOrderId(), state })),
+      lines: Array.from({ length: Number(quantity) }, () => ({
+        id: isLarge ? largeId() : this.newOrderId(),
+        state,
+      })),
+      isDigital: behaviour !== 'not_digital',
       extra: isObject(extra) ? extra : {},
     } as Item;
   }
 
   /** Changes a whole order, or with `lineId` one of its lines. */
   private change(body: Record<string, unknown>): ControlReply {
-    const { id, lineId, state, buyerEmail, buyerName, updatedAt, extra } = body;
+    const { id, lineId, state, buyerEmail, buyerName, updatedAt, extra, itemExtra } = body;
     const order = this.orders.get(String(id));
     if (!order) return { error: 'unknown order' };
     if (isText(state)) {
@@ -288,13 +318,15 @@ export abstract class MarketplaceMock {
     if (isText(buyerEmail)) order.buyerEmail = buyerEmail;
     if (isText(buyerName)) order.buyerName = buyerName;
     if (isObject(extra)) order.extra = extra;
+    // Of the first item.
+    if (isObject(itemExtra)) order.items[0]!.extra = itemExtra;
     order.updatedAt = typeof updatedAt === 'number' ? updatedAt : now();
     this.pushOrder(order);
     return {};
   }
 
   private refund(body: Record<string, unknown>): ControlReply {
-    const { id, orderId, state = 'requested', sku, quantity = 1, amount } = body;
+    const { id, orderId, state = 'requested', sku, quantity = 1, amount, updatedAt } = body;
     const known = this.refunds.get(String(id));
     const order = this.orders.get(known?.orderId ?? String(orderId));
     const item = order?.items.find((each) => each.sku === (known?.sku ?? sku ?? each.sku));
@@ -308,7 +340,7 @@ export abstract class MarketplaceMock {
         amount: isText(amount) ? amount : item.price,
       }),
       state: String(state),
-      updatedAt: now(),
+      updatedAt: typeof updatedAt === 'number' ? updatedAt : now(),
     };
     this.refunds.set(refund.id, refund);
     this.send(this.refundPush(refund, order));
@@ -326,13 +358,13 @@ export abstract class MarketplaceMock {
   // ---------------------------------------------------------------- Pushes
 
   private pushOrder(order: MarketOrder): void {
-    this.send(this.orderPush(order));
+    this.send(this.orderPush(order), this.minimalPush(order));
   }
 
-  private send(push: object): void {
+  private send(push: object, minimal = push): void {
     const behaviour = this.scenarios.take(`${this.marketplace.toLowerCase()}.push`);
     if (behaviour === 'no_webhook') return;
-    const body = JSON.stringify(push);
+    const body = JSON.stringify(behaviour === 'minimal_push' ? minimal : push);
     const { signal } = this.running;
     void this.deliver(body, [...this.options.pushRetryDelaysMs], signal);
     if (behaviour === 'duplicate_webhook') void this.deliver(body, [], signal);

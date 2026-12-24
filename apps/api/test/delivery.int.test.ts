@@ -550,6 +550,26 @@ describe('an item whose SKU was unknown', () => {
   });
 });
 
+it('shows a cancelled item without eSIMs as cancelled, and does not wait for it', async () => {
+  const order = await sold();
+  await db.orderItem.create({
+    data: {
+      orderId: order.id,
+      externalLineId: '2',
+      sku: 'UNKNOWN',
+      titleSnapshot: 'Unknown item',
+      unitPriceMyr: '10',
+      quantity: 1,
+      cancelledAt: new Date(),
+    },
+  });
+  await delivery.deliver(order.unitId);
+  expect(await events('order.fulfilled')).toEqual([order.id]);
+  expect((await page(tokenOf(order.id))).body.items[1].units).toEqual([
+    { status: 'cancelled', qrCode: null },
+  ]);
+});
+
 describe('blank buyer details', () => {
   it.each(['SHOPEE', 'LAZADA', 'WEBSITE'] as const)('of a %s order are stored as null', async (channel) => {
     const listing = await createListing(db, { channel });

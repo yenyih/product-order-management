@@ -1,6 +1,16 @@
 import { toText } from '@esim/domain';
 import { describe, expect, it } from 'vitest';
-import { amount, idNumber, idText, inOrder, plainId, priceNumber, realEmail, shownName } from './wire.js';
+import {
+  amount,
+  idNumber,
+  idText,
+  inOrder,
+  parseJson,
+  plainId,
+  priceNumber,
+  realEmail,
+  shownName,
+} from './wire.js';
 
 describe('buyer details', () => {
   it.each([
@@ -35,6 +45,19 @@ describe('wire values', () => {
     expect(idText.safeParse('').success).toBe(false);
     expect(plainId.parse(526170322294184)).toBe('526170322294184');
     expect(plainId.safeParse('a b').success).toBe(false);
+  });
+
+  it('keeps every digit of a whole number that JavaScript cannot hold', () => {
+    const json = parseJson('{"id":9007199254740993,"list":[-9007199254740995],"small":12,"price":17.28}');
+    expect(json).toEqual({
+      id: '9007199254740993',
+      list: ['-9007199254740995'],
+      small: 12,
+      price: 17.28,
+    });
+    // Neither an amount nor an exponent is an id.
+    expect(parseJson('[1e30,0.12345678901234567]')).toEqual([1e30, Number('0.12345678901234567')]);
+    expect(() => parseJson('{')).toThrow(SyntaxError);
   });
 
   it('reads amounts exactly', () => {

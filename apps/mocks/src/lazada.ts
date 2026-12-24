@@ -9,7 +9,9 @@ import {
   MarketplaceMock,
   type MarketplaceOptions,
   hmac,
+  idNumber,
   isSame,
+  largeId,
   parseObject,
 } from './marketplace.js';
 import type { Scenarios } from './scenarios.js';
@@ -117,13 +119,17 @@ export class LazadaMock extends MarketplaceMock {
       reply = this.refreshToken(params);
     } else {
       if (!this.isAccessToken(token)) return failed('IllegalAccessToken');
-      reply = endpoint![1](params);
+      reply = endpoint![1]({ ...params, behaviour });
     }
     return behaviour === 'timeout_after_accept' ? 'hang' : reply;
   }
 
   protected newOrderId(): string {
     return String(randomInt(1e14, 2.8e14));
+  }
+
+  protected largeOrderId(): string {
+    return largeId();
   }
 
   protected newRefundId(): string {
@@ -141,11 +147,15 @@ export class LazadaMock extends MarketplaceMock {
     });
   }
 
+  protected minimalPush(order: MarketOrder): object {
+    return { message_type: 0, data: { trade_order_id: order.id }, timestamp: Date.now() };
+  }
+
   protected refundPush(refund: MarketRefund): object {
     return this.push(10, {
-      reverse_order_id: Number(refund.id),
+      reverse_order_id: idNumber(refund.id),
       reverse_status: refund.state === 'requested' ? 'REFUND_INIT' : 'REFUND_SUCCESS',
-      trade_order_id: Number(refund.orderId),
+      trade_order_id: idNumber(refund.orderId),
       extraParams: {},
       status_update_time: refund.updatedAt,
     });
@@ -212,8 +222,8 @@ export class LazadaMock extends MarketplaceMock {
   private lazadaOrder(order: MarketOrder) {
     const [firstName = '', ...others] = order.buyerName.split(' ');
     return {
-      order_id: Number(order.id),
-      order_number: Number(order.id),
+      order_id: idNumber(order.id),
+      order_number: idNumber(order.id),
       customer_first_name: firstName,
       customer_last_name: others.join(' '),
       payment_method: 'MIXEDCARD',
@@ -232,8 +242,8 @@ export class LazadaMock extends MarketplaceMock {
     return ok({
       data: order.items.flatMap((item) =>
         item.lines.map((line) => ({
-          order_item_id: Number(line.id),
-          order_id: Number(order.id),
+          order_item_id: idNumber(line.id),
+          order_id: idNumber(order.id),
           name: item.title,
           variation: item.variation,
           sku: item.sku,
@@ -245,7 +255,7 @@ export class LazadaMock extends MarketplaceMock {
           voucher_seller: 0,
           voucher_platform: 0,
           voucher_seller_lpi: 0,
-          is_digital: 1,
+          is_digital: item.isDigital ? 1 : 0,
           digital_delivery_info: order.buyerEmail,
           need_cancel_confirm: line.state === 'cancelling',
           is_cancel_pending: false,
@@ -259,7 +269,7 @@ export class LazadaMock extends MarketplaceMock {
     });
   }
 
-  private deliverDigital({ digitalDeliveryReq }: Params): ApiReply {
+  private deliverDigital({ digitalDeliveryReq, behaviour }: Params): ApiReply {
     const { orders } = parseObject(String(digitalDeliveryReq));
     if (!Array.isArray(orders) || orders.length === 0 || orders.length > 20) {
       return ok({ result: { success: false, errorCode: '700019', errorMsg: "order can't be null" } });
@@ -269,7 +279,7 @@ export class LazadaMock extends MarketplaceMock {
       const lines = new Map(order && linesOf(order).map((line) => [line.id, line]));
       return {
         order_id: each.order_id,
-        order_item_list: each.order_item_list.map((id) => {
+        order_item_list: each.order_item_list.slice(behaviour === 'missing_result' ? 1 : 0).map((id) => {
           const line = lines.get(String(id));
           if (!line) return { order_item_id: id, item_err_code: '700020', msg: 'not found', retry: false };
           line.state = 'completed';
@@ -291,7 +301,7 @@ export class LazadaMock extends MarketplaceMock {
     );
     const items = found
       .slice((page - 1) * size, page * size)
-      .map(({ id, orderId }) => ({ reverse_order_id: Number(id), trade_order_id: Number(orderId) }));
+      .map(({ id, orderId }) => ({ reverse_order_id: idNumber(id), trade_order_id: idNumber(orderId) }));
     return ok({
       result: { success: true, total: found.length, page_no: page, page_size: size, items },
     });
@@ -306,12 +316,12 @@ export class LazadaMock extends MarketplaceMock {
     const each = Math.round((Number(refund.amount) * 100) / lines.length);
     return ok({
       data: {
-        reverse_order_id: Number(refund.id),
-        trade_order_id: Number(refund.orderId),
+        reverse_order_id: idNumber(refund.id),
+        trade_order_id: idNumber(refund.orderId),
         request_type: 'ONLY_REFUND',
         reverseOrderLineDTOList: lines.map((line, index) => ({
           reverse_order_line_id: Number(refund.id) + index + 1,
-          trade_order_line_id: Number(line.id),
+          trade_order_line_id: idNumber(line.id),
           reverse_status: REVERSE_STATUS[refund.state] ?? refund.state,
           refund_amount: each,
           item_unit_price: Math.round(Number(item.price) * 100),

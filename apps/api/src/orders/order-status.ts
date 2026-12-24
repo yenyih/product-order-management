@@ -9,7 +9,7 @@ export type AttentionReason =
   | 'UNKNOWN_SKU'
   /** The marketplace reports other items, quantities, prices or buyer details than we stored. */
   | 'ORDER_CHANGED'
-  /** Cancelled after a purchase was sent to the provider. */
+  /** The order or an item was cancelled after its purchase was sent to the provider. */
   | 'CANCELLED_AFTER_PURCHASE'
   /** Reported as paid after it was cancelled. Nothing was bought. */
   | 'PAID_AFTER_CANCEL'
@@ -25,6 +25,10 @@ export type AttentionReason =
   | 'PURCHASE_DELAYED'
   /** eSIMs are ready, and we have no address to email the order page link to. */
   | 'NO_BUYER_EMAIL'
+  /** Already shipped, finished or being returned when we first saw it paid. Nothing was bought. */
+  | 'FIRST_SEEN_LATE'
+  /** The marketplace couldn't be told for 24 hours that the buyer has everything. */
+  | 'CONFIRM_FAILED'
   /** The email with the order page link can't be sent. Nothing is tried until the address changes. */
   | 'DELIVERY_FAILED';
 

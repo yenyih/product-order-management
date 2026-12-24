@@ -4,7 +4,11 @@ export type MarketplaceName = 'shopee' | 'lazada';
 
 /** What the mock of a marketplace holds (apps/mocks/src/marketplace.ts). */
 export interface MarketplaceState {
-  orders: { id: string; state: string; items: { sku: string; price: string; lines: { id: string }[] }[] }[];
+  orders: {
+    id: string;
+    state: string;
+    items: { itemId: string; skuId: string; sku: string; price: string; lines: { id: string }[] }[];
+  }[];
   calls: string[];
   pushes: { status: number | null; body: string }[];
   prices: Record<string, string>;

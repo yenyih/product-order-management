@@ -212,7 +212,7 @@ export class DeliveryService {
       const [{ lacking }] = await tx.$queryRaw<[{ lacking: boolean }]>`
         SELECT EXISTS (
           SELECT 1 FROM "OrderItem" i
-          WHERE i."orderId" = ${orderId}::uuid
+          WHERE i."orderId" = ${orderId}::uuid AND i."cancelledAt" IS NULL
             AND i.quantity > (SELECT count(*) FROM "EsimUnit" u WHERE u."orderItemId" = i.id)
         ) AS lacking`;
       if (!lacking) await this.outbox.add(tx, [{ type: 'order.fulfilled', entityId: orderId }]);

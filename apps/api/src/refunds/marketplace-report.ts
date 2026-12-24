@@ -27,7 +27,9 @@ const isOff = (status: string): status is 'REJECTED' | 'WITHDRAWN' =>
 /**
  * Brings the order's refunds in line with what the marketplace reports about one of its own. It
  * decides, so nothing waits for approval, but a refund never goes back to an earlier state. Returns
- * null if the report can't be stored, and what to raise if it contradicts what we have.
+ * null if the report can't be stored, and what to raise if it contradicts what we have. Units that it
+ * had refused and pays for after all are such a contradiction, but are refunded: the buyer has the
+ * money.
  */
 export async function applyReport(
   work: RefundWork,
@@ -44,7 +46,7 @@ export async function applyReport(
   const wanted = wantedItems(order, report);
   if (!wanted) return { refund: known ?? null, conflict };
   if (known && !isPossible(order, known, status, wanted)) return { refund: known, conflict };
-  const isAlreadyOff = known !== undefined && isOff(known.status);
+  const isAlreadyOff = isOff(status) && known !== undefined && isOff(known.status);
   const isStillOpen = status === 'REQUESTED' && known !== undefined && known.status !== 'REQUESTED';
   if (known && (isAlreadyOff || isStillOpen)) {
     known.reportedAt = readAt;
@@ -74,6 +76,10 @@ export async function applyReport(
   // it is about nothing else: then it is settled too.
   const isAllSettled = !known && settled.length > 0 && open.length + added.length === 0;
   const adopted = status === 'REFUNDED' || isAllSettled ? [...settled, ...open] : open;
+  const isGrowing = adopted.length + added.length > 0;
+  const wasRefused = known !== undefined && known.status !== 'REQUESTED' && isGrowing;
+  // As if it had come now: its old lines stay off, and it gets new ones.
+  if (known && isOff(known.status)) known.status = 'REQUESTED';
   const refund = known ?? (await refundFor(work, report, adopted, isAllSettled));
   const isJoined = adopted.some((line) => line.refundId !== refund.id) || added.length > 0;
   // The credits of the lines that join it may be open. If they aren't, it is closed again.
@@ -100,9 +106,10 @@ export async function applyReport(
   } else {
     const lines = amountsOf(order, refund);
     if (!known) work.record(refund.id, 'requested', { lines });
+    else if (wasRefused) work.record(refund.id, 'lines_added', { lines });
     else if (JSON.stringify(lines) !== before) work.record(refund.id, 'amounts_changed', { lines });
   }
-  return { refund };
+  return { refund, ...(wasRefused && { conflict }) };
 }
 
 const contentsOf = ({ lines }: NormalisedRefund) =>
@@ -136,13 +143,15 @@ function isPossible(
   status: NormalisedRefund['status'],
   wanted: Wanted[],
 ): boolean {
-  if (isOff(known.status)) return isOff(status);
+  if (isOff(known.status)) return status !== 'REQUESTED';
   const lines = linesOf(order, known);
   if (known.status === 'REQUESTED') return true;
   if (status === 'REFUNDED') {
-    const isSame = ({ item, quantity }: Wanted) =>
-      lines.filter((line) => line.orderItemId === item.id).length === quantity;
-    return wanted.every(isSame) && lines.every((l) => wanted.some(({ item }) => item.id === l.orderItemId));
+    // It can pay for more than before, but not take back what it has paid.
+    return order.items.every(({ id }) => {
+      const paid = lines.filter((line) => line.orderItemId === id).length;
+      return paid <= (wanted.find(({ item }) => item.id === id)?.quantity ?? 0);
+    });
   }
   // We settled it before the marketplace did, as the order was cancelled.
   return status === 'REQUESTED' && known.decidedById !== null;

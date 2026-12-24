@@ -109,7 +109,9 @@ export class RefundLists {
     const rows = await this.db.$queryRaw<RefundRow[]>`
       SELECT r.id, r."orderId", o."externalOrderId" AS "orderNumber", r.channel::text AS channel,
              r.status::text AS status, r."requestedAt",
-             (SELECT count(*)::int FROM "RefundLine" l WHERE l."refundId" = r.id) AS units,
+             -- Lines that are off only count if all are, as others may have replaced them.
+             (SELECT COALESCE(NULLIF(count(*) FILTER (WHERE l.active), 0), count(*))::int
+              FROM "RefundLine" l WHERE l."refundId" = r.id) AS units,
              (SELECT sum(l."buyerRefundMyr")::text FROM "RefundLine" l
               WHERE l."refundId" = r.id AND l.active) AS "buyerRefundMyr",
              ${NEEDS_UNIT} AS "needsUnit", ${WAITS_FOR_CREDIT} AS "waitsForCredit"

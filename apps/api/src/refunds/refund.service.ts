@@ -162,12 +162,9 @@ export class RefundService {
       if (!found) throw new UnknownOrderError('The order of this refund is not stored');
       const work = (await RefundWork.start(tx, this.services, found.id, null))!;
       const { refund, conflict } = await applyReport(work, report, readAt ?? work.now);
-      if (conflict) return this.finish(tx, work, refund, [conflict]);
-      if (work.isChanged) {
-        // A refund that is off no longer covers the units of a cancelled order.
-        await work.coverCancelled();
-        return this.finish(tx, work, refund);
-      }
+      // A refund that is off no longer covers the units of a cancelled order.
+      if (work.isChanged) await work.coverCancelled();
+      if (work.isChanged || conflict) return this.finish(tx, work, refund, conflict && [conflict]);
       await work.saveReportTimes();
       return readRefund(tx, refund);
     });

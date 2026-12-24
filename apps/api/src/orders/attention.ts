@@ -105,7 +105,8 @@ const ATTENTION: Record<AttentionReason, { explanation: string; settledBy: Order
   REFUND_CONFLICT: {
     explanation:
       'The marketplace reports a refund that does not fit the order, or that contradicts what it said ' +
-      'before. We kept what we had. Compare the refund with the marketplace, then acknowledge this.',
+      'before. If it paid for units after refusing them, we have refunded those. Otherwise we kept what we ' +
+      'had. Compare the refund with the marketplace, then acknowledge this.',
     settledBy: ['acknowledge'],
   },
 };

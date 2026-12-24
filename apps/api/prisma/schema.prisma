@@ -129,21 +129,26 @@ model ChannelConfig {
 }
 
 model Listing {
-  id             String        @id @default(dbgenerated("uuid_v7()")) @db.Uuid
-  channel        Channel
-  destinationId  String        @db.Uuid
-  productType    ProductType
-  title          String
-  tier1Name      String
-  tier2Name      String
-  status         ListingStatus @default(DRAFT)
+  id               String        @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  channel          Channel
+  destinationId    String        @db.Uuid
+  productType      ProductType
+  title            String
+  tier1Name        String
+  tier2Name        String
+  status           ListingStatus @default(DRAFT)
   /// Set when a provider cost change breaks a channel limit. New prices are then held back.
-  limitBreach    Boolean       @default(false)
-  externalItemId String?
+  limitBreach      Boolean       @default(false)
+  externalItemId   String?
+  /// One job sends prices at a time, so that an old price can't arrive after a new one.
+  pushLeasedUntil  DateTime?     @db.Timestamptz(3)
+  /// Since when the marketplace gives no answer to prices. The 24 hours until they are given up
+  /// count from here. Null once it answers.
+  pushFailingSince DateTime?     @db.Timestamptz(3)
   /// Refuses the second of two edits made from the same version.
-  version        Int           @default(1)
-  createdAt      DateTime      @default(now()) @db.Timestamptz(3)
-  updatedAt      DateTime      @default(now()) @updatedAt @db.Timestamptz(3)
+  version          Int           @default(1)
+  createdAt        DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime      @default(now()) @updatedAt @db.Timestamptz(3)
 
   destination Destination        @relation(fields: [destinationId], references: [id], onDelete: Restrict)
   options     ListingOption[]

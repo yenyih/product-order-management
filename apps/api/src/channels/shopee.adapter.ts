@@ -14,6 +14,8 @@ import {
   MessageRefusedError,
   NotFoundError,
   type NormalisedRefund,
+  type PriceResult,
+  type PriceUpdate,
   type PublishInput,
   WrongCurrencyError,
 } from './channel-adapter.js';
@@ -375,10 +377,13 @@ export class ShopeeAdapter implements ChannelAdapter {
 
   async updatePrices(
     externalItemId: string,
-    prices: { externalSkuId: string; priceMyr: string }[],
-  ): ReturnType<ChannelAdapter['updatePrices']> {
+    prices: PriceUpdate[],
+    betweenCalls: BetweenPages = async () => {},
+  ): Promise<PriceResult[]> {
     const name = 'product/update_price';
-    const results = await inOrder(chunksOf(prices, PRICE_BATCH), async (batch) => {
+    const batches = chunksOf(prices, PRICE_BATCH);
+    const results = await inOrder(batches, async (batch): Promise<PriceResult[]> => {
+      if (batch !== batches[0]) await betweenCalls();
       try {
         const reply = await this.post(name, {
           item_id: idNumber(externalItemId),
@@ -390,15 +395,18 @@ export class ShopeeAdapter implements ChannelAdapter {
         const { success_list, failure_list } = read(name, pricesSchema, reply);
         const taken = new Set(success_list?.map(({ model_id }) => model_id));
         const refused = new Map(failure_list?.map((each) => [each.model_id, each.failed_reason]));
-        return batch.map(({ externalSkuId }) => ({
-          externalSkuId,
-          error: taken.has(externalSkuId)
-            ? null
-            : (refused.get(externalSkuId) || 'Shopee did not say what happened').slice(0, 200),
-        }));
+        return batch.map(({ externalSkuId }) => {
+          if (taken.has(externalSkuId)) return { externalSkuId, outcome: 'TAKEN', error: null };
+          const reason = refused.get(externalSkuId);
+          return reason === undefined
+            ? { externalSkuId, outcome: 'NO_ANSWER', error: 'Shopee did not say what happened' }
+            : { externalSkuId, outcome: 'REFUSED', error: (reason || 'no reason').slice(0, 200) };
+        });
       } catch (error) {
         if (!(error instanceof MarketplaceError)) throw error;
-        return batch.map(({ externalSkuId }) => ({ externalSkuId, error: error.message }));
+        const isRefused = error.code !== undefined && !NOT_ABOUT_PRICES.has(error.code);
+        const outcome = isRefused ? 'REFUSED' : 'NO_ANSWER';
+        return batch.map(({ externalSkuId }) => ({ externalSkuId, outcome, error: error.message }));
       }
     });
     return results.flat();
@@ -589,6 +597,14 @@ const PASSING_ERRORS = new Set([
   'error_partner_key_expired',
   'invalid_acceess_token',
   'invalid_access_token',
+]);
+
+/** Also our access to the shop: that is no fault of a price, and passes once someone restores it. */
+const NOT_ABOUT_PRICES = new Set([
+  ...PASSING_ERRORS,
+  'error_auth',
+  'error_permission',
+  'error_shop',
 ]);
 
 /**

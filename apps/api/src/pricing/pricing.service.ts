@@ -3,6 +3,7 @@ import { HttpStatus, Injectable, Module } from '@nestjs/common';
 import { AuditModule } from '../audit/audit.module.js';
 import { AuditService } from '../audit/audit.service.js';
 import { Clock, ClockModule } from '../clock.js';
+import { lockListings } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
 import { ApiError } from '../http/api-error.js';
@@ -150,6 +151,44 @@ export class PricingService {
       );
       await this.apply(tx, after, changedPrices(before, after));
       return { changed: changed.length };
+    });
+  }
+
+  /** Sends the prices of a listing again that the marketplace refused. Returns how many. */
+  pushAgain(listingId: string, actorId: string): Promise<{ queued: number }> {
+    return this.db.runInTransaction(async (tx) => {
+      await lockListings(tx, [listingId]);
+      const listing = await tx.listing.findUnique({ where: { id: listingId } });
+      if (!listing) throw notFound({ code: 'LISTING_NOT_FOUND', message: 'No such listing' });
+      const { channel, status, externalItemId, limitBreach } = listing;
+      if (channel === 'WEBSITE' || status !== 'LIVE' || externalItemId === null) {
+        check({ code: 'NOT_ON_MARKETPLACE', message: 'This listing is not live on a marketplace' });
+      }
+      if (limitBreach) {
+        check({
+          code: 'LIMIT_BREACH',
+          message: 'This listing breaks a limit of its channel. Change its prices first',
+        });
+      }
+      const { count } = await tx.listingVariation.updateMany({
+        where: { listingId, active: true, pushStatus: 'FAILED' },
+        data: { pushStatus: 'PENDING', pushError: null },
+      });
+      if (count === 0) {
+        check({ code: 'NOTHING_FAILED', message: 'No price of this listing has failed' });
+      }
+      await this.audit.record(tx, [
+        {
+          actorId,
+          action: 'price.push',
+          entity: 'Listing',
+          entityId: listingId,
+          before: { failed: count },
+          after: null,
+        },
+      ]);
+      await this.outbox.add(tx, [{ type: 'listing.prices_changed', entityId: listingId }]);
+      return { queued: count };
     });
   }
 
@@ -308,13 +347,9 @@ export class PricingService {
    * Nothing is queued for a listing in breach. Once it no longer is, that brings what was held back.
    */
   private async apply(tx: Tx, after: PriceBook, changed: PricedVariation[]): Promise<void> {
-    const breached = after.listings.filter((each) => brokenLimits(after, each).length > 0);
-    const isBreached = new Set(breached.map(({ id }) => id));
-    const flagged = after.listings.filter(({ id, limitBreach }) => limitBreach !== isBreached.has(id));
-    await tx.$executeRaw`
-      UPDATE "Listing" SET "limitBreach" = NOT "limitBreach", "updatedAt" = now()
-      WHERE id = ANY(${flagged.map(({ id }) => id)}::uuid[])`;
-
+    const isBreached = new Set(
+      after.listings.filter((each) => brokenLimits(after, each).length > 0).map(({ id }) => id),
+    );
     const isChanged = new Set(changed.map(({ id }) => id));
     const onMarketplace = after.listings.filter(({ channel }) => channel !== 'WEBSITE');
     const unsent = onMarketplace.flatMap(({ variations }) =>
@@ -331,6 +366,14 @@ export class PricingService {
         !isBreached.has(id) &&
         (limitBreach || variations.some((variation) => isChanged.has(variation.id))),
     );
+    const toSave = after.listings.filter(
+      (each) => each.limitBreach !== isBreached.has(each.id) || toPush.includes(each),
+    );
+    // New prices get 24 hours of their own to be answered.
+    await tx.$executeRaw`
+      UPDATE "Listing" SET "limitBreach" = id = ANY(${[...isBreached]}::uuid[]),
+        "pushFailingSince" = NULL, "updatedAt" = now()
+      WHERE id = ANY(${toSave.map(({ id }) => id)}::uuid[])`;
     await this.outbox.add(
       tx,
       toPush.map(({ id }) => ({ type: 'listing.prices_changed', entityId: id })),

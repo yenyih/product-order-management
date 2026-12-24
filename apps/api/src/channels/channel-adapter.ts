@@ -31,12 +31,14 @@ export interface ChannelAdapter {
   publishListing(listing: PublishInput): Promise<{ externalItemId: string; skus: Record<string, string> }>;
   /**
    * One result per SKU, in the same order. Never throws for a price that wasn't taken: some of the
-   * others may have been.
+   * others may have been. It waits for `betweenCalls` before each call after the first, and stops if
+   * that throws.
    */
   updatePrices(
     externalItemId: string,
-    prices: { externalSkuId: string; priceMyr: string }[],
-  ): Promise<{ externalSkuId: string; error: string | null }[]>;
+    prices: PriceUpdate[],
+    betweenCalls?: BetweenPages,
+  ): Promise<PriceResult[]>;
   /** Tells the marketplace that the buyer has everything. Safe to repeat. */
   confirmFulfilment(externalOrderId: string): Promise<void>;
   /**
@@ -52,6 +54,19 @@ export interface ChannelAdapter {
 }
 
 export type BetweenPages = () => Promise<void>;
+
+export type PriceUpdate = { externalSkuId: string; priceMyr: string };
+
+export type PriceResult = {
+  externalSkuId: string;
+  /**
+   * REFUSED: sending the same price again gives the same answer. NO_ANSWER: an outage, a time-out, a
+   * rate limit or a problem with our access. The price may have been taken all the same.
+   */
+  outcome: 'TAKEN' | 'REFUSED' | 'NO_ANSWER';
+  /** Null if it was taken. */
+  error: string | null;
+};
 
 export type BuyerMessage = { externalOrderId: string; buyerId: string; text: string };
 

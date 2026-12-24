@@ -280,13 +280,13 @@ describe.each(KITS)('$channel client', (kit) => {
       );
       expect(await calls(kit.priceCall)).toBe(2);
       // The last batch holds only an unknown SKU.
-      expect(results.at(-1)!.error).toEqual(expect.any(String));
+      expect(results.at(-1)).toMatchObject({ outcome: 'REFUSED', error: expect.any(String) });
     });
 
     it('sends the exact price', async () => {
       const { itemId, list } = await prices(1);
       expect(await newAdapter().updatePrices(itemId, list)).toEqual([
-        { externalSkuId: list[0]!.externalSkuId, error: null },
+        { externalSkuId: list[0]!.externalSkuId, outcome: 'TAKEN', error: null },
       ]);
       const [sent] = Object.values((await mocks.marketplaceState(name)).prices);
       expect(toText(money(sent!))).toBe('19.90');
@@ -298,9 +298,53 @@ describe.each(KITS)('$channel client', (kit) => {
       await mocks.scenario(`${name}.products`, 'fail');
       const results = await newAdapter().updatePrices(itemId, list);
       expect(results).toHaveLength(kit.priceBatch + 1);
-      expect(results[0]!.error).toContain('HTTP 500');
+      expect(results[0]).toMatchObject({
+        outcome: 'NO_ANSWER',
+        error: expect.stringContaining('HTTP 500'),
+      });
       expect(results.at(-1)!.error).not.toContain('HTTP 500');
       expect(await calls(kit.priceCall)).toBe(2);
+    });
+
+    it('takes the good prices of a batch with a bad one', async () => {
+      const { itemId, list } = await prices(5);
+      const results = await newAdapter().updatePrices(itemId, [list[4]!, ...list.slice(0, 4)]);
+      const outcomes = results.map(({ outcome }) => outcome);
+      // The made-up one is the first.
+      expect(outcomes).toEqual(['REFUSED', 'TAKEN', 'TAKEN', 'TAKEN', 'TAKEN']);
+      expect(Object.keys((await mocks.marketplaceState(name)).prices)).toHaveLength(4);
+    });
+
+    it.each(['rate_limited', 'fail'])('does not take %s for a refusal', async (behaviour) => {
+      const { itemId, list } = await prices(2);
+      await newAdapter().fetchOrder(await create());
+      await mocks.scenario(`${name}.products`, behaviour);
+      const results = await newAdapter().updatePrices(itemId, list);
+      expect(results.map(({ outcome }) => outcome)).toEqual(['NO_ANSWER', 'NO_ANSWER']);
+      expect(await calls(kit.priceCall)).toBe(1);
+    });
+
+    it('waits before each call after the first, and stops if that throws', async () => {
+      const { itemId, list } = await prices(kit.priceBatch + 1);
+      const between = vi.fn(async () => {
+        throw new Error('stop');
+      });
+      await expect(newAdapter().updatePrices(itemId, list, between)).rejects.toThrow('stop');
+      expect(between).toHaveBeenCalledTimes(1);
+      expect(await calls(kit.priceCall)).toBe(1);
+    });
+
+    it('stops sending one by one once there is no answer', async () => {
+      if (name === 'shopee') return;
+      const { itemId, list } = await prices(5);
+      await mocks.scenario('lazada.products', 'success', 2);
+      await mocks.scenario('lazada.products', 'fail');
+      const results = await newAdapter().updatePrices(itemId, list);
+      expect(results.map(({ outcome }) => outcome)).toEqual([
+        'TAKEN',
+        ...Array(4).fill('NO_ANSWER'),
+      ]);
+      expect(await calls(kit.priceCall)).toBe(3);
     });
 
     it('sends nothing for no prices', async () => {

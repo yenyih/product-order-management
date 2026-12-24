@@ -15,6 +15,8 @@ import {
   MessageRefusedError,
   NotFoundError,
   type NormalisedRefund,
+  type PriceResult,
+  type PriceUpdate,
   type PublishInput,
   type SettlementInput,
   WrongCurrencyError,
@@ -456,29 +458,52 @@ export class LazadaAdapter implements ChannelAdapter {
 
   /**
    * UNCONFIRMED: the documented reply names no SKUs. So a batch is taken or refused as a whole, and
-   * one bad price is reported for all in its batch.
+   * the SKUs of a refused one are sent one by one to find the bad ones.
    */
   async updatePrices(
     externalItemId: string,
-    prices: { externalSkuId: string; priceMyr: string }[],
-  ): ReturnType<ChannelAdapter['updatePrices']> {
+    prices: PriceUpdate[],
+    betweenCalls: BetweenPages = async () => {},
+  ): Promise<PriceResult[]> {
+    let isFirst = true;
+    const send = async (batch: PriceUpdate[]): Promise<PriceResult[]> => {
+      if (!isFirst) await betweenCalls();
+      isFirst = false;
+      return this.sendPrices(externalItemId, batch);
+    };
     const results = await inOrder(chunksOf(prices, PRICE_BATCH), async (batch) => {
-      const skus = batch.map(
-        ({ externalSkuId, priceMyr }) =>
-          `<Sku><ItemId>${xmlText(externalItemId)}</ItemId><SkuId>${xmlText(externalSkuId)}</SkuId>` +
-          `<Price>${toText(money(priceMyr))}</Price></Sku>`,
-      );
-      const payload = `<Request><Product><Skus>${skus.join('')}</Skus></Product></Request>`;
-      const error = await this.post('/product/price_quantity/update', { payload }).then(
-        () => null,
-        (failure: unknown) => {
-          if (failure instanceof MarketplaceError) return failure.message;
-          throw failure;
-        },
-      );
-      return batch.map(({ externalSkuId }) => ({ externalSkuId, error }));
+      const together = await send(batch);
+      if (batch.length === 1 || together[0]!.outcome !== 'REFUSED') return together;
+      let unanswered: PriceResult | undefined;
+      const alone = await inOrder(batch, async (price): Promise<PriceResult> => {
+        // The others would hardly get an answer either.
+        if (unanswered) return { ...unanswered, externalSkuId: price.externalSkuId };
+        const [result] = await send([price]);
+        if (result!.outcome === 'NO_ANSWER') unanswered = result;
+        return result!;
+      });
+      return alone;
     });
     return results.flat();
+  }
+
+  /** One call, which has the same result for all. */
+  private async sendPrices(externalItemId: string, batch: PriceUpdate[]): Promise<PriceResult[]> {
+    const skus = batch.map(
+      ({ externalSkuId, priceMyr }) =>
+        `<Sku><ItemId>${xmlText(externalItemId)}</ItemId><SkuId>${xmlText(externalSkuId)}</SkuId>` +
+        `<Price>${toText(money(priceMyr))}</Price></Sku>`,
+    );
+    const payload = `<Request><Product><Skus>${skus.join('')}</Skus></Product></Request>`;
+    const result = await this.post('/product/price_quantity/update', { payload }).then(
+      () => ({ outcome: 'TAKEN', error: null }) as const,
+      (failure: unknown) => {
+        if (!(failure instanceof MarketplaceError)) throw failure;
+        const outcome = isPriceRefusal(failure.code) ? 'REFUSED' : 'NO_ANSWER';
+        return { outcome, error: failure.message } as const;
+      },
+    );
+    return batch.map(({ externalSkuId }) => ({ externalSkuId, ...result }));
   }
 
   /**
@@ -681,6 +706,14 @@ export class LazadaAdapter implements ChannelAdapter {
 const REFRESH_TOKEN_REFUSED = 'IllegalRefreshToken';
 /** UNCONFIRMED: named after the one above, as no list of common errors is published. */
 const ACCESS_TOKEN_REFUSED = 'IllegalAccessToken';
+/**
+ * UNCONFIRMED: the calls for products number their errors, such as 501 "Update product failed", while
+ * those about access, limits and outages have names, such as ApiCallLimit. The numbers here are the
+ * exceptions: internal errors, and too many requests.
+ */
+const PASSING_NUMBERS = new Set(['6', '901', '1000']);
+const isPriceRefusal = (code: string | undefined) =>
+  code !== undefined && /^\d+$/.test(code) && !PASSING_NUMBERS.has(code);
 /** /im/session/open: "only order IDs created within 30 days can be used". */
 const ORDER_TOO_OLD_TO_CHAT = '-22';
 /** From the error lists of /order/get and /order/items/get. */

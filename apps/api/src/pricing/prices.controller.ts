@@ -1,5 +1,15 @@
 import { money } from '@esim/domain';
-import { Body, Controller, Get, Module, Put, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Module,
+  Post,
+  Put,
+  Query,
+} from '@nestjs/common';
 import { z } from 'zod';
 import { can } from '../auth/permissions.js';
 import { CurrentUser, RequirePermission } from '../auth/session.guard.js';
@@ -44,6 +54,8 @@ const overridesInput = z.strictObject({
   confirmBelowCost: z.boolean().default(false),
 });
 
+const pushInput = z.strictObject({ listingId: id });
+
 @Controller('admin/prices')
 export class PricesController {
   constructor(
@@ -63,6 +75,13 @@ export class PricesController {
     const { channel, changes, confirmBelowCost } = parseInput(overridesInput, body);
     const options = { confirmBelowCost, showCosts: can(staff.role, 'profit.view') };
     return this.pricing.setOverrides(channel, changes, options, staff.id);
+  }
+
+  @Post('push')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('prices.edit')
+  push(@CurrentUser() staff: CurrentStaff, @Body() body: unknown) {
+    return this.pricing.pushAgain(parseInput(pushInput, body).listingId, staff.id);
   }
 }
 

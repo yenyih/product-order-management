@@ -617,11 +617,14 @@ model OrderSettlement {
   readAt          DateTime? @db.Timestamptz(3)
   /// When the first of the last reads, that all had the same total, was started.
   sameTotalSince  DateTime? @db.Timestamptz(3)
-  /// Null when nothing is left to read, or when we gave up.
+  /// Null when nothing is left to read, or when we gave up. A read moves it a few minutes ahead
+  /// first, so that no other one starts meanwhile.
   nextReadAt      DateTime? @db.Timestamptz(3)
   /// Reads that failed since the last one that worked, and when the first of them was started.
   failedReads     Int       @default(0)
   failingSince    DateTime? @db.Timestamptz(3)
+  /// They have failed for 24 hours, so it is tried once a day. The log has a warning about it.
+  isTriedDaily    Boolean   @default(false)
   /// When the total that buyers got back for this order last changed.
   refundedAt      DateTime? @db.Timestamptz(3)
   createdAt       DateTime  @default(now()) @db.Timestamptz(3)

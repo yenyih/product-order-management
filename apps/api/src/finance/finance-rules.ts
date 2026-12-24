@@ -21,6 +21,10 @@ export interface FinanceOrder {
   items: FinanceItem[];
   refunds: { status: RefundStatus }[];
   facts: Pick<AttentionFact, 'code' | 'facts' | 'acknowledgedAt'>[];
+  /** The marketplace reported a refund that contradicts ours, and no one has acknowledged that. */
+  hasRefundConflict: boolean;
+  /** From before go-live. We don't ask the marketplace about those. */
+  isBeforeGoLive: boolean;
   settlement: FinanceSettlement | null;
 }
 
@@ -138,11 +142,13 @@ export type OpenReason =
   | 'SETTLEMENT_NOT_FINAL'
   | 'SETTLEMENT_STALE'
   | 'SETTLEMENT_GIVEN_UP'
+  | 'SETTLEMENT_NOT_ASKED'
   | 'UNIT_OPEN'
   | 'PURCHASE_OPEN'
   | 'UNKNOWN_ITEM'
   | 'REFUND_OPEN'
   | 'REFUND_NEEDS_UNIT'
+  | 'REFUND_CONFLICT'
   | 'CREDIT_PENDING'
   | 'SPARE_ESIM';
 
@@ -157,6 +163,7 @@ function settlementReasonOf(order: FinanceOrder): OpenReason | null {
   if (channel === 'WEBSITE' || isSettled({ channel, settlement: settlementInputOf(order) })) {
     return null;
   }
+  if (order.isBeforeGoLive) return 'SETTLEMENT_NOT_ASKED';
   if (settlement && !settlement.nextReadAt) return 'SETTLEMENT_GIVEN_UP';
   if (!settlement?.postedBy) return 'SETTLEMENT_NOT_FINAL';
   const isPosted = settlement.readAt !== null && settlement.readAt >= settlement.postedBy;
@@ -184,6 +191,7 @@ export function unresolvedOf(order: FinanceOrder): OpenReason[] {
     }),
     REFUND_OPEN: refunds.some(({ status }) => status === 'REQUESTED' || status === 'APPROVED'),
     REFUND_NEEDS_UNIT: lines.some(({ unitId }) => unitId === null),
+    REFUND_CONFLICT: order.hasRefundConflict,
     CREDIT_PENDING: lines.some(({ creditStatus }) => creditStatus === 'PENDING'),
     SPARE_ESIM: items.some((item) =>
       item.units.some((unit) => hasOpenSpare(order, unit, lineOf(item, unit))),

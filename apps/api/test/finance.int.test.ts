@@ -568,6 +568,15 @@ describe('recomputing', () => {
     expect(await db.orderItemFinance.count()).toBe(51);
   });
 
+  it('starts the settlements that are missing with as many statements', async () => {
+    const one = await sell();
+    const many = await Promise.all(Array.from({ length: 50 }, () => sell()));
+    const single = await countQueries(() => finance().recompute([one.id]));
+    const all = await countQueries(() => finance().recompute(many.map(({ id }) => id)));
+    expect(all.count).toBe(single.count);
+    expect(await db.orderSettlement.count({ where: { nextReadAt: { not: null } } })).toBe(51);
+  });
+
   it('waits for whoever changes the order, and then sees the change', async () => {
     const order = await sell();
     let running: Promise<void> | undefined;
@@ -715,12 +724,23 @@ describe('the order page of staff', () => {
         buyerRefund: { from: 'REFUNDS', isSubtracted: true },
         profit: { from: 'EARNED_MINUS_COST_PLUS_CREDIT' },
       },
-      waitsFor: ['SETTLEMENT_NOT_FINAL', 'UNIT_OPEN', 'CREDIT_PENDING'].map((code) => ({
+      waitsFor: ['SETTLEMENT_STALE', 'UNIT_OPEN', 'CREDIT_PENDING'].map((code) => ({
         code,
         explanation: expect.stringMatching(/\w+\.$/),
       })),
     });
     expect(items[0].finance).toEqual({ ...amounts, state: 'ESTIMATED' });
+  });
+
+  it('says that the marketplace is not asked about an order from before go-live', async () => {
+    const order = await sell({ orderedAt: new Date('2019-12-31') });
+    await calculate(order);
+    expect((await page('FINANCE', order)).finance).toMatchObject({
+      state: 'ESTIMATED',
+      waitsFor: [
+        { code: 'SETTLEMENT_NOT_ASKED', explanation: expect.stringContaining('is not asked') },
+      ],
+    });
   });
 
   it('adds the items up, and names the settlement that they come from', async () => {

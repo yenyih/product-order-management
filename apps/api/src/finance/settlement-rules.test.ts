@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   DAY_MS,
+  firstReadAt,
   isFigureFinal,
   isLastRead,
   nextReadAfter,
@@ -85,6 +86,8 @@ describe('when to read', () => {
     expect(nextReadAfter(order({ refundedAt: day(3), ...cancelled(5) }), day(5))).toEqual(day(19));
     expect(nextReadAfter(order({ refundedAt: day(6), ...cancelled(5) }), day(5))).toEqual(day(20));
     expect(nextReadAfter(order({ refundedAt: day(3) }), day(30))).toEqual(day(31));
+    expect(firstReadAt(order(), day(3))).toEqual(day(3));
+    expect(firstReadAt(order(cancelled(1)), day(3))).toEqual(day(15));
     // The other items go on.
     expect(postedBy(order({ cancelledAt: day(5) }))).toBeNull();
   });

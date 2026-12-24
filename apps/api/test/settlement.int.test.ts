@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { money } from '@esim/domain';
 import { Logger } from '@nestjs/common';
-import { UnrecoverableError } from 'bullmq';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChannelAdapter, Marketplace } from '../src/channels/channel-adapter.js';
 import { ChannelAdapters } from '../src/channels/channels.module.js';
@@ -9,6 +8,7 @@ import { Clock } from '../src/clock.js';
 import type { PrismaService } from '../src/db/prisma.service.js';
 import { FinanceService } from '../src/finance/finance.service.js';
 import { SettlementService } from '../src/finance/settlement.service.js';
+import { OrderActions } from '../src/orders/order-actions.service.js';
 import { OrderIntakeService } from '../src/orders/order-intake.service.js';
 import { RetryLater } from '../src/outbox/handlers.js';
 import { Sweeper } from '../src/outbox/sweeper.js';
@@ -278,7 +278,67 @@ describe('reading what a marketplace pays', () => {
     await worker.runAllJobs();
     expect(await reads()).toBe(0);
     expect(await settlementOf(old)).toMatchObject({ readAt: null, nextReadAt: null });
-    expect(await profitOf(old)).toMatchObject({ open: ['SETTLEMENT_GIVEN_UP'] });
+    expect(await profitOf(old)).toMatchObject({ open: ['SETTLEMENT_NOT_ASKED'] });
+  });
+
+  it('makes one call for events that come close together', async () => {
+    const order = await sell();
+    const reply = gate();
+    const read = onRead().mockImplementation(async () => {
+      await reply.opened;
+      return figure(order, { [order.externalOrderId]: '15.55' });
+    });
+    const settlements = worker.app.get(SettlementService);
+    const first = settlements.readIfDue(order.id);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    shift = 60_000;
+    expect(await settlements.readIfDue(order.id)).toBeNull();
+    // Had the first one been lost, the next would come soon.
+    const { nextReadAt } = await settlementOf(order);
+    expect(nextReadAt!.getTime() - Date.now()).toBeLessThanOrEqual(10 * 60_000);
+    reply.open();
+    await first;
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(await settlementOf(order)).toMatchObject({ isFinal: true, nextReadAt: null });
+  });
+
+  it('starts for a paid order that was stored without it', async () => {
+    const order = await sell();
+    await db.orderSettlement.deleteMany();
+    await worker.runAllJobs();
+    expect(await reads()).toBe(0);
+    expect(await profitOf(order)).toMatchObject({ open: ['SETTLEMENT_NOT_FINAL'] });
+    expect((await settlementOf(order)).nextReadAt!.getTime()).toBeLessThanOrEqual(Date.now());
+    await complete(order);
+    await wait(11 * 60_000);
+    expect(await reads()).toBe(1);
+    expect(await profitOf(order)).toMatchObject({ earned: '15.55', state: 'FINAL' });
+  });
+
+  it('starts 14 days after a refund or cancellation that such an order has had', async () => {
+    const [refunded, cancelled] = [await sell(), await sell()];
+    await payBack(refunded);
+    await cancel(cancelled);
+    await db.orderSettlement.deleteMany();
+    shift = 3 * DAY;
+    await worker.runAllJobs();
+    const settlements = await db.orderSettlement.findMany();
+    expect(settlements).toHaveLength(2);
+    for (const { nextReadAt } of settlements) {
+      expect((nextReadAt!.getTime() - Date.now() - shift) / DAY).toBeCloseTo(11, 2);
+    }
+    expect((await settlementOf(refunded)).refundedAt).toBeTruthy();
+    expect(await profitOf(refunded)).toMatchObject({ open: ['SETTLEMENT_STALE'] });
+  });
+
+  it('does not start for one that is not paid, or from before go-live', async () => {
+    const [unpaid, old] = [await sell(), await sell()];
+    await db.order.update({ where: { id: unpaid.id }, data: { paidAt: null } });
+    await db.order.update({ where: { id: old.id }, data: { orderedAt: new Date('2019-12-31') } });
+    await db.orderSettlement.deleteMany();
+    await worker.runAllJobs();
+    expect(await db.orderSettlement.count()).toBe(0);
+    expect(await profitOf(old)).toMatchObject({ open: ['SETTLEMENT_NOT_ASKED'] });
   });
 
   it('is brought back by the sweep, but not within 10 minutes after an event', async () => {
@@ -307,7 +367,8 @@ describe('reading what a marketplace pays', () => {
     await db.outboxEvent.updateMany({
       data: { publishedAt: new Date(Date.now() - HOUR), createdAt: new Date(Date.now() - HOUR) },
     });
-    await wait(0);
+    // Until then, the read that crashed could still be going on.
+    await wait(6 * 60_000);
     expect(await profitOf(order)).toMatchObject({ earned: '15.55', state: 'FINAL' });
   });
 
@@ -323,7 +384,8 @@ describe('reading what a marketplace pays', () => {
     const settlements = worker.app.get(SettlementService);
     const older = settlements.readIfDue(order.id);
     await vi.waitFor(() => expect(adapterOf('SHOPEE').fetchSettlement).toHaveBeenCalledTimes(1));
-    shift = 1000;
+    // The first one takes so long that another may start.
+    shift = 6 * 60_000;
     await settlements.readIfDue(order.id);
     slow.open();
     await older;
@@ -495,6 +557,27 @@ describe('a refund', () => {
     await payBack(order, '0.00');
     await worker.runAllJobs();
     expect(await reads()).toBe(1);
+    expect(await profitOf(order)).toMatchObject({ earned: '15.55', state: 'FINAL' });
+  });
+});
+
+describe('a refund report that does not fit the order', () => {
+  it('keeps the order open until staff have acknowledged it', async () => {
+    const order = await completed();
+    const now = await worker.app.get(Clock).now(db);
+    const report = {
+      externalRefundId: 'R-UNKNOWN',
+      externalOrderId: order.externalOrderId,
+      status: 'REFUNDED' as const,
+      lines: [{ externalLineId: 'unknown', quantity: 1, amountMyr: money('17.28') }],
+    };
+    await worker.app.get(RefundService).applyMarketplace('SHOPEE', report, now);
+    await worker.runAllJobs();
+    expect(await profitOf(order)).toMatchObject({ state: 'ESTIMATED', open: ['REFUND_CONFLICT'] });
+    const facts = await db.attentionFact.findMany({ where: { orderId: order.id } });
+    const seen = [{ code: 'REFUND_CONFLICT' as const, factIds: facts.map(({ id }) => id) }];
+    await testApp.app.get(OrderActions).acknowledge(order.id, seen, staffId);
+    await worker.runAllJobs();
     expect(await profitOf(order)).toMatchObject({ earned: '15.55', state: 'FINAL' });
   });
 });
@@ -682,19 +765,29 @@ describe('a read that fails', () => {
     });
   });
 
-  it('goes on once a day after 24 hours', async () => {
+  it('goes on once a day after 24 hours, with one warning and no failed job', async () => {
     const order = await sell();
-    await mocks.scenario('shopee.finance', 'fail', 3);
-    const read = async () => (await worker.app.get(SettlementService).readIfDue(order.id))?.failure;
-    expect(await read()).toBeInstanceOf(RetryLater);
-    shift = DAY;
-    expect(await read()).toBeInstanceOf(UnrecoverableError);
-    shift += 23 * HOUR;
-    expect(await read()).toBeUndefined();
+    await mocks.scenario('shopee.finance', 'fail', 4);
+    const about = (text: string) =>
+      warn.mock.calls.filter(([message]: unknown[]) => String(message).includes(text)).length;
+    await worker.runAllJobs();
+    expect(await reads()).toBe(1);
+    expect(about('once a day')).toBe(0);
+    await wait(DAY);
     expect(await reads()).toBe(2);
-    shift += 2 * HOUR;
-    expect(await read()).toBeInstanceOf(UnrecoverableError);
-    expect(await reads()).toBe(3);
+    expect(about('once a day')).toBe(1);
+    await wait(23 * HOUR);
+    expect(await reads()).toBe(2);
+    await wait(HOUR);
+    await wait(DAY);
+    expect(await reads()).toBe(4);
+    expect(await settlementOf(order)).toMatchObject({ failedReads: 4, readAt: null });
+    expect(about('once a day')).toBe(1);
+    expect(about('has to wait')).toBe(1);
+    const failed = await worker.failedJobs();
+    expect(failed.filter(({ entityId }) => entityId === order.id)).toEqual([]);
+    await wait(DAY);
+    expect(await settlementOf(order)).toMatchObject({ failedReads: 0, readAt: expect.any(Date) });
   });
 
   it('does not undo a newer one that worked', async () => {
@@ -707,7 +800,7 @@ describe('a read that fails', () => {
     const settlements = worker.app.get(SettlementService);
     const older = settlements.readIfDue(order.id);
     await vi.waitFor(() => expect(adapterOf('SHOPEE').fetchSettlement).toHaveBeenCalledTimes(1));
-    shift = 1000;
+    shift = 6 * 60_000;
     await complete(order);
     await settlements.readIfDue(order.id);
     slow.open();

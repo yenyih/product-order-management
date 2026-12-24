@@ -45,7 +45,7 @@ export interface SettlementRead {
 }
 
 const after = (date: Date, ms: number) => new Date(date.getTime() + ms);
-const latest = (...dates: (Date | null)[]): Date | null =>
+export const latest = (...dates: (Date | null)[]): Date | null =>
   dates.reduce((last, date) => (last === null || (date !== null && date > last) ? date : last), null);
 
 export function settledOrderOf(
@@ -99,6 +99,9 @@ export function isLastRead({ orderedAt, refundedAt, cancelledAt }: SettledOrder,
   )!;
   return startedAt >= end;
 }
+
+/** When to read an order for the first time that has been paid for a while. */
+export const firstReadAt = (order: SettledOrder, now: Date): Date => latest(now, postedBy(order))!;
 
 /** When to read again after a read without a final figure. Not while that couldn't be final. */
 export const nextReadAfter = (order: SettledOrder, startedAt: Date, delayMs = READ_EVERY_MS): Date =>

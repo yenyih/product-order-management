@@ -2,7 +2,7 @@ import { Injectable, Module, type OnModuleInit } from '@nestjs/common';
 import { Clock, ClockModule } from '../clock.js';
 import { PrismaService } from '../db/prisma.service.js';
 import { Prisma } from '../generated/prisma/client.js';
-import { OutboxHandlers, RetryLater } from '../outbox/handlers.js';
+import { OutboxHandlers } from '../outbox/handlers.js';
 import { hasNewerEvent } from '../outbox/newer-event.js';
 import { OutboxModule } from '../outbox/outbox.module.js';
 import { Sweeper } from '../outbox/sweeper.js';
@@ -44,12 +44,7 @@ export class FinanceHandler implements OnModuleInit {
     if (!read) await this.finance.recompute([orderId]);
     const failure = read?.failure;
     if (!failure) return;
-    if (
-      failure instanceof RetryLater &&
-      (await hasNewerEvent(this.db, 'finance.stale', orderId, eventId))
-    ) {
-      return;
-    }
+    if (await hasNewerEvent(this.db, 'finance.stale', orderId, eventId)) return;
     throw failure;
   }
 }

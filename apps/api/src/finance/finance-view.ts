@@ -23,11 +23,16 @@ const EXPLANATIONS: Record<OpenReason, string> = {
     'that in its figure. It is asked after that.',
   SETTLEMENT_GIVEN_UP:
     'The marketplace gave no final figure, and is not asked any more. The profit stays an estimate.',
+  SETTLEMENT_NOT_ASKED:
+    'The order was placed before go-live, so the marketplace is not asked what it pays. The profit ' +
+    'stays an estimate.',
   UNIT_OPEN: 'An eSIM is not delivered, refunded or cancelled yet.',
   PURCHASE_OPEN: 'The outcome of a purchase from the provider is not known yet.',
   UNKNOWN_ITEM: 'We do not know the product of an item, so its cost is missing here.',
   REFUND_OPEN: 'A refund is not decided, or the buyer has not been paid yet.',
   REFUND_NEEDS_UNIT: 'No one has confirmed yet which eSIM a refund is about.',
+  REFUND_CONFLICT:
+    'The marketplace reported a refund that does not fit the order, and no one has acknowledged it.',
   CREDIT_PENDING: 'The credit of the provider for a refunded eSIM is not recorded yet.',
   SPARE_ESIM: 'A spare eSIM has no credit recorded, and no one has acknowledged it.',
 };

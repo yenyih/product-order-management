@@ -1,6 +1,5 @@
 import { money, toText } from '@esim/domain';
 import { Injectable, Logger, Module } from '@nestjs/common';
-import { UnrecoverableError } from 'bullmq';
 import type { SettlementInput } from '../channels/channel-adapter.js';
 import { ChannelAdapters, ChannelsModule } from '../channels/channels.module.js';
 import { reasonOf, tryLater } from '../channels/try-later.js';
@@ -20,6 +19,9 @@ import {
   type SettledOrder,
 } from './settlement-rules.js';
 
+/** After this a read that was started counts as lost, and another one may start. */
+const CLAIM_MS = 5 * 60_000;
+
 /** A settlement with what its order says about it. */
 interface StoredSettlement {
   settlement: OrderSettlement;
@@ -30,7 +32,8 @@ interface StoredSettlement {
 
 /** Of a read that was saved. */
 export interface ReadResult {
-  failure: RetryLater | UnrecoverableError | null;
+  /** Null too if it failed, but nothing is left for the job to wait for. */
+  failure: RetryLater | null;
 }
 
 /** Keeps what the marketplaces pay us for each order. */
@@ -55,12 +58,12 @@ export class SettlementService {
   async readIfDue(orderId: string): Promise<ReadResult | null> {
     // Before the call: what happens during it may be missing in the answer.
     const startedAt = await this.clock.now(this.db);
-    const due = await this.db.orderSettlement.findFirst({
-      where: { orderId, nextReadAt: { lte: startedAt } },
-      select: { order: { select: { channel: true, externalOrderId: true, orderedAt: true } } },
+    if (!(await this.claim(orderId, startedAt))) return null;
+    const { channel, externalOrderId, orderedAt } = await this.db.order.findUniqueOrThrow({
+      where: { id: orderId },
+      select: { channel: true, externalOrderId: true, orderedAt: true },
     });
-    if (!due || due.order.channel === 'WEBSITE') return null;
-    const { channel, externalOrderId, orderedAt } = due.order;
+    if (channel === 'WEBSITE') return null;
     if (orderedAt < this.goLiveAt) {
       await this.db.orderSettlement.update({ where: { orderId }, data: { nextReadAt: null } });
       return null;
@@ -71,6 +74,15 @@ export class SettlementService {
     } catch (error) {
       return this.saveFailure(orderId, startedAt, error);
     }
+  }
+
+  /** False if no read is due. Of any number of jobs at once, only one gets true. */
+  private async claim(orderId: string, now: Date): Promise<boolean> {
+    const { count } = await this.db.orderSettlement.updateMany({
+      where: { orderId, nextReadAt: { lte: now } },
+      data: { nextReadAt: new Date(now.getTime() + CLAIM_MS) },
+    });
+    return count === 1;
   }
 
   private async save(
@@ -105,6 +117,7 @@ export class SettlementService {
           nextReadAt: isFinal || hasGivenUp ? null : nextReadAfter(order, startedAt),
           failedReads: 0,
           failingSince: null,
+          isTriedDaily: false,
         },
       });
       await this.finance.recompute([orderId]);
@@ -133,27 +146,32 @@ export class SettlementService {
       if (hasNewerRead(settlement, startedAt)) return null;
       const failingSince = settlement.failingSince ?? startedAt;
       const failure = tryLater(error, startedAt.getTime() - failingSince.getTime());
-      const isWaiting = failure instanceof RetryLater;
-      const hasGivenUp = !isWaiting && isLastRead(order, startedAt);
+      const retry = failure instanceof RetryLater ? failure : null;
+      const hasGivenUp = !retry && isLastRead(order, startedAt);
       // Not due before that, so that other changes to the order don't ask again meanwhile.
-      const delayMs = isWaiting ? failure.delayMs : undefined;
-      const nextReadAt = nextReadAfter(order, startedAt, delayMs);
+      const nextReadAt = nextReadAfter(order, startedAt, retry?.delayMs);
       await tx.orderSettlement.update({
         where: { orderId },
         data: {
           failedReads: { increment: 1 },
           failingSince,
+          isTriedDaily: !retry,
           nextReadAt: hasGivenUp ? null : nextReadAt,
         },
       });
       await this.finance.recompute([orderId]);
       // After a refund or cancellation during the read, there is nothing that the job could wait for.
-      const isPutOff = isWaiting && nextReadAt.getTime() > startedAt.getTime() + failure.delayMs;
-      return { failure: isPutOff ? null : failure, hasGivenUp };
+      const isPutOff = retry && nextReadAt.getTime() > startedAt.getTime() + retry.delayMs;
+      const isNewlyDaily = !retry && !settlement.isTriedDaily;
+      return { failure: isPutOff ? null : retry, retry, hasGivenUp, isNewlyDaily };
     });
     if (!saved) return null;
+    const what = `The settlement of order ${orderId}`;
     if (saved.hasGivenUp) this.warnGivenUp(orderId, reason);
-    else this.logger.warn(`The settlement of order ${orderId} has to wait: ${reason}`);
+    else if (saved.retry) this.logger.warn(`${what} has to wait: ${reason}`);
+    else if (saved.isNewlyDaily) {
+      this.logger.warn(`${what} could not be read for 24 hours, and is tried once a day now: ${reason}`);
+    }
     return { failure: saved.failure };
   }
 

@@ -1,9 +1,13 @@
 import { computeOrderFinance, type Decimal, type DecimalLike, isSettled, money, toText } from '@esim/domain';
 import { Injectable, Module } from '@nestjs/common';
 import { Clock, ClockModule } from '../clock.js';
+import { marketplaceGoLiveAt } from '../config.js';
 import { lockOrders } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
+import type { Prisma, Refund } from '../generated/prisma/client.js';
+import { reasonsOf } from '../orders/order-status.js';
+import { isPaid } from '../refunds/refund-rules.js';
 import {
   type FinanceOrder,
   financeInputOf,
@@ -11,16 +15,19 @@ import {
   settlementInputOf,
   unresolvedOf,
 } from './finance-rules.js';
-import { postedBy, settledOrderOf } from './settlement-rules.js';
+import { firstReadAt, latest, postedBy, settledOrderOf } from './settlement-rules.js';
 
 const amountOf = (value: DecimalLike | null): Decimal | null => value && money(value);
 
 /** An order with what the calculation takes from the settings. */
 type PricedOrder = FinanceOrder & { usdMyrRate: Decimal; feePct: Decimal };
+type NewSettlement = Prisma.OrderSettlementCreateManyInput;
 
 /** Calculates what each item of an order earns us, and saves it for the reports. */
 @Injectable()
 export class FinanceService {
+  private readonly goLiveAt = marketplaceGoLiveAt();
+
   constructor(
     private readonly db: PrismaService,
     private readonly clock: Clock,
@@ -30,19 +37,21 @@ export class FinanceService {
    * Works out the profit again from what is stored now, in a fixed number of statements. An order
    * that isn't paid has none. Whatever changes an order's money locks it first, and so does this: of
    * two runs, the later one sees all that the earlier one saw. Inside another transaction, it is
-   * saved with that or not at all.
+   * saved with that or not at all. A paid order whose settlement no one has started gets one.
    */
   recompute(orderIds: string[]): Promise<void> {
     return this.db.runInTransaction(async (tx) => {
       await lockOrders(tx, orderIds);
       await markHandled(tx, orderIds);
-      const orders = await readOrders(tx, orderIds);
+      const now = await this.clock.now(tx);
+      const { orders, missing } = await readOrders(tx, orderIds, this.goLiveAt, now);
+      if (missing.length > 0) await tx.orderSettlement.createMany({ data: missing });
       const rows = orders.flatMap(financeRowsOf);
       const itemIds = rows.map(({ orderItemId }) => orderItemId);
       await tx.orderItemFinance.deleteMany({
         where: { orderId: { in: orderIds }, orderItemId: { notIn: itemIds } },
       });
-      if (rows.length > 0) await saveRows(tx, rows, await this.clock.now(tx));
+      if (rows.length > 0) await saveRows(tx, rows, now);
     });
   }
 }
@@ -60,13 +69,28 @@ async function markHandled(tx: Tx, orderIds: string[]): Promise<void> {
       ORDER BY id FOR UPDATE SKIP LOCKED)`;
 }
 
-/** Reads the paid ones of these orders, one statement after another. */
-async function readOrders(tx: Tx, orderIds: string[]): Promise<PricedOrder[]> {
+/**
+ * Reads the paid ones of these orders, one statement after another. `missing` are the settlements
+ * that they should have and don't. The orders come with those already.
+ */
+async function readOrders(
+  tx: Tx,
+  orderIds: string[],
+  goLiveAt: Date,
+  now: Date,
+): Promise<{ orders: PricedOrder[]; missing: NewSettlement[] }> {
   const orders = await tx.order.findMany({
     where: { id: { in: orderIds }, paidAt: { not: null } },
-    select: { id: true, channel: true, usdMyrRate: true, orderedAt: true, cancelledAt: true },
+    select: {
+      id: true,
+      channel: true,
+      usdMyrRate: true,
+      orderedAt: true,
+      cancelledAt: true,
+      attentionReason: true,
+    },
   });
-  if (orders.length === 0) return [];
+  if (orders.length === 0) return { orders: [], missing: [] };
   const orderId = { in: orders.map(({ id }) => id) };
   const fees = await tx.channelConfig.findMany({
     select: { channel: true, estimatedFeePct: true },
@@ -103,7 +127,7 @@ async function readOrders(tx: Tx, orderIds: string[]): Promise<PricedOrder[]> {
   });
   const refunds = await tx.refund.findMany({
     where: { orderId },
-    select: { id: true, orderId: true, status: true },
+    select: { id: true, orderId: true, status: true, buyerRefundedAt: true, reportedAt: true },
   });
   const lines = await tx.refundLine.findMany({
     where: { refundId: { in: refunds.map(({ id }) => id) }, active: true },
@@ -140,11 +164,28 @@ async function readOrders(tx: Tx, orderIds: string[]): Promise<PricedOrder[]> {
   const factsOf = groupBy(facts, (fact) => fact.orderId);
   const entriesOf = groupBy(entries, (entry) => entry.orderId);
   const settlementOf = new Map(settlements.map((each) => [each.orderId, each]));
-  return orders.map((order) => {
-    const { id, channel, usdMyrRate, cancelledAt } = order;
+  const missing: NewSettlement[] = [];
+  const priced = orders.map((order) => {
+    const { id, channel, usdMyrRate, orderedAt, cancelledAt } = order;
     const feePct = feeOf.get(channel);
     if (!feePct) throw new Error(`No settings for the channel ${channel}`);
-    const settlement = settlementOf.get(id);
+    const isBeforeGoLive = channel !== 'WEBSITE' && orderedAt < goLiveAt;
+    const stored = settlementOf.get(id);
+    const refundedAt = stored
+      ? stored.refundedAt
+      : lastPaidBack(refundsOf(id), itemsOf(id).flatMap((item) => linesOf(item.id)));
+    const about = settledOrderOf({ ...order, items: itemsOf(id) }, refundedAt);
+    let settlement = stored ?? null;
+    if (!stored && channel !== 'WEBSITE' && !isBeforeGoLive) {
+      settlement = {
+        orderId: id,
+        readAt: null,
+        nextReadAt: firstReadAt(about, now),
+        isFinal: false,
+        refundedAt,
+      };
+      missing.push(settlement);
+    }
     return {
       id,
       channel,
@@ -175,20 +216,33 @@ async function readOrders(tx: Tx, orderIds: string[]): Promise<PricedOrder[]> {
       })),
       refunds: refundsOf(id),
       facts: factsOf(id),
-      settlement: settlement
-        ? {
-            ...settlement,
-            postedBy: postedBy(
-              settledOrderOf({ ...order, items: itemsOf(id) }, settlement.refundedAt),
-            ),
-            entries: entriesOf(id).map((entry) => ({
-              orderItemId: entry.orderItemId,
-              amountMyr: money(entry.amountMyr),
-            })),
-          }
-        : null,
+      hasRefundConflict: reasonsOf(order.attentionReason).includes('REFUND_CONFLICT'),
+      isBeforeGoLive,
+      settlement: settlement && {
+        ...settlement,
+        postedBy: postedBy(about),
+        entries: entriesOf(id).map((entry) => ({
+          orderItemId: entry.orderItemId,
+          amountMyr: money(entry.amountMyr),
+        })),
+      },
     };
   });
+  return { orders: priced, missing };
+}
+
+/**
+ * When the buyer was last paid back, for a settlement that didn't note it. The last report of the
+ * marketplace is the latest that the amount can have changed.
+ */
+function lastPaidBack(
+  refunds: Pick<Refund, 'id' | 'status' | 'buyerRefundedAt' | 'reportedAt'>[],
+  lines: { refundId: string; buyerRefundMyr: DecimalLike | null }[],
+): Date | null {
+  const hasAmount = (id: string) =>
+    lines.some((line) => line.refundId === id && !money(line.buyerRefundMyr ?? '0').isZero());
+  const paid = refunds.filter(({ id, status }) => isPaid(status) && hasAmount(id));
+  return latest(...paid.flatMap((refund) => [refund.buyerRefundedAt, refund.reportedAt]));
 }
 
 function groupBy<T>(rows: T[], keyOf: (row: T) => string): (key: string) => T[] {

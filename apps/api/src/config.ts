@@ -112,12 +112,18 @@ const LOCAL_PASSWORDS: Record<Role, string> = {
   FINANCE: 'local-only-finance',
 };
 
-/** The first password of each role's user. Only the seed needs them. */
+/**
+ * The first password of each role's user. Only the seed needs them. Everyone can read the local
+ * ones, so they are taken only with SEED_LOCAL_USERS=true, and never in production.
+ */
 export function seedPasswords(): Record<Role, string> {
+  const isLocal = process.env.SEED_LOCAL_USERS === 'true' && process.env.NODE_ENV !== 'production';
   const read = (role: Role) => {
     const name = `SEED_${role}_PASSWORD`;
-    const isProduction = process.env.NODE_ENV === 'production';
-    const value = isProduction ? required(name) : process.env[name] || LOCAL_PASSWORDS[role];
+    const value = isLocal ? process.env[name] || LOCAL_PASSWORDS[role] : required(name);
+    if (!isLocal && value === LOCAL_PASSWORDS[role]) {
+      throw new Error(`Invalid ${name}: the documented password is for local use only`);
+    }
     if (!newPassword.safeParse(value).success) {
       throw new Error(`Invalid ${name}: use at least ${MIN_PASSWORD_LENGTH} characters`);
     }

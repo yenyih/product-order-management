@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { Controller, Get, type INestApplication, Post } from '@nestjs/common';
+import { Controller, Get, type INestApplication, Logger, Post } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -8,7 +8,8 @@ import { AppModule } from '../src/app.module.js';
 import { AuditService } from '../src/audit/audit.service.js';
 import { hashPassword } from '../src/auth/passwords.js';
 import { can, type Permission } from '../src/auth/permissions.js';
-import { RequirePermission } from '../src/auth/session.guard.js';
+import { AllowAnyone, RequirePermission } from '../src/auth/session.guard.js';
+import { UsersService } from '../src/auth/users.service.js';
 import type { PrismaService } from '../src/db/prisma.service.js';
 import type { Role } from '../src/generated/prisma/client.js';
 import { Cleanup } from '../src/outbox/cleanup.js';
@@ -132,6 +133,92 @@ describe('the startup check', () => {
   });
 });
 
+describe('a request under /admin', () => {
+  @Controller()
+  class Open {
+    @Get(':area/things')
+    things() {
+      return 'open';
+    }
+
+    @Get(':area')
+    index() {
+      return 'open';
+    }
+
+    @Get('files/*path')
+    files() {
+      return 'open';
+    }
+
+    @Post(':area/anyone')
+    @AllowAnyone()
+    anyone() {
+      return 'open';
+    }
+
+    @Get(':area/allowed')
+    @RequirePermission('orders.view')
+    allowed() {
+      return 'open';
+    }
+  }
+  let other: INestApplication;
+
+  beforeAll(async () => {
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+      controllers: [Open],
+    }).compile();
+    other = module.createNestApplication({ logger: false });
+    await other.init();
+  });
+  afterAll(() => other?.close());
+
+  it.each([
+    '/admin/things',
+    '/ADMIN/things',
+    '/admin/things/',
+    '/%61dmin/things',
+    '/%41dmi%6E/things/?a=1',
+    '/admin',
+    '/Admin/',
+    '/admin%2Fusers',
+    '/admin%2fusers/things',
+  ])('is refused when its route has no permission: GET %s', async (path) => {
+    const { headers } = await signIn(other, db);
+    const response = await request(other.getHttpServer()).get(path).set(headers);
+    expect([response.status, response.body.code]).toEqual([403, 'FORBIDDEN']);
+  });
+
+  it('is refused when its route is open to anyone', async () => {
+    const send = (path: string) =>
+      request(other.getHttpServer()).post(path).set('Origin', process.env.WEB_ORIGIN!);
+    expect((await send('/admin/anyone')).status).toBe(403);
+    expect((await send('/public/anyone')).status).toBe(201);
+  });
+
+  it('goes on with a permission, and paths elsewhere are left alone', async () => {
+    const get = (path: string, headers = {}) =>
+      request(other.getHttpServer()).get(path).set(headers);
+    const { headers } = await signIn(other, db, 'FINANCE');
+    expect((await get('/admin/allowed', headers)).status).toBe(200);
+    expect((await get('/administration/things')).status).toBe(200);
+    expect((await get('/files/admin/things')).status).toBe(200);
+  });
+
+  it.each(['/admin/auth/login', '/Admin/Auth/LOGIN/'])('may be a login at %s', async (path) => {
+    const user = await createUser(db, 'ADMIN', passwordHash);
+    expect((await post(path, { email: user.email, password: PASSWORD })).status).toBe(200);
+  });
+
+  it('may ask who is signed in, also with HEAD', async () => {
+    const { headers } = await signIn(app, db);
+    const head = await request(app.getHttpServer()).head('/admin/auth/me').set(headers);
+    expect(head.status).toBe(200);
+  });
+});
+
 describe('login', () => {
   it('opens a session of 12 hours, and stores only the hash of its token', async () => {
     const user = await createUser(db, 'FINANCE', passwordHash);
@@ -160,10 +247,54 @@ describe('login', () => {
     expect(await db.session.count()).toBe(2);
   });
 
-  it('sends the cookie over HTTPS only in production', async () => {
+  it('ties the cookie to HTTPS and this host in production', async () => {
     vi.stubEnv('NODE_ENV', 'production');
     const user = await createUser(db, 'ADMIN', passwordHash);
-    expect(cookieOf(await login(user.email, PASSWORD))).toMatch(/; Secure(;|$)/);
+    const response = await login(user.email, PASSWORD);
+    expect(cookieOf(response)).toMatch(
+      /^__Host-session=[\w-]{43}; Max-Age=43200; Path=\/; HttpOnly; SameSite=Lax; Secure$/,
+    );
+    const token = tokenOf(response);
+    const meWith = (name: string) =>
+      request(app.getHttpServer()).get('/admin/auth/me').set('Cookie', `${name}=${token}`);
+    expect((await meWith('__Host-session')).status).toBe(200);
+    // Another subdomain, or plain HTTP, could have set this one.
+    expect((await meWith('session')).status).toBe(401);
+    const logout = await post('/admin/auth/logout', {}, { Cookie: `__Host-session=${token}` });
+    expect(cookieOf(logout)).toMatch(/^__Host-session=; Max-Age=0; Path=\/;.*; Secure$/);
+    expect(await db.session.count()).toBe(0);
+  });
+
+  it('logs one warning when it fails, without the email or the password', async () => {
+    const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
+    try {
+      await login('typed-in@example.com', WRONG, '10.6.6.6');
+      expect(warn.mock.calls).toEqual([[{ code: 'WRONG_LOGIN', address: '10.6.6.6' }, 'Login failed']]);
+      warn.mockClear();
+      const user = await createUser(db, 'ADMIN', passwordHash);
+      await login(user.email, PASSWORD);
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('answers 503 while too many passwords are being checked, and counts no failure', async () => {
+    let isOver = false;
+    const keepBusy = async (): Promise<void> => {
+      await hashPassword(PASSWORD);
+      if (!isOver) await keepBusy();
+    };
+    const user = await createUser(db, 'ADMIN', passwordHash);
+    const busy = Array.from({ length: 20 }, () => keepBusy());
+    const response = await login(user.email, PASSWORD);
+    isOver = true;
+    await Promise.all(busy);
+    expect(response.status).toBe(503);
+    expect(response.body.code).toBe('BUSY');
+    expect(response.headers['retry-after']).toBe('1');
+    expect(await db.loginFailure.count()).toBe(0);
+    expect((await login(user.email, PASSWORD)).status).toBe(200);
   });
 
   it('gives an unknown email, a wrong password and a disabled account the same answer', async () => {
@@ -207,36 +338,76 @@ describe('login', () => {
 describe('the login limit', () => {
   const failTimes = (count: number, attempt: (index: number) => Promise<request.Response>) =>
     Promise.all(Array.from({ length: count }, (_, index) => attempt(index)));
+  const hashOf = (email: string) => createHash('sha256').update(email).digest('hex');
+  /** Failures from before, without the time it takes to make them. */
+  const addFailures = (count: number, of: (index: number) => { emailHash: string; ip: string }) =>
+    db.loginFailure.createMany({ data: Array.from({ length: count }, (_, index) => of(index)) });
 
-  it('refuses an email after ten failures, also with the right password', async () => {
+  it('refuses an email from one address after ten failures, also with the right password', async () => {
     const user = await createUser(db, 'ADMIN', passwordHash);
-    const replies = await failTimes(10, () => login(user.email, WRONG));
+    const ip = newIp();
+    const replies = await failTimes(10, () => login(user.email, WRONG, ip));
     expect(replies.map(({ status }) => status)).toEqual(Array(10).fill(401));
-    const refused = await login(user.email.toUpperCase(), PASSWORD);
+    const refused = await login(user.email.toUpperCase(), PASSWORD, ip);
     expect(refused.status).toBe(429);
     expect(refused.body.code).toBe('TOO_MANY_ATTEMPTS');
 
     await db.$executeRaw`UPDATE "LoginFailure" SET "createdAt" = now() - interval '15 minutes'`;
+    expect((await login(user.email, PASSWORD, ip)).status).toBe(200);
+  });
+
+  it('lets no one lock out an admin who logs in from another address', async () => {
+    const user = await createUser(db, 'ADMIN', passwordHash);
+    await addFailures(49, (index) => ({ emailHash: hashOf(`other-${index}`), ip: '10.9.9.8' }));
+    const replies = await failTimes(3, () => login(user.email, WRONG, '10.9.9.8'));
+    expect(replies.map(({ status }) => status).sort()).toEqual([401, 429, 429]);
+    expect((await login(user.email, PASSWORD)).status).toBe(200);
+
+    await addFailures(50, () => ({ emailHash: hashOf(user.email), ip: '10.9.9.7' }));
+    expect((await login(user.email, PASSWORD, '10.9.9.7')).status).toBe(429);
     expect((await login(user.email, PASSWORD)).status).toBe(200);
   });
 
-  it('refuses an address after ten failures, whichever emails it tried', async () => {
+  it('refuses an email after a hundred failures from anywhere, until its password is reset', async () => {
+    const admin = await signIn(app, db);
+    const user = await createUser(db, 'OPERATIONS', passwordHash);
+    await addFailures(99, () => ({ emailHash: hashOf(user.email), ip: newIp() }));
+    expect((await login(user.email, WRONG)).status).toBe(401);
+    expect((await login(user.email, PASSWORD)).status).toBe(429);
+
+    const path = `/admin/users/${user.id}/reset-password`;
+    expect((await admin.post(path, { password: PASSWORD })).status).toBe(200);
+    expect((await login(user.email, PASSWORD)).status).toBe(200);
+    // They still count for the addresses.
+    expect(await db.loginFailure.count()).toBe(100);
+  });
+
+  it('refuses an address after fifty failures, whichever emails it tried', async () => {
     const user = await createUser(db, 'ADMIN', passwordHash);
-    await failTimes(10, (index) => login(`nobody-${index}@example.com`, WRONG, '10.9.9.9'));
+    await addFailures(49, (index) => ({ emailHash: hashOf(`nobody-${index}`), ip: '10.9.9.9' }));
+    expect((await login('nobody@example.com', WRONG, '10.9.9.9')).status).toBe(401);
     expect((await login(user.email, PASSWORD, '10.9.9.9')).status).toBe(429);
     expect((await login(user.email, PASSWORD)).status).toBe(200);
   });
 
+  it('takes the IPv6 addresses of one /64 for one', async () => {
+    const user = await createUser(db, 'ADMIN', passwordHash);
+    await failTimes(10, (index) => login(user.email, WRONG, `2001:DB8:0:7::${index + 1}`));
+    expect((await login(user.email, PASSWORD, '2001:db8:0:7:ffff::1')).status).toBe(429);
+    expect((await login(user.email, PASSWORD, '2001:db8:0:8::1')).status).toBe(200);
+  });
+
   it('lets no more than ten through at once', async () => {
     const user = await createUser(db, 'ADMIN', passwordHash);
-    const replies = await failTimes(15, () => login(user.email, WRONG));
+    const ip = newIp();
+    const replies = await failTimes(15, () => login(user.email, WRONG, ip));
     expect(replies.filter(({ status }) => status === 401)).toHaveLength(10);
     expect(replies.filter(({ status }) => status === 429)).toHaveLength(5);
   });
 
   it('starts again for an email that got in, but not for the address', async () => {
     const user = await createUser(db, 'ADMIN', passwordHash);
-    await failTimes(9, () => login(user.email, WRONG, '10.8.8.8'));
+    await addFailures(49, () => ({ emailHash: hashOf(user.email), ip: '10.8.8.8' }));
     expect((await login(user.email, PASSWORD)).status).toBe(200);
     expect((await login(user.email, WRONG, '10.8.8.8')).status).toBe(401);
     expect((await login(user.email, WRONG, '10.8.8.8')).status).toBe(429);
@@ -438,6 +609,55 @@ describe('users', () => {
     expect(await audits()).toHaveLength(1);
   });
 
+  it('can be enabled again, once, and then log in', async () => {
+    const admin = await signIn(app, db);
+    const other = await createUser(db, 'FINANCE', passwordHash);
+    await admin.post(`/admin/users/${other.id}/disable`);
+    expect((await login(other.email, PASSWORD)).status).toBe(401);
+    const enable = () => admin.post(`/admin/users/${other.id}/enable`);
+    expect((await enable()).body).toMatchObject({ id: other.id, active: true });
+    expect((await enable()).status).toBe(200);
+    expect((await login(other.email, PASSWORD)).status).toBe(200);
+    expect(await audits()).toMatchObject([
+      { action: 'user.disable' },
+      {
+        actorId: admin.user.id,
+        action: 'user.enable',
+        entityId: other.id,
+        before: { active: false },
+        after: { active: true },
+      },
+    ]);
+    const operations = await signIn(app, db, 'OPERATIONS');
+    expect((await operations.post(`/admin/users/${other.id}/enable`)).status).toBe(403);
+  });
+
+  it.each([
+    ['disabled', { active: false }],
+    ['no admin any more', { role: 'FINANCE' }],
+  ] as const)('are not changed by someone who is %s by then', async (_, change) => {
+    const actor = await createUser(db);
+    await createUser(db);
+    const other = await createUser(db, 'FINANCE');
+    await db.user.update({ where: { id: actor.id }, data: change });
+    // As when the guard let the request in just before.
+    const staff = { id: actor.id, sessionId: UNKNOWN_ID };
+    const users = app.get(UsersService);
+    const input = { email: 'late@example.com', name: 'Late', role: 'ADMIN' as const, password: PASSWORD };
+    const results = await Promise.allSettled([
+      users.changeRole(staff, other.id, 'ADMIN'),
+      users.disable(staff, other.id),
+      users.resetPassword(staff, other.id, PASSWORD),
+      users.create(staff, input),
+    ]);
+    expect(results).toMatchObject(
+      Array(4).fill({ status: 'rejected', reason: { status: 403, body: { code: 'FORBIDDEN' } } }),
+    );
+    expect(await db.user.findUniqueOrThrow({ where: { id: other.id } })).toEqual(other);
+    expect(await db.user.count()).toBe(3);
+    expect(await audits()).toEqual([]);
+  });
+
   it('always include an active admin', async () => {
     const admin = await signIn(app, db);
     const disabled = await createUser(db);
@@ -560,7 +780,8 @@ describe('the seed', () => {
   );
   const run = () => seed(db, catalogue);
 
-  it('adds one user per role, with the documented passwords, only while there is none', async () => {
+  it('adds one user per role, only while there is none, with the documented passwords if told to', async () => {
+    vi.stubEnv('SEED_LOCAL_USERS', 'true');
     await run();
     await run();
     const users = await db.user.findMany({ orderBy: { role: 'asc' } });
@@ -574,6 +795,7 @@ describe('the seed', () => {
 
   it('takes the passwords from the environment', async () => {
     vi.stubEnv('NODE_ENV', 'production');
+    vi.stubEnv('SEED_LOCAL_USERS', undefined);
     vi.stubEnv('SEED_ADMIN_PASSWORD', 'a password for admins');
     vi.stubEnv('SEED_OPERATIONS_PASSWORD', 'a password for operations');
     vi.stubEnv('SEED_FINANCE_PASSWORD', 'a password for finance');
@@ -581,15 +803,29 @@ describe('the seed', () => {
     expect((await login('finance@example.com', 'a password for finance')).status).toBe(200);
   });
 
-  it('refuses in production without them, or with a short one', async () => {
-    vi.stubEnv('NODE_ENV', 'production');
+  it.each([
+    ['production', 'true'],
+    ['test', undefined],
+    ['test', '1'],
+  ])('needs them with NODE_ENV=%s and SEED_LOCAL_USERS=%s', async (nodeEnv, local) => {
+    vi.stubEnv('NODE_ENV', nodeEnv);
+    vi.stubEnv('SEED_LOCAL_USERS', local);
     await expect(run()).rejects.toThrow('SEED_ADMIN_PASSWORD');
-    vi.stubEnv('NODE_ENV', 'test');
+    // The documented ones are no better when they are given by hand.
+    vi.stubEnv('SEED_ADMIN_PASSWORD', 'local-only-admin');
+    vi.stubEnv('SEED_OPERATIONS_PASSWORD', 'a password for operations');
+    vi.stubEnv('SEED_FINANCE_PASSWORD', 'a password for finance');
+    await expect(run()).rejects.toThrow('SEED_ADMIN_PASSWORD');
+    expect(await db.user.count()).toBe(0);
+    await createUser(db);
+    vi.stubEnv('SEED_ADMIN_PASSWORD', undefined);
+    await expect(run()).resolves.toBeUndefined();
+  });
+
+  it('refuses a short one', async () => {
+    vi.stubEnv('SEED_LOCAL_USERS', 'true');
     vi.stubEnv('SEED_FINANCE_PASSWORD', 'short');
     await expect(run()).rejects.toThrow('SEED_FINANCE_PASSWORD');
     expect(await db.user.count()).toBe(0);
-    await createUser(db);
-    vi.stubEnv('NODE_ENV', 'production');
-    await expect(run()).resolves.toBeUndefined();
   });
 });

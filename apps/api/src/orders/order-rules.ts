@@ -81,6 +81,7 @@ export const hasUnknownItem = ({ items }: OrderState): boolean =>
   items.some((item) => !item.cancelledAt && item.productId === null);
 
 const CANCELLED = { code: 'ORDER_CANCELLED', message: 'This order is cancelled' };
+const NOT_PAID = { code: 'ORDER_NOT_PAID', message: 'This order is not paid yet' };
 const HAS_REFUND = {
   code: 'ORDER_HAS_REFUND',
   message: 'This order has a refund, so nothing more is bought for it',
@@ -91,12 +92,22 @@ type Rule = (order: OrderState) => Refusal | null;
 
 export const refuseBuying: Rule = (order) => {
   if (order.cancelledAt) return CANCELLED;
-  if (!order.paidAt) return { code: 'ORDER_NOT_PAID', message: 'This order is not paid yet' };
+  if (!order.paidAt) return NOT_PAID;
   if (order.refunds.length > 0) return HAS_REFUND;
   if (neverBought(order).length > 0) return null;
   return {
     code: 'NOTHING_TO_BUY',
     message: 'No unit is on hold without a purchase. Someone may have bought them already',
+  };
+};
+
+export const refuseClosing: Rule = (order) => {
+  if (order.cancelledAt) return CANCELLED;
+  if (!order.paidAt) return NOT_PAID;
+  if (neverBought(order).length > 0) return null;
+  return {
+    code: 'NOTHING_TO_CLOSE',
+    message: 'No unit is on hold without a purchase. Someone may have bought or closed them already',
   };
 };
 
@@ -147,6 +158,7 @@ export function canAcknowledge(order: OrderState, code: AttentionReason): boolea
   switch (code) {
     case 'SURPLUS_ESIM':
     case 'LATE_PURCHASE':
+    case 'BOUGHT_FOR_ENDED_UNIT':
     case 'ESIM_CONFLICT':
     case 'PAID_AFTER_CANCEL':
     case 'CONFIRM_FAILED':
@@ -177,6 +189,7 @@ export function canAcknowledge(order: OrderState, code: AttentionReason): boolea
 export type OrderAction =
   | 'retry-purchase'
   | 'buy-held-units'
+  | 'close-held-units'
   | 'identify'
   | 'resend-delivery'
   | 'buyer-email'
@@ -199,6 +212,7 @@ export function orderActions(order: OrderState): OrderAction[] {
   const possible: Record<OrderAction, boolean> = {
     'retry-purchase': unitsOf(order).some((unit) => unitActions(unit).length > 0),
     'buy-held-units': !refuseBuying(order),
+    'close-held-units': !refuseClosing(order),
     identify: order.items.some((item) => itemActions(order, item).length > 0),
     'resend-delivery': !refuseResending(order),
     'buyer-email': !refuseChangingEmail(order),

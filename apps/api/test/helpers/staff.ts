@@ -32,6 +32,7 @@ export async function signIn(app: INestApplication, db: PrismaService, role: Rol
   return {
     user,
     token,
+    headers,
     get: (path: string, query: object = {}) => 
       request(app.getHttpServer()).get(path).set(headers).query(query),
     post: (path: string, body: object = {}) => 

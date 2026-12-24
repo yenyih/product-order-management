@@ -10,6 +10,7 @@ import {
 import { Reflector } from '@nestjs/core';
 import { webOrigin } from '../config.js';
 import { ApiError } from '../http/api-error.js';
+import { isOpenAdminPath } from './admin-paths.js';
 import { can, type Permission } from './permissions.js';
 import { type CurrentStaff, SessionService } from './session.service.js';
 
@@ -22,7 +23,8 @@ export const RequirePermission = (permission: Permission) => SetMetadata(ACCESS,
 export const AllowAnyone = () => SetMetadata(ACCESS, 'ANYONE' satisfies Access);
 export const AllowSignedIn = () => SetMetadata(ACCESS, 'SIGNED_IN' satisfies Access);
 
-type StaffRequest = IncomingMessage & { staff?: CurrentStaff };
+/** `path` is what the router matched, without the query. */
+type StaffRequest = IncomingMessage & { method: string; path: string; staff?: CurrentStaff };
 
 /** The member of staff who sent the request. */
 export const CurrentUser = createParamDecorator(
@@ -30,23 +32,32 @@ export const CurrentUser = createParamDecorator(
     context.switchToHttp().getRequest<StaffRequest>().staff!,
 );
 
-const COOKIE = 'session';
-const TOKEN = new RegExp(`(?:^|;\\s*)${COOKIE}=([\\w-]{43})(?:;|$)`);
+const isProduction = () => process.env.NODE_ENV === 'production';
+
+/** Browsers take a `__Host-` cookie only over HTTPS and from this host, so no other can set it. */
+const cookieName = () => (isProduction() ? '__Host-session' : 'session');
 
 export const sessionTokenOf = (request: IncomingMessage): string | undefined =>
-  TOKEN.exec(request.headers.cookie ?? '')?.[1];
+  new RegExp(`(?:^|;\\s*)${cookieName()}=([\\w-]{43})(?:;|$)`).exec(request.headers.cookie ?? '')?.[1];
 
 export function setSessionCookie(response: ServerResponse, token: string, seconds: number): void {
-  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
+  const secure = isProduction() ? '; Secure' : '';
   response.setHeader(
     'Set-Cookie',
-    `${COOKIE}=${token}; Max-Age=${seconds}; Path=/; HttpOnly; SameSite=Lax${secure}`,
+    `${cookieName()}=${token}; Max-Age=${seconds}; Path=/; HttpOnly; SameSite=Lax${secure}`,
   );
 }
+
+export const forbidden = () =>
+  new ApiError(HttpStatus.FORBIDDEN, {
+    code: 'FORBIDDEN',
+    message: 'Your role does not allow this',
+  });
 
 /**
  * Guards every route that has an `Access`, before anything about the request is looked up: someone
  * who may not call it learns nothing from the answer.
+ * A path under /admin is refused if its route has none, whatever `AdminRouteCheck` made of that.
  */
 @Injectable()
 export class SessionGuard implements CanActivate {
@@ -60,11 +71,12 @@ export class SessionGuard implements CanActivate {
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const targets = [context.getHandler(), context.getClass()];
     const access = this.reflector.getAllAndOverride<Access | undefined>(ACCESS, targets);
-    // Not a route for staff. `AdminRouteCheck` makes sure of that.
-    if (!access) return true;
-
     const http = context.switchToHttp();
     const request = http.getRequest<StaffRequest>();
+    if (isOpenAdminPath(request.method, request.path, access)) throw forbidden();
+    // Not a route for staff.
+    if (!access) return true;
+
     http.getResponse<ServerResponse>().setHeader('Cache-Control', 'no-store');
     // Browsers send it with every write. It keeps other sites from using the cookie.
     const isRead = request.method === 'GET' || request.method === 'HEAD';
@@ -85,10 +97,7 @@ export class SessionGuard implements CanActivate {
       });
     }
     if (access !== 'SIGNED_IN' && !can(staff.role, access)) {
-      throw new ApiError(HttpStatus.FORBIDDEN, {
-        code: 'FORBIDDEN',
-        message: 'Your role does not allow this',
-      });
+      throw forbidden();
     }
     request.staff = staff;
     return true;

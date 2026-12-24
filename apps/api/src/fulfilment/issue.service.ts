@@ -5,7 +5,7 @@ import type { EsimPurchase } from '../generated/prisma/client.js';
 import { raise } from '../orders/order-status.js';
 import { SUCCESS } from '../provider/provider.types.js';
 import { isSentAndLive, LatePurchaseService, type LockedUnit } from './late-purchase.service.js';
-import { refreshOrder } from './purchase-attention.js';
+import { refreshOrder, soldForEndedUnits } from './purchase-attention.js';
 
 /** An eSIM as the provider issued it. */
 export interface IssuedEsim {
@@ -130,9 +130,10 @@ export class IssueService {
       return { outcome: 'ISSUED' };
     }
     // We took it for failed, or never sent, or have used another one meanwhile.
+    const failureDisprovedAt = purchase.failureDisprovedAt ?? now;
     const live = attempts.find((attempt) => attempt.id !== id && isSentAndLive(attempt));
     if (!live) {
-      await saveEsim({ boughtLateAt: now });
+      await saveEsim({ boughtLateAt: now, failureDisprovedAt });
       await this.late.reopenLatePurchase(locked);
       return { outcome: 'ISSUED' };
     }
@@ -140,8 +141,12 @@ export class IssueService {
     await saveEsim({
       status: 'SURPLUS',
       boughtLateAt: isOpen ? (purchase.boughtLateAt ?? now) : null,
+      failureDisprovedAt,
     });
-    await refreshOrder(tx, orderId, now, [isOpen ? 'LATE_PURCHASE' : 'SURPLUS_ESIM']);
+    await refreshOrder(tx, orderId, now, [
+      isOpen ? 'LATE_PURCHASE' : 'SURPLUS_ESIM',
+      ...(await soldForEndedUnits(tx, [id])),
+    ]);
     await this.late.markFinanceStale(locked);
     return { outcome: 'SURPLUS' };
   }
@@ -175,6 +180,7 @@ export class IssueService {
         providerOrderNo,
         failureReportedAt: now,
         boughtLateAt: null,
+        failureDisprovedAt: null,
         resolvedAt: now,
       },
     });

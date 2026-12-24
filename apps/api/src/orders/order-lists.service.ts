@@ -55,10 +55,11 @@ const detailSelect = (withCosts: boolean) =>
     orderedAt: true,
     channelConfirmedAt: true,
     attention: {
-      where: { acknowledgedAt: { not: null } },
-      orderBy: { acknowledgedAt: 'desc' },
+      orderBy: [{ acknowledgedAt: 'desc' }, { id: 'asc' }],
       select: {
+        id: true,
         code: true,
+        createdAt: true,
         acknowledgedAt: true,
         acknowledgedBy: { select: { id: true, name: true } },
       },
@@ -191,12 +192,13 @@ export class OrderLists {
       cancelledAt: order.cancelledAt,
       channelConfirmedAt: order.channelConfirmedAt,
       hasRefund: order.refunds.length > 0,
-      attention: attentionOf(order).map((each) => ({ ...each, actions: allowed(each.actions) })),
-      acknowledged: order.attention.map((fact) => ({
-        code: fact.code,
-        by: fact.acknowledgedBy,
-        at: fact.acknowledgedAt,
+      attention: attentionOf(order, order.attention).map((each) => ({
+        ...each,
+        actions: allowed(each.actions),
       })),
+      acknowledged: order.attention
+        .filter((fact) => fact.acknowledgedAt !== null)
+        .map((fact) => ({ code: fact.code, by: fact.acknowledgedBy, at: fact.acknowledgedAt })),
       actions: allowed(orderActions(order)),
       items: order.items.map((item) => ({
         id: item.id,

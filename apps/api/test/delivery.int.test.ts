@@ -208,6 +208,30 @@ describe('deliver', () => {
     expect(await events('order.fulfilled')).toEqual([order.id]);
   });
 
+  it.each(['NO_BUYER_EMAIL', 'DELIVERY_FAILED'])(
+    'settles %s once no ready eSIM is left',
+    async (attentionReason) => {
+      const order = await sold({ quantity: 2, issued: 1 });
+      // Another worker gives up while this one is sending.
+      const flag = () =>
+        db.order.update({
+          where: { id: order.id },
+          data: { status: 'NEEDS_ATTENTION', attentionReason },
+        });
+      whileSending(async () => {
+        await flag();
+        await issue(order.units[1]!);
+      });
+      expect(await delivery.deliver(order.unitId)).toBe('SENT');
+      expect(await orderOf(order.id)).toMatchObject({ attentionReason });
+
+      await db.order.update({ where: { id: order.id }, data: { attentionReason: null } });
+      whileSending(flag);
+      expect(await delivery.deliver(order.units[1]!)).toBe('SENT');
+      expect(await orderOf(order.id)).toMatchObject({ status: 'DELIVERED', attentionReason: null });
+    },
+  );
+
   it('runs from the esim.issued jobs of an order, with one email', async () => {
     const order = await sold({ quantity: 3 });
     await db.outboxEvent.createMany({

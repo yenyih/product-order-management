@@ -489,6 +489,7 @@ describe('a success', () => {
     const after = await state(purchase.id);
     expect(after.purchase).toMatchObject({ status: 'SUCCEEDED', ...savedEsim(purchase) });
     expect(after.unit.status).toBe(status);
+    expect(after.order.attentionReason).toBe('BOUGHT_FOR_ENDED_UNIT');
     expect(delivered).toEqual([]);
     expect(staleFinances).toEqual([orderId]);
   });
@@ -876,6 +877,7 @@ describe('a success for a purchase marked as failed', () => {
     const after = await state(purchase.id);
     expect(after.purchase).toMatchObject({ status: 'SUCCEEDED', ...savedEsim(purchase) });
     expect(after.unit.status).toBe(status);
+    expect(after.order.attentionReason).toBe('BOUGHT_FOR_ENDED_UNIT');
     expect(delivered).toEqual([]);
   });
 

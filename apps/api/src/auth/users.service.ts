@@ -6,7 +6,8 @@ import type { Prisma, Role, User } from '../generated/prisma/client.js';
 import { ApiError } from '../http/api-error.js';
 import { type Page, pageOf } from '../http/paging.js';
 import { hashPassword } from './passwords.js';
-import { type CurrentStaff, endSessions } from './session.service.js';
+import { forbidden } from './session.guard.js';
+import { type CurrentStaff, endSessions, forgetFailures } from './session.service.js';
 
 const VIEW = {
   id: true,
@@ -27,6 +28,8 @@ interface Change {
   data: Prisma.UserUpdateInput;
   before: object | null;
   after: object | null;
+  /** Failed logins so far don't keep the user out any more. */
+  forgetsFailures?: boolean;
   /** The actor's own session goes on, if it is their own account. */
   keepsOwnSession?: boolean;
 }
@@ -56,6 +59,7 @@ export class UsersService {
   ): Promise<UserView> {
     const passwordHash = await hashPassword(password);
     return this.db.runInTransaction(async (tx) => {
+      await lockWithAdmins(tx, actor.id);
       const [user] = await tx.user.createManyAndReturn({
         data: [{ ...input, passwordHash }],
         skipDuplicates: true,
@@ -90,15 +94,24 @@ export class UsersService {
   }
 
   disable(actor: Actor, userId: string): Promise<UserView> {
+    return this.setActive(actor, userId, false);
+  }
+
+  /** The password is the one from before. */
+  enable(actor: Actor, userId: string): Promise<UserView> {
+    return this.setActive(actor, userId, true);
+  }
+
+  private setActive(actor: Actor, userId: string, active: boolean): Promise<UserView> {
     return this.change(actor, userId, (user) =>
-      user.active
-        ? {
-            action: 'user.disable',
-            data: { active: false },
-            before: { active: true },
-            after: { active: false },
-          }
-        : null,
+      user.active === active
+        ? null
+        : {
+            action: active ? 'user.enable' : 'user.disable',
+            data: { active },
+            before: { active: user.active },
+            after: { active },
+          },
     );
   }
 
@@ -109,6 +122,7 @@ export class UsersService {
       data: { passwordHash },
       before: null,
       after: null,
+      forgetsFailures: true,
       keepsOwnSession: true,
     }));
   }
@@ -120,10 +134,10 @@ export class UsersService {
     decide: (user: UserView) => Change | null,
   ): Promise<UserView> {
     return this.db.runInTransaction(async (tx) => {
-      const { user, isLastAdmin } = await lockWithAdmins(tx, userId);
+      const { user, isLastAdmin } = await lockWithAdmins(tx, actor.id, userId);
       const change = decide(user);
       if (!change) return user;
-      const { action, data, before, after, keepsOwnSession } = change;
+      const { action, data, before, after, forgetsFailures, keepsOwnSession } = change;
       const updated = await tx.user.update({ where: { id: userId }, data, select: VIEW });
       if (isLastAdmin && !(updated.active && updated.role === 'ADMIN')) {
         throw new ApiError(HttpStatus.CONFLICT, {
@@ -131,6 +145,7 @@ export class UsersService {
           message: 'This is the last active admin. Make someone else an admin first',
         });
       }
+      if (forgetsFailures) await forgetFailures(tx, updated.email);
       const isOwn = actor.id === userId;
       await endSessions(tx, userId, isOwn && keepsOwnSession ? actor.sessionId : undefined);
       await this.audit.record(tx, [
@@ -143,16 +158,18 @@ export class UsersService {
 
 /**
  * Locks the user together with every active admin, so that of two changes at once the second sees
- * what the first has left.
+ * what the first has left. Throws if the actor is no active admin any more: the guard asked before
+ * the lock.
  */
-async function lockWithAdmins(tx: Tx, userId: string) {
+async function lockWithAdmins(tx: Tx, actorId: string, userId = actorId) {
   const locked = await tx.$queryRaw<{ id: string; isAdmin: boolean }[]>`
     SELECT id, role = 'ADMIN' AND active AS "isAdmin" FROM "User"
     WHERE id = ${userId}::uuid OR (role = 'ADMIN' AND active) ORDER BY id FOR UPDATE`;
+  const admins = locked.filter(({ isAdmin }) => isAdmin);
+  if (!admins.some(({ id }) => id === actorId)) throw forbidden();
   if (!locked.some(({ id }) => id === userId)) {
     throw new ApiError(HttpStatus.NOT_FOUND, { code: 'USER_NOT_FOUND', message: 'No such user' });
   }
-  const admins = locked.filter(({ isAdmin }) => isAdmin);
   const user = await tx.user.findUniqueOrThrow({ where: { id: userId }, select: VIEW });
   return { user, isLastAdmin: admins.length === 1 && admins[0]!.id === userId };
 }

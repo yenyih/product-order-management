@@ -9,6 +9,7 @@ import { Clock } from '../src/clock.js';
 import type { PrismaService } from '../src/db/prisma.service.js';
 import { DeliveryService } from '../src/fulfilment/delivery.service.js';
 import { IssueService } from '../src/fulfilment/issue.service.js';
+import { LatePurchaseService } from '../src/fulfilment/late-purchase.service.js';
 import { MailError, Mailer } from '../src/fulfilment/mailer.js';
 import { PurchaseService } from '../src/fulfilment/purchase.service.js';
 import type { Channel, Prisma } from '../src/generated/prisma/client.js';
@@ -119,7 +120,22 @@ const attention = async (id: string) =>
   Object.fromEntries(
     (await detail(id)).attention.map((a: { code: string; actions: string[] }) => [a.code, a.actions]),
   );
+/** The facts that someone who opens the order now is shown for each code. */
+const openFacts = async (id: string): Promise<Record<string, string[]>> =>
+  Object.fromEntries(
+    (await detail(id)).attention.map((a: { code: string; facts: { id: string }[] }) => [
+      a.code,
+      a.facts.map((fact) => fact.id),
+    ]),
+  );
 const act = (path: string, body: object = {}, by = operations) => by.post(`/admin/${path}`, body);
+/** As someone does who has just opened the order. */
+const acknowledge = async (id: string, ...codes: string[]) => {
+  const facts = await openFacts(id);
+  return act(`orders/${id}/acknowledge`, {
+    codes: codes.map((code) => ({ code, factIds: facts[code] ?? [] })),
+  });
+};
 const refused = (code: string, status = 409) =>
   expect.objectContaining({ status, body: expect.objectContaining({ code, message: expect.any(String) }) });
 
@@ -163,6 +179,7 @@ describe('every admin route', () => {
     ['get', 'orders/ID', ['ADMIN', 'OPERATIONS', 'FINANCE']],
     ['post', 'units/ID/retry-purchase', ['ADMIN', 'OPERATIONS']],
     ['post', 'orders/ID/buy-held-units', ['ADMIN', 'OPERATIONS']],
+    ['post', 'orders/ID/close-held-units', ['ADMIN', 'OPERATIONS']],
     ['post', 'orders/ID/items/ID/identify', ['ADMIN', 'OPERATIONS']],
     ['post', 'orders/ID/resend-delivery', ['ADMIN', 'OPERATIONS']],
     ['post', 'orders/resend-deliveries', ['ADMIN', 'OPERATIONS']],
@@ -335,6 +352,28 @@ describe('retrying a failed purchase', () => {
     ]);
   });
 
+  it('says who asked when the provider had sold it after all', async () => {
+    const { id, unitId } = await failed();
+    const [unit] = await unitsOf(id);
+    const { id: purchaseId, channelOrderNo } = unit!.purchases[0]!;
+    vi.spyOn(app.get(ProviderClient), 'findOrder').mockResolvedValue({
+      orderNo: 'PV-LATE',
+      channelOrderNo,
+      orderStatus: 'NOTACTIVE',
+    });
+    expect(await act(`units/${unitId}/retry-purchase`)).toEqual(refused('ALREADY_BOUGHT'));
+    expect((await unitsOf(id))[0]).toMatchObject({ purchases: [{ status: 'SUBMITTED' }] });
+    expect(await audits()).toMatchObject([
+      {
+        actorId: operations.user.id,
+        action: 'order.retry_found_sale',
+        entity: 'Order',
+        entityId: id,
+        after: { unitId, purchaseIds: [purchaseId] },
+      },
+    ]);
+  });
+
   it('explains why it is refused', async () => {
     const { id, unitId } = await failed();
     expect(await act(`units/${UNKNOWN_ID}/retry-purchase`)).toEqual(refused('UNIT_NOT_FOUND', 404));
@@ -363,7 +402,7 @@ describe('buying held units', () => {
 
   it('buys them once, and releases the hold', async () => {
     const id = await late();
-    expect(await attention(id)).toEqual({ FIRST_SEEN_LATE: ['buy-held-units'] });
+    expect(await attention(id)).toEqual({ FIRST_SEEN_LATE: ['buy-held-units', 'close-held-units'] });
     await forget();
     const replies = await Promise.all([1, 2].map(async () => act(`orders/${id}/buy-held-units`)));
     const [done, again] = replies.sort((a, b) => a.status - b.status);
@@ -396,8 +435,8 @@ describe('buying held units', () => {
     await takeIn({ ...unpaid, paymentState: 'PAID', paidAt: new Date(), items: [line('1', sku, 3)] });
     expect(await act(`orders/${id}/buy-held-units`)).toEqual(refused('ORDER_HAS_REFUND'));
     await db.refund.deleteMany();
-    expect(await attention(id)).toEqual({ ORDER_CHANGED: ['buy-held-units'] });
-    expect(await act(`orders/${id}/acknowledge`, { codes: ['ORDER_CHANGED'] })).toEqual(
+    expect(await attention(id)).toEqual({ ORDER_CHANGED: ['buy-held-units', 'close-held-units'] });
+    expect(await acknowledge(id, 'ORDER_CHANGED')).toEqual(
       refused('CODE_NEEDS_WORK'),
     );
     expect((await act(`orders/${id}/buy-held-units`)).body.purchaseIds).toHaveLength(1);
@@ -425,6 +464,108 @@ describe('buying held units', () => {
     const all = await countQueries(() => act(`orders/${many}/buy-held-units`));
     expect(all.result.body.purchaseIds).toHaveLength(20);
     expect(all.count).toBe(few.count);
+  });
+});
+
+describe('closing held units without buying', () => {
+  const REASON = 'Served by hand before we took over';
+  const close = (id: string, reason: unknown = REASON) =>
+    act(`orders/${id}/close-held-units`, { reason });
+
+  it('cancels them once, and says who decided it and why', async () => {
+    const received = order({ isLate: true, items: [line('1', sku, 2)] });
+    const id = await takeIn(received);
+    expect((await detail(id)).actions).toContain('close-held-units');
+    const { FIRST_SEEN_LATE: factIds } = await openFacts(id);
+    await forget();
+    const replies = await Promise.all([1, 2].map(async () => close(id)));
+    const [done, again] = replies.sort((a, b) => a.status - b.status);
+    const units = await unitsOf(id);
+    const unitIds = units.map((unit) => unit.id);
+    expect(done!.status).toBe(200);
+    expect([...done!.body.unitIds].sort()).toEqual([...unitIds].sort());
+    expect(again).toEqual(refused('NOTHING_TO_CLOSE'));
+    expect(units).toMatchObject(Array(2).fill({ status: 'CANCELLED', purchases: [] }));
+    expect(await orderOf(id)).toMatchObject({ status: 'CANCELLED', attentionReason: null });
+    expect(await events('finance.stale')).toEqual([id]);
+    expect(await audits()).toMatchObject([
+      {
+        actorId: operations.user.id,
+        action: 'order.close_held_units',
+        entityId: id,
+        after: { reason: REASON, codes: ['FIRST_SEEN_LATE'], factIds },
+      },
+    ]);
+    expect((await detail(id)).acknowledged).toMatchObject([{ code: 'FIRST_SEEN_LATE' }]);
+
+    await takeIn(received);
+    expect(await orderOf(id)).toMatchObject({ status: 'CANCELLED', attentionReason: null });
+    expect(await act(`orders/${id}/buy-held-units`)).toEqual(refused('NOTHING_TO_BUY'));
+    expect(await db.esimPurchase.count()).toBe(0);
+  });
+
+  it('settles contents that differed until the marketplace reports others, also with a refund', async () => {
+    const unpaid = order({ paymentState: 'UNPAID', paidAt: null });
+    const id = await takeIn(unpaid);
+    await db.refund.create({ data: { orderId: id, channel: 'SHOPEE', reason: 'test' } });
+    const paid = { ...unpaid, paymentState: 'PAID' as const, paidAt: new Date() };
+    await takeIn({ ...paid, items: [line('1', sku, 3)] });
+    expect((await close(id)).status).toBe(200);
+    await takeIn({ ...paid, items: [line('1', sku, 3)] });
+    expect(await orderOf(id)).toMatchObject({ status: 'CANCELLED', attentionReason: null });
+    await takeIn({ ...paid, items: [line('1', sku, 4)] });
+    expect(await attention(id)).toEqual({ ORDER_CHANGED: ['acknowledge'] });
+  });
+
+  it('completes an order whose other units are delivered', async () => {
+    const { id, units } = await issued({
+      quantity: 2,
+      status: 'NEEDS_ATTENTION',
+      attentionReason: 'ORDER_CHANGED',
+    });
+    const [delivered, held] = units.map((unit) => unit.id);
+    await db.esimUnit.update({ where: { id: delivered }, data: { status: 'DELIVERED' } });
+    await db.esimPurchase.deleteMany({ where: { unitId: held } });
+    await db.esimUnit.update({
+      where: { id: held },
+      data: { status: 'PENDING', deliveryHold: true },
+    });
+    expect((await close(id)).body).toEqual({ unitIds: [held] });
+    expect(await orderOf(id)).toMatchObject({ status: 'DELIVERED', attentionReason: null });
+    expect(await events('order.fulfilled')).toEqual([id]);
+  });
+
+  it('keeps FIRST_SEEN_LATE while an item is unknown, so that nothing is bought for it later', async () => {
+    const id = await takeIn(
+      order({ isLate: true, items: [line('1', sku), line('2', 'NEW-2')] }),
+    );
+    expect((await close(id)).status).toBe(200);
+    expect(Object.keys(await attention(id)).sort()).toEqual(['FIRST_SEEN_LATE', 'UNKNOWN_SKU']);
+    const item = await db.orderItem.findFirstOrThrow({ where: { orderId: id, productId: null } });
+    await act(`orders/${id}/items/${item.id}/identify`, { productId });
+    expect(await db.esimPurchase.count()).toBe(0);
+    expect((await close(id)).status).toBe(200);
+    expect(await orderOf(id)).toMatchObject({ status: 'CANCELLED', attentionReason: null });
+  });
+
+  it('is refused once anything was bought, for an unpaid or cancelled order, and without a reason', async () => {
+    const received = order({ isLate: true });
+    const id = await takeIn(received);
+    const replies = await Promise.all(
+      [undefined, '', '   ', 'x'.repeat(501), 7].map(async (reason) =>
+        act(`orders/${id}/close-held-units`, { reason }),
+      ),
+    );
+    expect(replies.map(({ status }) => status)).toEqual(Array(5).fill(400));
+    const [unit] = await unitsOf(id);
+    await createPurchase(db, unit!.id, { status: 'CANCELLED' });
+    expect(await close(id)).toEqual(refused('NOTHING_TO_CLOSE'));
+    await takeIn({ ...received, paymentState: 'CANCELLED' });
+    expect(await close(id)).toEqual(refused('ORDER_CANCELLED'));
+    const unpaid = await takeIn(order({ paymentState: 'UNPAID', paidAt: null }));
+    expect(await close(unpaid)).toEqual(refused('ORDER_NOT_PAID'));
+    expect(await close(UNKNOWN_ID)).toEqual(refused('ORDER_NOT_FOUND', 404));
+    expect(await audits()).toEqual([]);
   });
 });
 
@@ -481,8 +622,17 @@ describe('identifying an item', () => {
     const id = await takeIn(order({ isLate: true, items: [line('1', 'NEW-1')] }));
     expect((await identify(id)).body).toMatchObject({ purchaseIds: [] });
     expect(await unitsOf(id)).toMatchObject([{ deliveryHold: true, purchases: [] }]);
-    expect(await attention(id)).toEqual({ FIRST_SEEN_LATE: ['buy-held-units'] });
+    expect(await attention(id)).toEqual({ FIRST_SEEN_LATE: ['buy-held-units', 'close-held-units'] });
     expect((await act(`orders/${id}/buy-held-units`)).body.purchaseIds).toHaveLength(1);
+  });
+
+  it('is refused with a product that is not on sale', async () => {
+    const id = await takeIn(order({ items: [line('1', 'NEW-1')] }));
+    const retired = await createProduct(db, { onSale: false });
+    expect(await identify(id, '1', retired.id)).toEqual(refused('PRODUCT_NOT_ON_SALE'));
+    expect(await itemOf(id)).toMatchObject({ productId: null });
+    expect(await db.esimUnit.count()).toBe(0);
+    expect(await audits()).toEqual([]);
   });
 
   it('is refused for a cancelled order or item, a refund, and what does not exist', async () => {
@@ -608,8 +758,8 @@ describe("the buyer's email", () => {
     ['DELIVERY_FAILED', BUYER],
   ])('settles %s, and delivers what is ready', async (code, buyerEmail) => {
     const { id, units } = await issued({ status: 'NEEDS_ATTENTION', attentionReason: code, buyerEmail });
-    expect((await change(id)).body).toEqual({ changed: true });
-    expect((await change(id)).body).toEqual({ changed: false });
+    expect((await change(id)).body).toEqual({ changed: true, unitsToSend: 1 });
+    expect((await change(id)).body).toEqual({ changed: false, unitsToSend: 0 });
     expect(await events('esim.issued')).toEqual([units[0]!.id]);
     expect(await delivery.deliver(units[0]!.id)).toBe('SENT');
     expect(await mocks.mails()).toMatchObject([{ to: NEW }]);
@@ -672,8 +822,6 @@ describe("the buyer's email", () => {
 });
 
 describe('acknowledging', () => {
-  const acknowledge = (id: string, ...codes: string[]) => act(`orders/${id}/acknowledge`, { codes });
-
   it('keeps ORDER_CHANGED away until the marketplace reports something else', async () => {
     const received = order();
     const id = await takeIn(received);
@@ -697,6 +845,135 @@ describe('acknowledging', () => {
     ]);
     await takeIn({ ...received, items: [line('1', sku, 3)] });
     expect(await attention(id)).toEqual({ ORDER_CHANGED: ['acknowledge'] });
+  });
+
+  it('names the facts seen, and is refused if there are others by then', async () => {
+    const received = order();
+    const id = await takeIn(received);
+    await takeIn({ ...received, items: [line('1', sku, 2)] });
+    const before = await openFacts(id);
+    expect(before).toEqual({ ORDER_CHANGED: [expect.any(String)] });
+    expect((await detail(id)).attention[0].facts[0].raisedAt).toEqual(expect.any(String));
+    await takeIn({ ...received, items: [line('1', sku, 3)] });
+
+    const send = (factIds: string[]) =>
+      act(`orders/${id}/acknowledge`, { codes: [{ code: 'ORDER_CHANGED', factIds }] });
+    const response = await send(before.ORDER_CHANGED!);
+    expect(response).toEqual(refused('CHANGED_SINCE'));
+    expect(response.body).toMatchObject({
+      message: 'This has changed, look again',
+      details: ['ORDER_CHANGED'],
+    });
+    expect(await send([])).toEqual(refused('CHANGED_SINCE'));
+    expect(await db.attentionFact.count({ where: { acknowledgedAt: { not: null } } })).toBe(0);
+    expect(await audits()).toEqual([]);
+
+    const now = (await openFacts(id)).ORDER_CHANGED!;
+    expect(now).toHaveLength(2);
+    expect((await send(now)).status).toBe(200);
+    expect(await attention(id)).toEqual({});
+    const [saved] = await audits();
+    const { factIds } = saved!.after as { factIds: string[] };
+    expect([...factIds].sort()).toEqual([...now].sort());
+    expect((await act(`orders/${id}/acknowledge`, { codes: ['ORDER_CHANGED'] })).status).toBe(400);
+  });
+
+  it('forgets what a code was about once that has ended by itself', async () => {
+    const { id, units } = await issued({ quantity: 2 });
+    await db.esimUnit.updateMany({ data: { status: 'PURCHASING' } });
+    await db.esimPurchase.updateMany({
+      data: { status: 'SUBMITTED', iccid: null, qrCode: null, providerOrderNo: null },
+    });
+    const report = async (unitId: string, code: string) => {
+      const { idempotencyKey } = await db.esimPurchase.findFirstOrThrow({ where: { unitId } });
+      const esim = { orderNo: `PV-${unitId}`, iccid: unitId, qrCode: 'LPA:1$x' };
+      await worker.app.get(IssueService).applyResult({ idempotencyKey, code, esim });
+    };
+    await report(units[0]!.id, '5044');
+    await report(units[0]!.id, '0000');
+    expect(await attention(id)).toEqual({});
+    await report(units[1]!.id, '5044');
+    expect((await openFacts(id)).PURCHASE_FAILED).toHaveLength(1);
+  });
+
+  it('of other contents before the payment does not hide that nothing was bought at it', async () => {
+    const unpaid = order({ paymentState: 'UNPAID', paidAt: null });
+    const id = await takeIn(unpaid);
+    await db.refund.create({ data: { orderId: id, channel: 'SHOPEE', reason: 'test' } });
+    const changed = { ...unpaid, items: [line('1', sku, 3)] };
+    await takeIn(changed);
+    expect((await acknowledge(id, 'ORDER_CHANGED')).status).toBe(200);
+    expect(await attention(id)).toEqual({});
+
+    const paid = { ...changed, paymentState: 'PAID' as const, paidAt: new Date() };
+    await takeIn(paid);
+    expect(await unitsOf(id)).toMatchObject([{ deliveryHold: true, purchases: [] }]);
+    expect(await orderOf(id)).toMatchObject({
+      status: 'NEEDS_ATTENTION',
+      attentionReason: 'ORDER_CHANGED',
+    });
+    // Once it is settled, the next polls don't bring it back.
+    await db.refund.deleteMany();
+    await act(`orders/${id}/buy-held-units`);
+    expect((await acknowledge(id, 'ORDER_CHANGED')).status).toBe(200);
+    await takeIn(paid);
+    expect(await attention(id)).toEqual({});
+  });
+
+  it('keeps LATE_PURCHASE away until the purchase is found sold another time', async () => {
+    const { id, units } = await issued();
+    const unitId = units[0]!.id;
+    await db.esimPurchase.updateMany({
+      data: { status: 'FAILED', iccid: null, qrCode: null, resolvedAt: new Date() },
+    });
+    const first = await db.esimPurchase.findFirstOrThrow({ where: { unitId } });
+    await createPurchase(db, unitId, { attemptNo: 2, status: 'SUBMITTED' });
+    await db.esimUnit.update({ where: { id: unitId }, data: { status: 'PURCHASING' } });
+    const find = async () => {
+      const { providerOrderNo, failureReportedAt } = await db.esimPurchase.findUniqueOrThrow({
+        where: { id: first.id },
+      });
+      const known = { providerOrderNo, failureReportedAt };
+      await worker.app
+        .get(LatePurchaseService)
+        .saveLatePurchases(unitId, [{ id: first.id, orderNo: 'PV-LATE', known }]);
+    };
+    await find();
+    expect((await acknowledge(id, 'LATE_PURCHASE')).status).toBe(200);
+    await worker.app.get(IssueService).applyResult({
+      idempotencyKey: first.idempotencyKey,
+      code: '5044',
+      orderNo: 'PV-LATE',
+    });
+    expect(await attention(id)).toEqual({});
+    shift = 1000;
+    await find();
+    expect(await attention(id)).toEqual({ LATE_PURCHASE: ['acknowledge'] });
+  });
+
+  it('keeps SURPLUS_ESIM away until the spare one is sold another time', async () => {
+    const { id, units } = await issued();
+    const { idempotencyKey } = await createPurchase(db, units[0]!.id, {
+      attemptNo: 2,
+      status: 'FAILED',
+    });
+    const report = async (code: string) => {
+      const esim = { orderNo: 'PV-SPARE', iccid: `SPARE-${shift}`, qrCode: 'LPA:1$spare' };
+      await worker.app.get(IssueService).applyResult({ idempotencyKey, code, esim });
+    };
+    await report('0000');
+    expect((await acknowledge(id, 'SURPLUS_ESIM')).status).toBe(200);
+    await report('0000');
+    expect(await attention(id)).toEqual({});
+    // The provider takes it back. A purchase with an eSIM can't fail, so this is one without.
+    await db.esimPurchase.update({
+      where: { idempotencyKey },
+      data: { iccid: null, qrCode: null },
+    });
+    await report('5044');
+    shift = 1000;
+    await report('0000');
+    expect(await attention(id)).toEqual({ SURPLUS_ESIM: ['acknowledge'] });
   });
 
   it('keeps PAID_AFTER_CANCEL away', async () => {
@@ -784,6 +1061,127 @@ describe('acknowledging', () => {
     expect((await orderOf(id)).attentionReason).toBe(`SURPLUS_ESIM,${code}`);
     expect((await acknowledge(id, 'NONSENSE')).status).toBe(400);
     expect(await audits()).toEqual([]);
+  });
+});
+
+describe('an eSIM sold for a unit that is over', () => {
+  const CODE = 'BOUGHT_FOR_ENDED_UNIT';
+  const esim = { orderNo: 'PV-LATE', iccid: 'LATE-1', qrCode: 'LPA:1$late' };
+  const apply = (idempotencyKey: string, code: string) =>
+    worker.app.get(IssueService).applyResult(
+      code === '0000' ? { idempotencyKey, code, esim } : { idempotencyKey, code, orderNo: esim.orderNo },
+    );
+  /** Staff note that nothing was bought for a cancelled order, whose unit is cancelled with that. */
+  const giveUp = async (received: NormalisedOrder, id: string) => {
+    await takeIn({ ...received, paymentState: 'CANCELLED' });
+    expect((await acknowledge(id, 'PURCHASE_FAILED')).status).toBe(200);
+    expect(await unitsOf(id)).toMatchObject([{ status: 'CANCELLED' }]);
+    expect(Object.keys(await attention(id))).toEqual(['CANCELLED_AFTER_PURCHASE']);
+  };
+  const givenUp = async () => {
+    const received = order();
+    const id = await takeIn(received);
+    const { idempotencyKey } = (await unitsOf(id))[0]!.purchases[0]!;
+    await db.esimPurchase.updateMany({ data: { status: 'SUBMITTED' } });
+    await apply(idempotencyKey, '5044');
+    await giveUp(received, id);
+    return { id, idempotencyKey };
+  };
+
+  it('is shown when a webhook reports it, until it is acknowledged', async () => {
+    const { id, idempotencyKey } = await givenUp();
+    await apply(idempotencyKey, '0000');
+    expect(await unitsOf(id)).toMatchObject([
+      { status: 'CANCELLED', purchases: [{ status: 'SUCCEEDED' }] },
+    ]);
+    expect(await attention(id)).toEqual({ CANCELLED_AFTER_PURCHASE: [], [CODE]: ['acknowledge'] });
+    expect((await acknowledge(id, CODE)).status).toBe(200);
+    await apply(idempotencyKey, '0000');
+    expect(Object.keys(await attention(id))).toEqual(['CANCELLED_AFTER_PURCHASE']);
+    expect(await events('esim.issued')).toEqual([]);
+  });
+
+  it('is shown when a lookup finds it, and once per sale', async () => {
+    const received = order();
+    const id = await takeIn(received);
+    const { id: purchaseId, idempotencyKey } = (await unitsOf(id))[0]!.purchases[0]!;
+    const client = worker.app.get(ProviderClient);
+    const createOrderAtProvider = client.createOrder.bind(client);
+    vi.spyOn(client, 'createOrder').mockImplementationOnce(async (...args) => {
+      await apply(idempotencyKey, '5044');
+      await giveUp(received, id);
+      return createOrderAtProvider(...args);
+    });
+    await worker.app.get(PurchaseService).submit(purchaseId);
+    expect(await unitsOf(id)).toMatchObject([
+      { status: 'CANCELLED', purchases: [{ status: 'SUBMITTED' }] },
+    ]);
+    expect(await attention(id)).toMatchObject({ [CODE]: ['acknowledge'] });
+    await acknowledge(id, CODE);
+
+    // The provider takes the sale back, and then sells it another time.
+    const { providerOrderNo } = await db.esimPurchase.findUniqueOrThrow({ where: { id: purchaseId } });
+    const issue = (code: string) =>
+      worker.app.get(IssueService).applyResult({
+        idempotencyKey,
+        code,
+        orderNo: providerOrderNo!,
+        ...(code === '0000' && { esim: { ...esim, orderNo: providerOrderNo! } }),
+      });
+    await issue('5044');
+    expect(await attention(id)).not.toHaveProperty(CODE);
+    shift = 1000;
+    await issue('0000');
+    expect(await attention(id)).toMatchObject({ [CODE]: ['acknowledge'] });
+  });
+
+  it('is not shown again when the eSIM of a sale that was acknowledged comes', async () => {
+    const { id, idempotencyKey } = await givenUp();
+    const purchase = await db.esimPurchase.findUniqueOrThrow({ where: { idempotencyKey } });
+    const { providerOrderNo, failureReportedAt } = purchase;
+    const known = { providerOrderNo, failureReportedAt };
+    await worker.app
+      .get(LatePurchaseService)
+      .saveLatePurchases(purchase.unitId, [{ id: purchase.id, orderNo: esim.orderNo, known }]);
+    expect(await attention(id)).toMatchObject({ [CODE]: ['acknowledge'] });
+    await acknowledge(id, CODE);
+    shift = 1000;
+    await apply(idempotencyKey, '0000');
+    expect(await unitsOf(id)).toMatchObject([{ purchases: [{ status: 'SUCCEEDED' }] }]);
+    expect(Object.keys(await attention(id))).toEqual(['CANCELLED_AFTER_PURCHASE']);
+  });
+
+  it('is shown for each of two that a refunded unit gets', async () => {
+    const { id, units } = await issued();
+    const unitId = units[0]!.id;
+    await db.esimPurchase.updateMany({
+      data: { status: 'FAILED', iccid: null, qrCode: null, resolvedAt: new Date() },
+    });
+    const first = await db.esimPurchase.findFirstOrThrow({ where: { unitId } });
+    const second = await createPurchase(db, unitId, { attemptNo: 2, status: 'SUBMITTED' });
+    await db.esimUnit.update({ where: { id: unitId }, data: { status: 'REFUNDED' } });
+    await worker.app.get(IssueService).applyResult({
+      idempotencyKey: second.idempotencyKey,
+      code: '0000',
+      esim: { orderNo: 'PV-2', iccid: 'LATE-2', qrCode: 'LPA:1$2' },
+    });
+    expect(await attention(id)).toEqual({ [CODE]: ['acknowledge'] });
+    await acknowledge(id, CODE);
+    await db.esimPurchase.update({ where: { id: first.id }, data: { providerOrderNo: null } });
+    await apply(first.idempotencyKey, '0000');
+    expect(await attention(id)).toEqual({ SURPLUS_ESIM: ['acknowledge'], [CODE]: ['acknowledge'] });
+  });
+
+  it('is left to CANCELLED_AFTER_PURCHASE when that was raised for this purchase', async () => {
+    const received = order();
+    const id = await takeIn(received);
+    const { idempotencyKey } = (await unitsOf(id))[0]!.purchases[0]!;
+    await db.esimPurchase.updateMany({ data: { status: 'SUBMITTED' } });
+    await db.esimUnit.updateMany({ data: { status: 'PURCHASING' } });
+    await takeIn({ ...received, paymentState: 'CANCELLED' });
+    await db.esimUnit.updateMany({ data: { status: 'CANCELLED' } });
+    await apply(idempotencyKey, '0000');
+    expect(Object.keys(await attention(id))).toEqual(['CANCELLED_AFTER_PURCHASE']);
   });
 });
 

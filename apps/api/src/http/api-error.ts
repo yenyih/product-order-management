@@ -22,6 +22,7 @@ export class ApiError extends HttpException {
   constructor(
     status: HttpStatus,
     readonly body: ApiErrorBody,
+    readonly headers: Record<string, string> = {},
   ) {
     super(body.message, status);
   }
@@ -62,6 +63,11 @@ export class ApiErrorFilter implements ExceptionFilter {
     if (httpAdapter.isHeadersSent(response)) {
       httpAdapter.end(response);
       return;
+    }
+    if (error instanceof ApiError) {
+      for (const [name, value] of Object.entries(error.headers)) {
+        httpAdapter.setHeader(response, name, value);
+      }
     }
     const code = HttpStatus[status] ?? 'ERROR';
     const body: ApiErrorBody =

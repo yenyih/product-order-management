@@ -9,6 +9,7 @@ import { OrderPageLinks } from '../fulfilment/page-links.js';
 import { ApiError } from '../http/api-error.js';
 import type { OutboxEventInput } from '../outbox/events.js';
 import { OutboxService } from '../outbox/outbox.service.js';
+import { announceFulfilled } from './fulfilled.js';
 import {
   canAcknowledge,
   failedAndUnwanted,
@@ -19,6 +20,7 @@ import {
   readyUnits,
   refuseBuying,
   refuseChangingEmail,
+  refuseClosing,
   refuseConfirming,
   refuseIdentifying,
   refuseMarkingSent,
@@ -26,6 +28,7 @@ import {
   type Refusal,
 } from './order-rules.js';
 import {
+  acknowledgeReasons,
   type AttentionReason,
   reasonsOf,
   refreshOrderStatus,
@@ -34,6 +37,11 @@ import {
 import { insertPurchases, insertUnits } from './order-units.js';
 
 const NOT_FOUND: Refusal = { code: 'ORDER_NOT_FOUND', message: 'No such order' };
+
+const NOT_ON_SALE: Refusal = {
+  code: 'PRODUCT_NOT_ON_SALE',
+  message: 'The provider does not sell this product any more. Choose another one',
+};
 
 const notFound = (body: Refusal) => new ApiError(HttpStatus.NOT_FOUND, body);
 
@@ -44,6 +52,12 @@ function check(refusal: Refusal | null): void {
 
 const eventsFor = (type: OutboxEventInput['type'], ids: string[]): OutboxEventInput[] =>
   ids.map((entityId) => ({ type, entityId }));
+
+/** A code, with the facts of it that staff were shown. */
+export interface SeenReason {
+  code: AttentionReason;
+  factIds: string[];
+}
 
 /** What staff did to an order, for the audit log. */
 type Done = Pick<AuditEntry, 'action' | 'before' | 'after'>;
@@ -83,6 +97,35 @@ export class OrderActions {
   }
 
   /**
+   * Cancels what was held back when the order was paid, as someone has served the buyer without us.
+   * An unknown item keeps the codes: units that it gets later must be held too.
+   */
+  closeHeldUnits(orderId: string, reason: string, actorId: string): Promise<{ unitIds: string[] }> {
+    return this.run(orderId, actorId, async (tx, order, done) => {
+      check(refuseClosing(order));
+      const unitIds = neverBought(order);
+      await tx.esimUnit.updateMany({
+        where: { id: { in: unitIds } },
+        data: { status: 'CANCELLED' },
+      });
+      const settled: AttentionReason[] = hasUnknownItem(order)
+        ? []
+        : ['FIRST_SEEN_LATE', 'ORDER_CHANGED'];
+      const codes = reasonsOf(order.attentionReason).filter((code) => settled.includes(code));
+      const now = await this.clock.now(tx);
+      const factIds = await acknowledgeReasons(tx, orderId, codes, { actorId, now });
+      await announceFulfilled(tx, this.outbox, orderId);
+      await this.outbox.add(tx, eventsFor('finance.stale', [orderId]));
+      done({
+        action: 'order.close_held_units',
+        before: null,
+        after: { unitIds, reason, codes, factIds },
+      });
+      return { unitIds };
+    });
+  }
+
+  /**
    * Gives an item with an unknown SKU its product. It then gets its units, and is bought, as if the
    * SKU had been known from the start: not before the order is paid, and held if staff still have
    * to decide about the order.
@@ -100,9 +143,10 @@ export class OrderActions {
       check(refuseIdentifying(order, item));
       const product = await tx.providerProduct.findUnique({
         where: { id: productId },
-        select: { productCode: true },
+        select: { productCode: true, onSale: true },
       });
       if (!product) throw notFound({ code: 'PRODUCT_NOT_FOUND', message: 'No such product' });
+      if (!product.onSale) check(NOT_ON_SALE);
 
       await tx.orderItem.update({ where: { id: itemId }, data: { productId } });
       await insertUnits(tx, orderId);
@@ -229,30 +273,57 @@ export class OrderActions {
   }
 
   /** What isn't delivered yet goes to the new address. */
-  changeEmail(orderId: string, email: string, actorId: string): Promise<{ changed: boolean }> {
+  changeEmail(
+    orderId: string,
+    email: string,
+    actorId: string,
+  ): Promise<{ changed: boolean; unitsToSend: number }> {
     return this.run(orderId, actorId, async (tx, order, done) => {
       check(refuseChangingEmail(order));
-      if (email === (order.correctedEmail ?? order.buyerEmail)) return { changed: false };
+      if (email === (order.correctedEmail ?? order.buyerEmail)) {
+        return { changed: false, unitsToSend: 0 };
+      }
+      const unitIds = readyUnits(order);
       await tx.order.update({
         where: { id: orderId },
         data: { correctedEmail: email === order.buyerEmail ? null : email },
       });
       await forgetFailedTries(tx, [orderId]);
       await refreshOrderStatus(tx, orderId, { remove: ['NO_BUYER_EMAIL', 'DELIVERY_FAILED'] });
-      await this.outbox.add(tx, eventsFor('esim.issued', readyUnits(order)));
+      await this.outbox.add(tx, eventsFor('esim.issued', unitIds));
       done({
         action: 'order.change_buyer_email',
         before: null,
-        after: { changed: ['buyerEmail'], unitIds: readyUnits(order) },
+        after: { changed: ['buyerEmail'], unitIds },
       });
-      return { changed: true };
+      return { changed: true, unitsToSend: unitIds.length };
     });
   }
 
-  /** All of the codes or none. Those that the order doesn't have any more are left out. */
-  acknowledge(orderId: string, asked: AttentionReason[], actorId: string): Promise<void> {
+  /**
+   * All of the codes or none. Each comes with the facts that staff were shown: if it has others by
+   * now, they have to look again. Codes that the order doesn't have any more are left out.
+   */
+  acknowledge(orderId: string, asked: SeenReason[], actorId: string): Promise<void> {
     return this.run(orderId, actorId, async (tx, order, done) => {
-      const codes = reasonsOf(order.attentionReason).filter((code) => asked.includes(code));
+      const codes = reasonsOf(order.attentionReason).filter((code) =>
+        asked.some((each) => each.code === code),
+      );
+      const seen = new Set(asked.flatMap(({ factIds }) => factIds));
+      const open = await tx.attentionFact.findMany({
+        where: { orderId, code: { in: codes }, acknowledgedAt: null },
+        select: { id: true, code: true },
+      });
+      const changed = codes.filter((code) =>
+        open.some((fact) => fact.code === code && !seen.has(fact.id)),
+      );
+      if (changed.length > 0) {
+        throw new ApiError(HttpStatus.CONFLICT, {
+          code: 'CHANGED_SINCE',
+          message: 'This has changed, look again',
+          details: changed,
+        });
+      }
       const unfinished = codes.filter((code) => !canAcknowledge(order, code));
       if (unfinished.length > 0) {
         throw new ApiError(HttpStatus.CONFLICT, {
@@ -275,12 +346,11 @@ export class OrderActions {
       if (codes.includes('CONFIRM_FAILED')) {
         await tx.order.update({ where: { id: orderId }, data: { channelConfirmedAt: now } });
       }
-      await acknowledgeFacts(tx, orderId, codes, { actorId, now });
-      await refreshOrderStatus(tx, orderId, { remove: codes });
+      const factIds = await acknowledgeReasons(tx, orderId, codes, { actorId, now });
       done({
         action: 'order.acknowledge',
         before: null,
-        after: { codes, ...(unitIds.length > 0 && { cancelledUnitIds: unitIds }) },
+        after: { codes, factIds, ...(unitIds.length > 0 && { cancelledUnitIds: unitIds }) },
       });
     });
   }
@@ -320,24 +390,4 @@ export class OrderActions {
       return result;
     });
   }
-}
-
-/** Notes who has seen what the codes were raised for. Some codes have nothing on record. */
-async function acknowledgeFacts(
-  tx: Tx,
-  orderId: string,
-  codes: AttentionReason[],
-  { actorId, now }: { actorId: string; now: Date },
-): Promise<void> {
-  const by = { acknowledgedById: actorId, acknowledgedAt: now };
-  const known = await tx.attentionFact.updateManyAndReturn({
-    where: { orderId, code: { in: codes }, acknowledgedAt: null },
-    data: by,
-    select: { code: true },
-  });
-  const rest = codes.filter((code) => !known.some((fact) => fact.code === code));
-  await tx.attentionFact.createMany({
-    data: rest.map((code) => ({ orderId, code, facts: '', ...by })),
-    skipDuplicates: true,
-  });
 }

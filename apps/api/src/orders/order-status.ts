@@ -20,6 +20,8 @@ export type AttentionReason =
   | 'LATE_PURCHASE'
   /** The provider sold us two eSIMs for one unit. Staff claim a credit for the spare one. */
   | 'SURPLUS_ESIM'
+  /** The provider sold us an eSIM for a unit that was cancelled or refunded by then. */
+  | 'BOUGHT_FOR_ENDED_UNIT'
   /** The provider reports an eSIM that is another purchase's, or not the one it issued before. */
   | 'ESIM_CONFLICT'
   /** A paid unit has waited 30 minutes for the outcome of its purchase. */
@@ -74,19 +76,16 @@ export function deriveOrderStatus(
 }
 
 /**
- * Codes that staff can acknowledge. They can be raised for the same thing again and again, as by
- * every poll, so they come with a hash of what they are about: once that is acknowledged, only
- * something else raises the code again.
+ * Codes that staff can acknowledge. Each is raised with its facts: what exactly it is about. All of
+ * them follow the same rule, and only here:
+ * - Facts are raised again and again, as by every poll. Once acknowledged, the same ones don't raise
+ *   the code again, and any others do. So a new problem has to come with new facts.
+ * - An order has the code for as long as facts of it are open, that is, not acknowledged.
+ * - Staff acknowledge the facts they were shown. If the code ends by itself, its open ones go.
  */
-export type AcknowledgeableReason = Extract<
+export type AcknowledgeableReason = Exclude<
   AttentionReason,
-  | 'SURPLUS_ESIM'
-  | 'LATE_PURCHASE'
-  | 'ESIM_CONFLICT'
-  | 'ORDER_CHANGED'
-  | 'PAID_AFTER_CANCEL'
-  | 'PURCHASE_FAILED'
-  | 'CONFIRM_FAILED'
+  'CANCELLED_AFTER_PURCHASE' | 'PURCHASE_DELAYED' | 'NO_BUYER_EMAIL' | 'DELIVERY_FAILED'
 >;
 export interface RaisedReason {
   code: AcknowledgeableReason;
@@ -101,8 +100,8 @@ export const raise = (code: AcknowledgeableReason, about: unknown): RaisedReason
   facts: digestOf(about),
 });
 
-/** The codes of `reasons`, without those acknowledged before for the same facts. */
-async function codesToAdd(
+/** Saves the facts of `reasons`. Returns the codes without those whose facts were all acknowledged. */
+async function saveFacts(
   tx: Tx,
   orderId: string,
   reasons: NewReason[],
@@ -126,6 +125,25 @@ async function codesToAdd(
 }
 
 /**
+ * Notes who has seen the open facts of `codes`, and takes the codes off the order. Returns the ids
+ * of the facts. The caller has locked the order, and made sure that staff were shown them.
+ */
+export async function acknowledgeReasons(
+  tx: Tx,
+  orderId: string,
+  codes: AttentionReason[],
+  { actorId, now }: { actorId: string; now: Date },
+): Promise<string[]> {
+  const facts = await tx.attentionFact.updateManyAndReturn({
+    where: { orderId, code: { in: codes }, acknowledgedAt: null },
+    data: { acknowledgedById: actorId, acknowledgedAt: now },
+    select: { id: true },
+  });
+  await refreshOrderStatus(tx, orderId, { remove: codes });
+  return facts.map(({ id }) => id);
+}
+
+/**
  * Saves the status that follows from the order's units and payment. Call it after every change to
  * either, in the same transaction, which must have locked the order before the change: otherwise
  * two changes at once could each miss the other. Reasons in `remove` go first, then those in `add`
@@ -136,15 +154,31 @@ export async function refreshOrderStatus(
   orderId: string,
   { add = [], remove = [] }: { add?: NewReason[]; remove?: AttentionReason[] } = {},
 ): Promise<void> {
-  await refreshStatuses(tx, [orderId], remove, await codesToAdd(tx, orderId, add));
+  await forgetOpenFacts(tx, [orderId], remove);
+  await refreshStatuses(tx, [orderId], remove, await saveFacts(tx, orderId, add));
 }
 
 /** As `refreshOrderStatus`, for many orders with a fixed number of statements. */
-export const refreshOrderStatuses = (
+export async function refreshOrderStatuses(
   tx: Tx,
   orderIds: string[],
   { remove }: { remove: AttentionReason[] },
-): Promise<void> => refreshStatuses(tx, orderIds, remove, []);
+): Promise<void> {
+  await forgetOpenFacts(tx, orderIds, remove);
+  await refreshStatuses(tx, orderIds, remove, []);
+}
+
+/** For codes that have ended, so that staff aren't shown old facts when the code comes back. */
+async function forgetOpenFacts(
+  tx: Tx,
+  orderIds: string[],
+  codes: AttentionReason[],
+): Promise<void> {
+  if (codes.length === 0) return;
+  await tx.attentionFact.deleteMany({
+    where: { orderId: { in: orderIds }, code: { in: codes }, acknowledgedAt: null },
+  });
+}
 
 interface StatusRow {
   id: string;

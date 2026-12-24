@@ -27,6 +27,7 @@ import { OrderActions } from './order-actions.service.js';
 import { OrderLists } from './order-lists.service.js';
 
 const MAX_BULK = 500;
+const MAX_FACTS = 1000;
 
 const attentionCode = z.enum(ATTENTION_CODES);
 const email = z.email().max(254);
@@ -46,8 +47,13 @@ const listQuery = z.strictObject({
 const identifyInput = z.strictObject({ productId: id });
 const resendInput = z.strictObject({ orderIds: z.array(id).min(1).max(MAX_BULK) });
 const emailInput = z.strictObject({ email });
+const closeInput = z.strictObject({ reason: z.string().trim().pipe(text(500)) });
+/** Codes with the facts that the order's page showed for them. */
 const acknowledgeInput = z.strictObject({
-  codes: z.array(attentionCode).min(1).max(ATTENTION_CODES.length),
+  codes: z
+    .array(z.strictObject({ code: attentionCode, factIds: z.array(id).max(MAX_FACTS) }))
+    .min(1)
+    .max(ATTENTION_CODES.length),
 });
 
 const RETRY_REFUSALS: Record<RetryRefusal, string> = {
@@ -94,6 +100,18 @@ export class AdminOrdersController {
   @RequirePermission('orders.manage')
   buyHeldUnits(@CurrentUser() staff: CurrentStaff, @Param('id') orderId: string) {
     return this.actions.buyHeldUnits(parseInput(id, orderId), staff.id);
+  }
+
+  @Post(':id/close-held-units')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('orders.manage')
+  closeHeldUnits(
+    @CurrentUser() staff: CurrentStaff,
+    @Param('id') orderId: string,
+    @Body() body: unknown,
+  ) {
+    const { reason } = parseInput(closeInput, body);
+    return this.actions.closeHeldUnits(parseInput(id, orderId), reason, staff.id);
   }
 
   @Post(':id/items/:itemId/identify')

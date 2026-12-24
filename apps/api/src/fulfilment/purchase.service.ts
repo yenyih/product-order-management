@@ -127,7 +127,7 @@ export class PurchaseService {
     const { toLookUp } = await nextAttempt(this.db, unitId);
     const { sold, isComplete } = await this.findSold(toLookUp);
     if (sold.length > 0) {
-      await this.late.saveLatePurchases(unitId, sold);
+      await this.late.saveLatePurchases(unitId, sold, actorId);
       throw new RetryRefusedError('ALREADY_BOUGHT');
     }
     if (!isComplete) throw new RetryRefusedError('TRY_AGAIN_LATER');
@@ -344,7 +344,7 @@ export class PurchaseService {
     await this.late.inLockedUnit(unitId, async ({ tx, orderId, now }) => {
       const { count } = await tx.esimPurchase.updateMany({
         where: { id, status: 'FAILED' },
-        data: { providerOrderNo, boughtLateAt: null, failureReportedAt: now },
+        data: { providerOrderNo, boughtLateAt: null, failureDisprovedAt: null, failureReportedAt: now },
       });
       if (count > 0) await refreshOrder(tx, orderId, now);
     });

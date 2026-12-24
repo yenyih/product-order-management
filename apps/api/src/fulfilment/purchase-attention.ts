@@ -50,6 +50,28 @@ export async function findUnflaggedDelays(
 type PurchaseReason = 'PURCHASE_FAILED' | 'LATE_PURCHASE' | 'SURPLUS_ESIM';
 
 /**
+ * What to raise about purchases that the provider has just sold, if their unit is cancelled or
+ * refunded: each is an eSIM that no one gets. CANCELLED_AFTER_PURCHASE covers a unit that the channel
+ * cancelled after we had asked for it, but not once staff have acknowledged PURCHASE_FAILED since:
+ * then everyone believes that nothing was bought.
+ */
+export async function soldForEndedUnits(tx: Tx, purchaseIds: string[]): Promise<RaisedReason[]> {
+  const rows = await tx.$queryRaw<{ id: string; failureDisprovedAt: Date | null }[]>`
+    SELECT p.id, p."failureDisprovedAt" FROM "EsimPurchase" p
+    JOIN "EsimUnit" u ON u.id = p."unitId" JOIN "OrderItem" i ON i.id = u."orderItemId"
+    JOIN "Order" o ON o.id = i."orderId"
+    WHERE p.id = ANY(${purchaseIds}::uuid[]) AND u.status IN ('CANCELLED', 'REFUNDED') AND NOT (
+      (o."cancelledAt" IS NOT NULL OR i."cancelledAt" IS NOT NULL)
+      AND 'CANCELLED_AFTER_PURCHASE' = ANY(string_to_array(COALESCE(o."attentionReason", ''), ','))
+      AND NOT EXISTS (
+        SELECT 1 FROM "AttentionFact" f
+        WHERE f."orderId" = o.id AND f.code = 'PURCHASE_FAILED'
+          AND f."acknowledgedAt" >= LEAST(o."cancelledAt", i."cancelledAt")))
+    ORDER BY p.id`;
+  return rows.map((row) => raise('BOUGHT_FOR_ENDED_UNIT', [row.id, row.failureDisprovedAt]));
+}
+
+/**
  * Saves the order's status after a change to its purchases, with `add` and without the reasons
  * that no longer hold.
  */
@@ -60,25 +82,32 @@ export async function refreshOrder(
   add: (PurchaseReason | RaisedReason)[] = [],
 ): Promise<void> {
   const [found] = await tx.$queryRaw<
-    [{ failed: boolean; failures: string[]; late: string[]; surplus: string[] }]
+    [{ failed: boolean; failures: string[]; late: string[]; surplus: string[]; ended: boolean }]
   >`
     WITH unit AS (
       SELECT u.id, u.status FROM "EsimUnit" u JOIN "OrderItem" i ON i.id = u."orderItemId"
       WHERE i."orderId" = ${orderId}::uuid
     ), purchase AS (
-      SELECT p.id, p.status, p."boughtLateAt", p."resolvedAt"
+      SELECT p.id, p.status, p."boughtLateAt", p."failureDisprovedAt", p."resolvedAt",
+             p."providerOrderNo", unit.status AS unit_status
       FROM "EsimPurchase" p JOIN unit ON unit.id = p."unitId"
     )
     SELECT EXISTS (SELECT 1 FROM unit WHERE status = 'FAILED') AS failed,
       ARRAY(SELECT id || ' ' || COALESCE("resolvedAt"::text, '') FROM purchase
             WHERE status = 'FAILED' ORDER BY id) AS failures,
-      ARRAY(SELECT id::text FROM purchase WHERE "boughtLateAt" IS NOT NULL ORDER BY id) AS late,
-      ARRAY(SELECT id::text FROM purchase
-            WHERE status = 'SURPLUS' AND "boughtLateAt" IS NULL ORDER BY id) AS surplus`;
+      ARRAY(SELECT id || ' ' || "boughtLateAt" FROM purchase
+            WHERE "boughtLateAt" IS NOT NULL ORDER BY id) AS late,
+      ARRAY(SELECT id || ' ' || COALESCE("failureDisprovedAt"::text, '') FROM purchase
+            WHERE status = 'SURPLUS' AND "boughtLateAt" IS NULL ORDER BY id) AS surplus,
+      EXISTS (
+        SELECT 1 FROM purchase WHERE unit_status IN ('CANCELLED', 'REFUNDED') AND (
+          status IN ('SUCCEEDED', 'SURPLUS') OR "boughtLateAt" IS NOT NULL
+          OR (status = 'SUBMITTED' AND "providerOrderNo" IS NOT NULL))) AS ended`;
   const remove: AttentionReason[] = [];
   if (!found.failed) remove.push('PURCHASE_FAILED');
   if (found.late.length === 0) remove.push('LATE_PURCHASE');
   if (found.surplus.length === 0) remove.push('SURPLUS_ESIM');
+  if (!found.ended) remove.push('BOUGHT_FOR_ENDED_UNIT');
   if (!(await hasDelay(tx, orderId, now))) remove.push('PURCHASE_DELAYED');
   const about: Record<PurchaseReason, string[]> = {
     PURCHASE_FAILED: found.failures,

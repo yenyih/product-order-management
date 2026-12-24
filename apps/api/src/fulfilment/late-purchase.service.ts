@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { AuditService } from '../audit/audit.service.js';
 import { Clock } from '../clock.js';
 import { lockOrders, lockUnitPurchases, lockUnits } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
@@ -6,7 +7,7 @@ import type { Tx } from '../db/transaction.js';
 import type { EsimPurchase, UnitStatus } from '../generated/prisma/client.js';
 import type { OutboxEventInput } from '../outbox/events.js';
 import { OutboxService } from '../outbox/outbox.service.js';
-import { refreshOrder } from './purchase-attention.js';
+import { refreshOrder, soldForEndedUnits } from './purchase-attention.js';
 
 /** A purchase, and the provider's order for it. */
 export interface Sale {
@@ -44,6 +45,7 @@ export class LatePurchaseService {
     private readonly db: PrismaService,
     private readonly outbox: OutboxService,
     private readonly clock: Clock,
+    private readonly audit: AuditService,
   ) {}
 
   /** Runs `work` in a transaction that has locked the unit's order, the unit and its purchases. */
@@ -57,10 +59,25 @@ export class LatePurchaseService {
     });
   }
 
-  /** The provider has sold the eSIMs of these purchases, which are marked as failed. */
-  async saveLatePurchases(unitId: string, sales: Sale[]): Promise<void> {
+  /**
+   * The provider has sold the eSIMs of these purchases, which are marked as failed. `actorId` is the
+   * member of staff who found that out, by asking for another attempt.
+   */
+  async saveLatePurchases(unitId: string, sales: Sale[], actorId?: string): Promise<void> {
     const saved = await this.inLockedUnit(unitId, async (locked) => {
       const { tx, orderId, attempts, now } = locked;
+      if (actorId) {
+        await this.audit.record(tx, [
+          {
+            actorId,
+            action: 'order.retry_found_sale',
+            entity: 'Order',
+            entityId: orderId,
+            before: null,
+            after: { unitId, purchaseIds: sales.map(({ id }) => id) },
+          },
+        ]);
+      }
       const news = sales.filter((sale) => {
         const purchase = attempts.find(({ id }) => id === sale.id)!;
         // Otherwise it is resolved, or someone else has saved the same proof.
@@ -74,7 +91,8 @@ export class LatePurchaseService {
       if (news.length === 0) return null;
       await tx.$executeRaw`
         UPDATE "EsimPurchase" p SET "providerOrderNo" = sale.order_no,
-          "boughtLateAt" = ${now}::timestamptz, "failureReportedAt" = NULL, "updatedAt" = now()
+          "boughtLateAt" = ${now}::timestamptz, "failureDisprovedAt" = ${now}::timestamptz,
+          "failureReportedAt" = NULL, "updatedAt" = now()
         FROM unnest(
           ${news.map((sale) => sale.id)}::uuid[], ${news.map((sale) => sale.orderNo)}::text[]
         ) AS sale(id, order_no)
@@ -115,7 +133,7 @@ export class LatePurchaseService {
       data: { status: 'SUBMITTED', failureCode: null, resolvedAt: null, boughtLateAt: null },
     });
     await setUnitStatus(locked, 'PURCHASING');
-    await refreshOrder(tx, orderId, now);
+    await refreshOrder(tx, orderId, now, await soldForEndedUnits(tx, [late.id]));
     await this.markFinanceStale(locked);
     return true;
   }
@@ -138,12 +156,17 @@ export class LatePurchaseService {
         resolvedAt: now,
       },
     });
-    const { count: surplus } = await tx.esimPurchase.updateMany({
+    const surplus = await tx.esimPurchase.updateManyAndReturn({
       where: { unitId, boughtLateAt: { not: null } },
       data: { status: 'SURPLUS', boughtLateAt: null },
+      select: { id: true },
     });
     await setUnitStatus(locked, 'ISSUED');
-    await refreshOrder(tx, orderId, now, surplus > 0 ? ['SURPLUS_ESIM'] : []);
+    const soldIds = [purchaseId, ...surplus.map(({ id }) => id)];
+    await refreshOrder(tx, orderId, now, [
+      ...(surplus.length > 0 ? (['SURPLUS_ESIM'] as const) : []),
+      ...(await soldForEndedUnits(tx, soldIds)),
+    ]);
     const isDeliverable = await tx.esimUnit.count({
       where: { id: unitId, status: 'ISSUED', deliveryHold: false },
     });

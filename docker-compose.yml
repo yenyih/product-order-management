@@ -9,6 +9,7 @@ x-api: &api
     PROVIDER_CREATE_QPS: ${PROVIDER_CREATE_QPS:-10}
     WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3001}
     TRUST_PROXY: ${TRUST_PROXY:-}
+    SEED_LOCAL_USERS: ${SEED_LOCAL_USERS:-true}
     WEBSITE_API_KEY: ${WEBSITE_API_KEY:-local-only-website-key}
     MAX_UNITS_PER_ORDER: ${MAX_UNITS_PER_ORDER:-50}
     PROVIDER_BASE_URL: http://mocks:4000/openapi

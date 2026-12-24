@@ -106,7 +106,8 @@ export class OrderIntakeService {
         }
       }
       let replaced = false;
-      let differs = false;
+      /** What was reported instead of the stored contents, if those stay. */
+      let difference: unknown = null;
       /** Units that were waiting for a way to reach the buyer. */
       let ready: string[] = [];
       // A cancelled version only cancels, whatever else it says.
@@ -117,19 +118,21 @@ export class OrderIntakeService {
           ready = await readyUnits(tx, orderId);
         }
         const compared = await compare(tx, stored, order);
-        differs = compared.differs;
-        if (differs && order.channel === 'WEBSITE') throw new OrderConflictError();
-        replaced = (differs || compared.isOutdated) && (await canReplace(tx, stored));
+        if (compared.differs && order.channel === 'WEBSITE') throw new OrderConflictError();
+        replaced = (compared.differs || compared.isOutdated) && (await canReplace(tx, stored));
         if (replaced) await removeContents(tx, orderId, order);
         else if (await addMissingBuyer(tx, stored, order)) {
           settled.push('NO_BUYER_EMAIL');
           ready = await readyUnits(tx, orderId);
         }
-        if (differs && !replaced) reasons.push(raise('ORDER_CHANGED', compared.difference));
+        if (compared.differs && !replaced) {
+          difference = compared.difference;
+          reasons.push(raise('ORDER_CHANGED', difference));
+        }
       }
       if (created || replaced) {
-        const { hasUnknownSku } = await insertItems(tx, orderId, order);
-        if (hasUnknownSku) reasons.push('UNKNOWN_SKU');
+        const { unknown } = await insertItems(tx, orderId, order);
+        if (unknown.length > 0) reasons.push(raise('UNKNOWN_SKU', unknown));
         await insertUnits(tx, orderId);
       }
 
@@ -145,8 +148,10 @@ export class OrderIntakeService {
         });
         // Staff decide if the stored contents aren't the ones paid for and couldn't be replaced, or
         // if the order may have been served without us.
-        if (order.isLate) reasons.push('FIRST_SEEN_LATE');
-        if (order.isLate || (differs && !replaced)) await holdUnits(tx, orderId);
+        if (order.isLate) reasons.push(raise('FIRST_SEEN_LATE', order.paidAt));
+        // Staff may have acknowledged this difference before the payment, when nothing was held.
+        if (difference) reasons.push(raise('ORDER_CHANGED', ['held at payment', difference]));
+        if (order.isLate || difference) await holdUnits(tx, orderId);
         else purchaseIds = await insertPurchases(tx, orderId, order);
       } else if (order.paymentState === 'CANCELLED' && !stored.cancelledAt) {
         moved = true;
@@ -260,8 +265,10 @@ async function insertItems(
   tx: Tx,
   orderId: string,
   { channel, items }: NormalisedOrder,
-): Promise<{ hasUnknownSku: boolean }> {
-  const rows = await tx.$queryRaw<{ productId: string | null }[]>`
+): Promise<{ unknown: [lineId: string, sku: string][] }> {
+  const rows = await tx.$queryRaw<
+    { productId: string | null; externalLineId: string; sku: string }[]
+  >`
     INSERT INTO "OrderItem" ("orderId", "externalLineId", sku, "variationId", "productId",
                              "titleSnapshot", "unitPriceMyr", "priceIsEstimate", quantity)
     SELECT ${orderId}::uuid, i.line_id, i.sku, v.id, v."productId",
@@ -279,8 +286,13 @@ async function insertItems(
     LEFT JOIN "Listing" l ON l.id = v."listingId"
     LEFT JOIN "ListingOption" o1 ON o1.id = v."option1Id"
     LEFT JOIN "ListingOption" o2 ON o2.id = v."option2Id"
-    RETURNING "productId"`;
-  return { hasUnknownSku: rows.some((row) => row.productId === null) };
+    RETURNING "productId", "externalLineId", sku`;
+  return {
+    unknown: rows
+      .filter((row) => row.productId === null)
+      .map((row): [string, string] => [row.externalLineId, row.sku])
+      .sort(([a], [b]) => (a < b ? -1 : 1)),
+  };
 }
 
 /** Nothing more happens to these units. */

@@ -1,3 +1,4 @@
+import type { AttentionFact } from '../generated/prisma/client.js';
 import {
   canAcknowledge,
   type OrderAction,
@@ -16,8 +17,8 @@ const ATTENTION: Record<AttentionReason, { explanation: string; settledBy: Order
   ORDER_CHANGED: {
     explanation:
       'The marketplace now reports other items, quantities, prices or buyer details than we stored. ' +
-      'Compare the order with the marketplace. If units are on hold, buy them or wait until the order is cancelled.',
-    settledBy: ['buy-held-units', 'acknowledge'],
+      'Compare the order with the marketplace. If units are on hold, buy them, or close them without buying.',
+    settledBy: ['buy-held-units', 'close-held-units', 'acknowledge'],
   },
   CANCELLED_AFTER_PURCHASE: {
     explanation:
@@ -47,6 +48,12 @@ const ATTENTION: Record<AttentionReason, { explanation: string; settledBy: Order
       'The provider sold us two eSIMs for one unit. Claim a credit for the spare one, then acknowledge this.',
     settledBy: ['acknowledge'],
   },
+  BOUGHT_FOR_ENDED_UNIT: {
+    explanation:
+      'The provider sold us an eSIM for a unit that was already cancelled or refunded. It is not delivered. ' +
+      'Claim a credit for it, then acknowledge this.',
+    settledBy: ['acknowledge'],
+  },
   ESIM_CONFLICT: {
     explanation:
       'The provider reported an eSIM that belongs to another purchase, or another one than before. We kept ' +
@@ -68,8 +75,8 @@ const ATTENTION: Record<AttentionReason, { explanation: string; settledBy: Order
   FIRST_SEEN_LATE: {
     explanation:
       'The order was already shipped, finished or being returned when we first saw it paid. Someone may have ' +
-      'served the buyer without us, so nothing was bought. Check that before you buy.',
-    settledBy: ['buy-held-units', 'acknowledge'],
+      'served the buyer without us, so nothing was bought. Check that, then buy the eSIMs or close the order without buying.',
+    settledBy: ['buy-held-units', 'close-held-units', 'acknowledge'],
   },
   CONFIRM_FAILED: {
     explanation:
@@ -90,17 +97,26 @@ export const ATTENTION_CODES = Object.keys(ATTENTION) as AttentionReason[];
 export interface AttentionView {
   code: AttentionReason;
   explanation: string;
+  /** What it is about now. Whoever acknowledges the code names all of them. */
+  facts: { id: string; raisedAt: Date }[];
   /** Those of the possible actions that can settle it. */
   actions: OrderAction[];
 }
 
-export function attentionOf(order: OrderState): AttentionView[] {
+/** `facts` are all of the order's, the acknowledged ones too. */
+export function attentionOf(
+  order: OrderState,
+  facts: Pick<AttentionFact, 'id' | 'code' | 'createdAt' | 'acknowledgedAt'>[],
+): AttentionView[] {
   const possible = orderActions(order);
   return reasonsOf(order.attentionReason).map((code) => {
     const { explanation, settledBy } = ATTENTION[code];
     const actions = settledBy.filter((action) =>
       action === 'acknowledge' ? canAcknowledge(order, code) : possible.includes(action),
     );
-    return { code, explanation, actions };
+    const open = facts
+      .filter((fact) => fact.code === code && fact.acknowledgedAt === null)
+      .map(({ id, createdAt }) => ({ id, raisedAt: createdAt }));
+    return { code, explanation, facts: open, actions };
   });
 }

@@ -52,6 +52,12 @@ export class UsersController {
     return this.users.disable(staff, parseInput(id, userId));
   }
 
+  @Post(':id/enable')
+  @HttpCode(HttpStatus.OK)
+  enable(@CurrentUser() staff: CurrentStaff, @Param('id') userId: string): Promise<UserView> {
+    return this.users.enable(staff, parseInput(id, userId));
+  }
+
   @Post(':id/reset-password')
   @HttpCode(HttpStatus.OK)
   resetPassword(

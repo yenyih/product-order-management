@@ -448,6 +448,9 @@ model EsimPurchase {
   /// When we learnt that the provider sold this eSIM although the purchase is marked as FAILED. Only
   /// while another attempt that was sent keeps it from being reopened. Nothing may be bought then.
   boughtLateAt         DateTime?      @db.Timestamptz(3)
+  /// When a purchase marked as FAILED turned out to be sold after all. Unlike `boughtLateAt` it stays
+  /// for as long as that holds, so it tells one such sale from the next.
+  failureDisprovedAt   DateTime?      @db.Timestamptz(3)
   /// When the provider itself said that it couldn't issue the order. Null if only we gave up on it,
   /// so what the provider said before this can't bring the purchase back.
   failureReportedAt    DateTime?      @db.Timestamptz(3)
@@ -753,6 +756,7 @@ model LoginFailure {
   /// Not the email itself, as people also type passwords there. Null once that user got in, which
   /// starts the email's count again, but not the address's.
   emailHash String?
+  /// An IPv4 address, or the /64 of an IPv6 address.
   ip        String
   createdAt DateTime @default(now()) @db.Timestamptz(3)
 

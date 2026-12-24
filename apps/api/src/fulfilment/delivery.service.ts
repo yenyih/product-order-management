@@ -12,7 +12,7 @@ import { lockOrders, lockOrderUnits } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
 import type { Channel } from '../generated/prisma/client.js';
-import { reasonsOf, refreshOrderStatus } from '../orders/order-status.js';
+import { type AttentionReason, reasonsOf, refreshOrderStatus } from '../orders/order-status.js';
 import { RetryLater } from '../outbox/handlers.js';
 import { OutboxService } from '../outbox/outbox.service.js';
 import { markDelivered, NO_LONGER_COUNTS_PATTERN } from './deliveries.js';
@@ -231,13 +231,16 @@ export class DeliveryService {
         data: { status: 'SENT', sentAt: now, error: null },
       });
       const covered = new Set(unitIds);
-      const delivered = units
-        .filter((u) => covered.has(u.id) && u.status === 'ISSUED' && !u.deliveryHold)
+      const ready = units
+        .filter(({ status, deliveryHold }) => status === 'ISSUED' && !deliveryHold)
         .map(({ id }) => id);
       const isMisdirected =
         message.medium === 'EMAIL' && (await isOldAddress(tx, orderId, message));
-      if (delivered.length === 0 || isMisdirected) return;
-      await markDelivered(tx, this.outbox, { orderId, unitIds: delivered, now });
+      const delivered = isMisdirected ? [] : ready.filter((id) => covered.has(id));
+      // Another worker may have given up meanwhile. Without a ready unit no one has to act on that.
+      const settled: AttentionReason[] =
+        delivered.length === ready.length ? ['NO_BUYER_EMAIL', 'DELIVERY_FAILED'] : [];
+      await markDelivered(tx, this.outbox, { orderId, unitIds: delivered, now, settled });
     });
   }
 }

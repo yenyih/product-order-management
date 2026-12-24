@@ -800,7 +800,11 @@ describe('an order found after its purchase was marked as failed', () => {
     const sold = await sellWithLateReply(({ unitId }) =>
       db.esimUnit.update({ where: { id: unitId }, data: { status: 'REFUNDED' } }),
     );
-    await expectReopened(sold, { status: 'REFUNDED' });
+    await expectReopened(
+      sold,
+      { status: 'REFUNDED' },
+      { status: 'NEEDS_ATTENTION', attentionReason: 'BOUGHT_FOR_ENDED_UNIT' },
+    );
   });
 
   it('counts once when the same proof comes twice at once', async () => {

@@ -3,6 +3,7 @@ import { Body, Controller, Get, HttpCode, HttpStatus, Post, Req, Res } from '@ne
 import { z } from 'zod';
 import type { Role } from '../generated/prisma/client.js';
 import { parseInput } from '../http/api-error.js';
+import { clientAddress } from './client-address.js';
 import { type Permission, permissionsOf } from './permissions.js';
 import {
   AllowAnyone,
@@ -47,9 +48,7 @@ export class AuthController {
     @Res({ passthrough: true }) response: ServerResponse,
   ): Promise<StaffView> {
     const { email, password } = parseInput(loginInput, body);
-    // One address, however the connection writes it.
-    const ip = request.ip.replace(/^::ffff:/i, '');
-    const { token, user } = await this.sessions.login(email, password, ip);
+    const { token, user } = await this.sessions.login(email, password, clientAddress(request.ip));
     setSessionCookie(response, token, SESSION_SECONDS);
     return viewOf(user);
   }

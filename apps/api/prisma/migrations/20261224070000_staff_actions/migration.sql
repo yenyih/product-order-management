@@ -1,5 +1,7 @@
 ALTER TABLE "Order" ADD COLUMN "correctedEmail" TEXT;
 
+ALTER TABLE "EsimPurchase" ADD COLUMN "failureDisprovedAt" TIMESTAMPTZ(3);
+
 CREATE TABLE "AttentionFact" (
   "id" UUID NOT NULL DEFAULT uuid_v7(),
   "orderId" UUID NOT NULL,

@@ -17,6 +17,7 @@ const SENSITIVE_NAMES = [
   'qrCode',
   'iccid',
   'buyerEmail',
+  'buyerExternalId',
   'email',
 ];
 const SENSITIVE_KEYS = new Set(SENSITIVE_NAMES.map((name) => name.toLowerCase()));

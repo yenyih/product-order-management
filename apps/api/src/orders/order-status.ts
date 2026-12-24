@@ -23,13 +23,19 @@ export type AttentionReason =
   | 'ESIM_CONFLICT'
   /** A paid unit has waited 30 minutes for the outcome of its purchase. */
   | 'PURCHASE_DELAYED'
-  /** eSIMs are ready, and we have no address to email the order page link to. */
+  /**
+   * eSIMs are ready, and we can't reach the buyer: there is no address to email the order page link
+   * to, and no chat, or the marketplace refused the message. Staff send the link.
+   */
   | 'NO_BUYER_EMAIL'
   /** Already shipped, finished or being returned when we first saw it paid. Nothing was bought. */
   | 'FIRST_SEEN_LATE'
   /** The marketplace couldn't be told for 24 hours that the buyer has everything. */
   | 'CONFIRM_FAILED'
-  /** The email with the order page link can't be sent. Nothing is tried until the address changes. */
+  /**
+   * The email or chat message with the order page link can't be sent. Nothing is tried until the
+   * address changes.
+   */
   | 'DELIVERY_FAILED';
 
 /** `Order.attentionReason` with `reason` in it, after any earlier ones. */

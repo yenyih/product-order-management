@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { ChannelsModule } from '../channels/channels.module.js';
 import { ClockModule } from '../clock.js';
 import { OutboxModule } from '../outbox/outbox.module.js';
 import { ProviderModule } from '../provider/provider.module.js';
@@ -13,7 +14,7 @@ import { PurchaseService } from './purchase.service.js';
 import { ReconcileService } from './reconcile.service.js';
 
 @Module({
-  imports: [ClockModule, OutboxModule, ProviderModule],
+  imports: [ClockModule, OutboxModule, ProviderModule, ChannelsModule],
   providers: [
     LatePurchaseService,
     PurchaseService,

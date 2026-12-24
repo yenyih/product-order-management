@@ -8,9 +8,11 @@ import type { PaymentState } from '../orders/order-status.js';
 import { digestOf } from '../webhooks/digest.js';
 import {
   type BetweenPages,
+  type BuyerMessage,
   type ChannelAdapter,
   MalformedPushError,
   MarketplaceError,
+  MessageRefusedError,
   NotFoundError,
   type NormalisedRefund,
   type PublishInput,
@@ -169,6 +171,7 @@ const orderSchema = z.object({
 });
 const itemSchema = z.object({
   order_item_id: plainId,
+  buyer_id: idText.nullish(),
   sku: z.string(),
   name: z.string(),
   variation: z.string().nullish(),
@@ -313,6 +316,7 @@ export class LazadaAdapter implements ChannelAdapter {
       buyerName: shownName(name),
       // UNCONFIRMED: described only as "Digital delivery information". No other field has an address.
       buyerEmail: items.map((item) => realEmail(item.digital_delivery_info)).find(Boolean) ?? null,
+      buyerExternalId: items.map((item) => item.buyer_id).find(Boolean) ?? null,
       orderedAt: order.created_at,
       paidAt:
         paymentState === 'PAID' && paidTimes.length > 0 ? new Date(Math.max(...paidTimes)) : null,
@@ -515,6 +519,26 @@ export class LazadaAdapter implements ChannelAdapter {
     }
   }
 
+  /**
+   * /im/session/open and /im/message/send, a text message being template 1. A conversation belongs to
+   * an order, so the buyer's id isn't needed. UNCONFIRMED: whether links to other sites are let
+   * through, and which values of `err_code` there are besides 0 for success.
+   */
+  async messageBuyer({ externalOrderId, text }: BuyerMessage): Promise<void> {
+    const open = '/im/session/open';
+    const session = await this.get(open, { order_id: externalOrderId }).catch((error: unknown) => {
+      if (error instanceof MarketplaceError && error.code === ORDER_TOO_OLD_TO_CHAT) {
+        throw new MessageRefusedError(error.call, error.reason, error.code);
+      }
+      throw error;
+    });
+    const { session_id } = read(open, z.object({ session_id: idText }), session);
+    const send = '/im/message/send';
+    const reply = await this.post(send, { session_id, template_id: '1', txt: text });
+    const { err_code } = read(send, z.object({ err_code: idText }), reply);
+    if (err_code !== '0') throw new MessageRefusedError(send, plainCode(err_code));
+  }
+
   async fetchSettlement(externalOrderId: string): ReturnType<ChannelAdapter['fetchSettlement']> {
     const { created_at } = (await this.order(externalOrderId)).data;
     const transactions = await this.transactions(externalOrderId, created_at, 0);
@@ -585,7 +609,7 @@ export class LazadaAdapter implements ChannelAdapter {
       reply = await this.send(baseUrl, name, params, method, newToken);
     }
     if (reply.code === ORDER_UNKNOWN) throw new NotFoundError(name, reply.code);
-    if (reply.code) throw new MarketplaceError(name, reply.code);
+    if (reply.code) throw new MarketplaceError(name, reply.code, reply.code);
     return reply.body;
   }
 
@@ -642,6 +666,8 @@ export class LazadaAdapter implements ChannelAdapter {
 const REFRESH_TOKEN_REFUSED = 'IllegalRefreshToken';
 /** UNCONFIRMED: named after the one above, as no list of common errors is published. */
 const ACCESS_TOKEN_REFUSED = 'IllegalAccessToken';
+/** /im/session/open: "only order IDs created within 30 days can be used". */
+const ORDER_TOO_OLD_TO_CHAT = '-22';
 /** From the error lists of /order/get and /order/items/get. */
 const ORDER_UNKNOWN = '16';
 

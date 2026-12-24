@@ -13,6 +13,7 @@ import { MarketplaceFetches } from '../src/channels/marketplace-fetches.js';
 import { MarketplacePoller, POLL_SOURCES } from '../src/channels/poller.js';
 import { Clock } from '../src/clock.js';
 import type { PrismaService } from '../src/db/prisma.service.js';
+import { DeliveryService } from '../src/fulfilment/delivery.service.js';
 import { OrderIntakeService } from '../src/orders/order-intake.service.js';
 import { RetryLater } from '../src/outbox/handlers.js';
 import { OutboxService } from '../src/outbox/outbox.service.js';
@@ -441,8 +442,8 @@ describe.each(KITS)('$channel', (kit) => {
       expect(await fetchRow(id)).toMatchObject({ status: 'FAILED' });
     });
 
-    it('flags an order whose buyer has only a masked address', async () => {
-      await create({ buyerEmail: 'a***a@example.com', buyerName: 'A***a' });
+    it('flags an order whose buyer has only a masked address and no chat', async () => {
+      await create({ buyerEmail: 'a***a@example.com', buyerName: 'A***a', buyerId: '' });
       await pushed(1);
       await withWebhooks(async () =>
         expect((await order()).attentionReason).toBe('NO_BUYER_EMAIL'),
@@ -962,6 +963,133 @@ describe.each(KITS)('$channel', (kit) => {
       await expect(
         worker.handlers.handle('order.fulfilled', orderId, older),
       ).resolves.toBeUndefined();
+    });
+  });
+
+  describe('a buyer without an email', () => {
+    const state = () => mocks.marketplaceState(name);
+    /** Buys and issues the eSIM of a new order, and runs its jobs until `check` passes. */
+    const sell = async (check: () => Promise<void>, body: object = {}) => {
+      const id = await create({ buyerEmail: '', buyerId: '700700701', ...body });
+      await pushed(1);
+      await withWebhooks(check);
+      return id;
+    };
+    const issued = async () => {
+      const id = await create({ buyerEmail: '', buyerId: '700700701' });
+      await pushed(1);
+      await withWebhooks(async () => expect((await state()).messages).toHaveLength(1));
+      // Back to the moment before the message.
+      await db.deliveryAttempt.deleteMany();
+      await db.esimUnit.updateMany({ data: { status: 'ISSUED', deliveredAt: null } });
+      await db.order.updateMany({ data: { status: 'PROCESSING', channelConfirmedAt: null } });
+      await db.outboxEvent.deleteMany();
+      return { id, unitId: (await db.esimUnit.findFirstOrThrow()).id };
+    };
+    const deliver = (unitId: string) => worker.app.get(DeliveryService).deliver(unitId);
+    const attempts = () => db.deliveryAttempt.findMany({ orderBy: { id: 'asc' } });
+
+    it('gets the same link in the chat, and the marketplace is told', async () => {
+      const id = await sell(async () => expect((await order()).status).toBe('DELIVERED'));
+      const [message, ...others] = (await state()).messages;
+      expect(others).toEqual([]);
+      expect(message).toEqual({
+        buyerId: '700700701',
+        text: expect.stringMatching(/\/order\/[\w-]{43}\n/),
+      });
+      expect(message!.text).toContain(`Order ${id}: 1 eSIM is ready.`);
+      expect(message!.text).not.toContain('LPA:');
+      expect(await mocks.mails()).toEqual([]);
+      expect(await order()).toMatchObject({
+        buyerExternalId: '700700701',
+        attentionReason: null,
+        channelConfirmedAt: expect.any(Date),
+      });
+      expect(await attempts()).toMatchObject([{ medium: 'CHAT', status: 'SENT', error: null }]);
+      const all = JSON.stringify(Object.values(logs).flatMap((spy) => spy.mock.calls));
+      expect(all).not.toContain('700700701');
+      expect(all).not.toContain('eSIM is ready');
+      expect(all).not.toMatch(/\/order\/[\w-]{43}/);
+    });
+
+    it('gets an email instead as soon as there is an address', async () => {
+      await sell(async () => expect(await mocks.mails()).toHaveLength(0), { state: 'unpaid' });
+      await db.order.updateMany({ data: { buyerEmail: BUYER } });
+      const { externalOrderId } = await order();
+      await change(externalOrderId, { state: 'paid', updatedAt: Math.floor(Date.now() / 1000) + 1 });
+      await withWebhooks(async () => expect(await mocks.mails()).toHaveLength(1));
+      expect((await state()).messages).toEqual([]);
+    });
+
+    it('is left to staff once the marketplace refuses the message', async () => {
+      await mocks.clearScenarios();
+      const { id, unitId } = await issued();
+      await mocks.scenario(`${name}.chat`, 'refused');
+      expect(await deliver(unitId)).toBe('NO_EMAIL');
+      expect(await order()).toMatchObject({
+        status: 'NEEDS_ATTENTION',
+        attentionReason: 'NO_BUYER_EMAIL',
+      });
+      expect(await attempts()).toMatchObject([
+        { medium: 'CHAT', status: 'FAILED', error: expect.stringMatching(/^CHAT: [\w-]+$/) },
+      ]);
+      // Neither another job nor the sweep tries again.
+      expect(await deliver(unitId)).toBe('NO_EMAIL');
+      expect((await state()).messages).toHaveLength(1);
+      await db.$executeRaw`UPDATE "EsimUnit" SET "updatedAt" = now() - interval '1 hour'`;
+      await db.$executeRaw`UPDATE "DeliveryAttempt" SET "updatedAt" = now() - interval '1 hour'`;
+      expect((await worker.app.get(Sweeper).runOnce()).deliveries).toBe(0);
+
+      // An address that comes later is used.
+      const intake = worker.app.get(OrderIntakeService);
+      const version = await worker.app.get(ChannelAdapters).of(channel).fetchOrder(id);
+      await intake.upsert({ ...version, buyerEmail: BUYER });
+      expect((await order()).attentionReason).toBeNull();
+      await worker.runAllJobs();
+      expect(await mocks.mails()).toMatchObject([{ to: BUYER }]);
+      expect((await order()).status).toBe('DELIVERED');
+    });
+
+    it.each(['fail', 'rate_limited', 'timeout_after_accept'])(
+      'is written to again after %s, for 24 hours',
+      async (behaviour) => {
+        const { unitId } = await issued();
+        await mocks.scenario(`${name}.chat`, behaviour, 10);
+        await expect(deliver(unitId)).rejects.toMatchObject({ name: 'MarketplaceError' });
+        expect((await order()).attentionReason).toBeNull();
+        await db.$executeRaw`UPDATE "EsimUnit" SET "updatedAt" = now() - interval '1 hour'`;
+        await db.$executeRaw`UPDATE "DeliveryAttempt" SET "updatedAt" = now() - interval '1 hour'`;
+        expect((await worker.app.get(Sweeper).runOnce()).deliveries).toBe(1);
+        shift = DAY + MINUTE;
+        await expect(deliver(unitId)).rejects.toBeInstanceOf(UnrecoverableError);
+        expect((await order()).attentionReason).toBe('DELIVERY_FAILED');
+        expect(await deliver(unitId)).toBe('HELD');
+      },
+    );
+
+    it('has a new 24 hours for an email after the chat failed', async () => {
+      const { id, unitId } = await issued();
+      await mocks.scenario(`${name}.chat`, 'fail', 10);
+      await deliver(unitId).catch(() => {});
+      const version = await worker.app.get(ChannelAdapters).of(channel).fetchOrder(id);
+      await worker.app.get(OrderIntakeService).upsert({ ...version, buyerEmail: BUYER });
+      shift = DAY + MINUTE;
+      await mocks.scenario('mail', 'fail');
+      await expect(deliver(unitId)).rejects.toThrow('MAIL_HTTP_500');
+      expect((await order()).attentionReason).toBeNull();
+    });
+
+    it('is not written to twice at once, and a dead sender is taken over', async () => {
+      const { unitId } = await issued();
+      await db.deliveryAttempt.create({ data: { unitId, medium: 'CHAT' } });
+      await expect(deliver(unitId)).rejects.toBeInstanceOf(RetryLater);
+      shift = 3 * MINUTE;
+      expect(await deliver(unitId)).toBe('SENT');
+      expect(await attempts()).toMatchObject([
+        { status: 'FAILED', error: 'TAKEN_OVER' },
+        { medium: 'CHAT', status: 'SENT' },
+      ]);
+      expect((await state()).messages).toHaveLength(2);
     });
   });
 

@@ -716,6 +716,28 @@ describe('marketplace orders', () => {
     expect(othersAfter).toEqual(others);
   });
 
+  it('keeps the id to reach the buyer by, also one that arrives later', async () => {
+    await intake.upsert(shopee(UNPAID));
+    await intake.upsert(shopee({ buyerExternalId: '77' }));
+    expect(await onlyOrder()).toMatchObject({ buyerExternalId: '77', attentionReason: null });
+    const before = await everything();
+    await intake.upsert(shopee());
+    expect(await everything()).toEqual(before);
+    await intake.upsert(shopee({ externalOrderId: 'S-2', buyerExternalId: '78' }));
+    expect(await db.order.count({ where: { buyerExternalId: '78' } })).toBe(1);
+  });
+
+  it('delivers what is ready once there is a way to reach the buyer', async () => {
+    await intake.upsert(shopee());
+    await db.esimUnit.updateMany({ data: { status: 'ISSUED' } });
+    await db.order.updateMany({
+      data: { attentionReason: 'NO_BUYER_EMAIL', status: 'NEEDS_ATTENTION' },
+    });
+    await intake.upsert(shopee({ buyerExternalId: '77' }));
+    expect((await onlyOrder()).attentionReason).toBeNull();
+    expect(await db.outboxEvent.count({ where: { type: 'esim.issued' } })).toBe(2);
+  });
+
   it('fills in no buyer details of a cancelled order', async () => {
     await intake.upsert(shopee(CANCELLED));
     await intake.upsert(shopee({ buyerName: 'Test Buyer' }));

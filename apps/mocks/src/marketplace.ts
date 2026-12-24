@@ -31,6 +31,8 @@ export interface MarketOrder {
   /** `unpaid`, `paid`, `cancelling`, `cancelled`, `completed`, or the marketplace's own word. */
   state: string;
   currency: string;
+  /** Digits, or '' if the marketplace hides it. */
+  buyerId: string;
   buyerName: string;
   buyerEmail: string;
   createdAt: number;
@@ -112,6 +114,8 @@ export abstract class MarketplaceMock {
   protected prices = new Map<string, string>();
   protected published = new Map<string, unknown>();
   protected confirmed: string[] = [];
+  /** Chat messages passed on to buyers, oldest first. */
+  protected messages: { buyerId: string; text: string }[] = [];
   /** The paths called, oldest first. */
   private calls: string[] = [];
   private usedRefreshTokens = new Set<string>();
@@ -170,6 +174,7 @@ export abstract class MarketplaceMock {
       prices: Object.fromEntries(this.prices),
       published: Object.fromEntries(this.published),
       confirmed: this.confirmed,
+      messages: this.messages,
       listings: [...this.listed().values()],
     };
   }
@@ -184,6 +189,7 @@ export abstract class MarketplaceMock {
     this.prices.clear();
     this.published.clear();
     this.confirmed = [];
+    this.messages = [];
     this.calls = [];
     this.pushes = [];
     this.usedRefreshTokens.clear();
@@ -247,6 +253,7 @@ export abstract class MarketplaceMock {
     items,
     state = 'paid',
     currency = 'MYR',
+    buyerId = String(randomInt(1e8, 1e9)),
     buyerName = 'Aina Rahman',
     buyerEmail = '',
     extra = {},
@@ -262,6 +269,7 @@ export abstract class MarketplaceMock {
       id: behaviour === 'large_ids' ? this.largeOrderId() : this.newOrderId(),
       state: String(state),
       currency: String(currency),
+      buyerId: String(buyerId),
       buyerName: String(buyerName),
       buyerEmail: String(buyerEmail),
       createdAt: at,

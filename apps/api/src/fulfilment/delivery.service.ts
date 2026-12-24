@@ -1,10 +1,18 @@
 import { createHash, createHmac } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { UnrecoverableError } from 'bullmq';
+import {
+  type BuyerMessage,
+  type ChannelAdapter,
+  MarketplaceError,
+  MessageRefusedError,
+} from '../channels/channel-adapter.js';
+import { ChannelAdapters } from '../channels/channels.module.js';
 import { Clock } from '../clock.js';
 import { orderPageConfig } from '../config.js';
 import { lockOrders, lockOrderUnits } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
+import type { Channel } from '../generated/prisma/client.js';
 import { refreshOrderStatus } from '../orders/order-status.js';
 import { RetryLater } from '../outbox/handlers.js';
 import { OutboxService } from '../outbox/outbox.service.js';
@@ -12,8 +20,8 @@ import { orderOfUnit } from './late-purchase.service.js';
 import { type Mail, MailError, Mailer } from './mailer.js';
 
 /**
- * `HELD`: the unit is on hold, cancelled, refunded or not issued yet, or the order's email was
- * given up.
+ * `HELD`: the unit is on hold, cancelled, refunded or not issued yet, or the order's message was
+ * given up. `NO_EMAIL`: there is no way to reach the buyer, and staff send the link.
  */
 export type DeliveryResult = 'SENT' | 'HELD' | 'NO_EMAIL' | 'ALREADY_SENT';
 
@@ -29,15 +37,28 @@ const REFUSED_FOR_GOOD = /^MAIL_HTTP_4(?!08|29)\d\d$/;
 /** What the database stores instead of the token. */
 export const hashPageToken = (token: string) => createHash('sha256').update(token).digest('hex');
 
-/** One email to send, with the attempts recorded for it. */
+/** An email, or a message in the marketplace's chat if there is no address. */
+type Message =
+  | { medium: 'EMAIL'; mail: Mail }
+  | { medium: 'CHAT'; adapter: ChatAdapter; message: BuyerMessage };
+type ChatAdapter = Required<Pick<ChannelAdapter, 'messageBuyer'>>;
+
+/** One message to send, with the attempts recorded for it. */
 interface Claim {
   orderId: string;
   unitIds: string[];
   attemptIds: string[];
-  mail: Mail;
+  message: Message;
 }
 
-/** Emails buyers the link to their order page, and never the eSIM itself. */
+/** Why a send failed, as a code that is safe to log and to store. */
+interface Failure {
+  code: string;
+  /** Sending again would change nothing. */
+  isFinal: boolean;
+}
+
+/** Sends buyers the link to their order page, and never the eSIM itself. */
 @Injectable()
 export class DeliveryService {
   private readonly logger = new Logger(DeliveryService.name);
@@ -48,28 +69,44 @@ export class DeliveryService {
     private readonly mailer: Mailer,
     private readonly outbox: OutboxService,
     private readonly clock: Clock,
+    private readonly adapters: ChannelAdapters,
   ) {}
 
   /**
-   * Sends one email for all units of this unit's order that are ready now, and marks them
-   * delivered. Throws `RetryLater` while another worker is sending for the order, and `MailError`
-   * if the send fails, or `UnrecoverableError` if it also flags the order `DELIVERY_FAILED`. A
-   * crash between sending and saving repeats the email, with the same link.
+   * Sends one message for all units of this unit's order that are ready now, and marks them
+   * delivered. Throws `RetryLater` while another worker is sending for the order, and `MailError` or
+   * `MarketplaceError` if the send fails, or `UnrecoverableError` if it also flags the order
+   * `DELIVERY_FAILED`. A crash between sending and saving repeats the message, with the same link.
    */
   async deliver(unitId: string): Promise<DeliveryResult> {
     const claim = await this.claim(unitId);
     if (typeof claim === 'string') return claim;
     try {
-      await this.mailer.send(claim.mail);
+      await this.send(claim.message);
     } catch (error) {
-      const code = error instanceof MailError ? error.message : 'MAIL_ERROR';
-      if (!(await this.recordFailure(claim, code))) throw error;
-      this.logger.error(`Order ${claim.orderId}: gave up on the email: ${code}`);
-      throw new UnrecoverableError(code);
+      const failure = failureOf(claim.message, error);
+      const flag = await this.recordFailure(claim, failure);
+      if (!flag) throw error;
+      const what = `Order ${claim.orderId}: gave up on the ${NAMES[claim.message.medium]}`;
+      if (flag === 'NO_BUYER_EMAIL') {
+        this.logger.warn(`${what}: ${failure.code}. Staff send the link`);
+        return 'NO_EMAIL';
+      }
+      this.logger.error(`${what}: ${failure.code}`);
+      throw new UnrecoverableError(failure.code);
     }
     await this.complete(claim);
-    this.logger.log(`Order ${claim.orderId}: link emailed, units covered: ${claim.unitIds.length}`);
+    const { orderId, unitIds, message } = claim;
+    this.logger.log(
+      `Order ${orderId}: link sent by ${NAMES[message.medium]}, units covered: ${unitIds.length}`,
+    );
     return 'SENT';
+  }
+
+  private send(message: Message): Promise<void> {
+    return message.medium === 'EMAIL'
+      ? this.mailer.send(message.mail)
+      : message.adapter.messageBuyer(message.message);
   }
 
   /**
@@ -101,10 +138,20 @@ export class DeliveryService {
       if (unit.status !== 'ISSUED' || unit.deliveryHold) return 'HELD';
       const order = await tx.order.findUniqueOrThrow({
         where: { id: orderId },
-        select: { buyerEmail: true, externalOrderId: true, attentionReason: true },
+        select: {
+          channel: true,
+          buyerEmail: true,
+          buyerExternalId: true,
+          externalOrderId: true,
+          attentionReason: true,
+        },
       });
-      if (order.attentionReason?.split(',').includes('DELIVERY_FAILED')) return 'HELD';
-      if (!order.buyerEmail) {
+      const reasons = order.attentionReason?.split(',') ?? [];
+      if (reasons.includes('DELIVERY_FAILED')) return 'HELD';
+      // The marketplace has already refused a message, or there was no one to send it to.
+      const chat = reasons.includes('NO_BUYER_EMAIL') ? null : this.chatOf(order.channel);
+      const medium = order.buyerEmail ? 'EMAIL' : chat && order.buyerExternalId ? 'CHAT' : null;
+      if (!medium) {
         await refreshOrderStatus(tx, orderId, { add: ['NO_BUYER_EMAIL'] });
         return 'NO_EMAIL';
       }
@@ -126,24 +173,33 @@ export class DeliveryService {
         data: { status: 'FAILED', error: 'TAKEN_OVER' },
       });
       const attempts = await tx.deliveryAttempt.createManyAndReturn({
-        data: unitIds.map((id) => ({ unitId: id, medium: 'EMAIL' as const, createdAt: now })),
+        data: unitIds.map((id) => ({ unitId: id, medium, createdAt: now })),
         select: { id: true },
       });
+      const { externalOrderId, buyerEmail, buyerExternalId } = order;
       const link = await this.createPageLink(orderId);
-      return {
-        orderId,
-        unitIds,
-        attemptIds: attempts.map(({ id }) => id),
-        mail: readyMail(order.buyerEmail, order.externalOrderId, unitIds.length, link),
-      };
+      const { subject, text } = readyMessage(externalOrderId, unitIds.length, link);
+      const message: Message =
+        medium === 'EMAIL'
+          ? { medium, mail: { to: buyerEmail!, subject, text } }
+          : { medium, adapter: chat!, message: { externalOrderId, buyerId: buyerExternalId!, text } };
+      return { orderId, unitIds, attemptIds: attempts.map(({ id }) => id), message };
     });
   }
 
-  /** Marks the attempts failed. True if the order is now flagged, and no one should try again. */
+  /** Null for a channel without a chat. */
+  private chatOf(channel: Channel): ChatAdapter | null {
+    if (channel === 'WEBSITE') return null;
+    const adapter = this.adapters.of(channel);
+    return hasChat(adapter) ? adapter : null;
+  }
+
+  /** Marks the attempts failed. Returns the order's new flag if no one should try again. */
   private recordFailure(
-    { orderId, unitIds, attemptIds, mail }: Claim,
-    code: string,
-  ): Promise<boolean> {
+    { orderId, unitIds, attemptIds, message }: Claim,
+    { code, isFinal }: Failure,
+  ): Promise<'NO_BUYER_EMAIL' | 'DELIVERY_FAILED' | null> {
+    const address = message.medium === 'EMAIL' ? message.mail.to : null;
     return this.db.runInTransaction(async (tx) => {
       await lockOrders(tx, [orderId]);
       const units = await lockOrderUnits(tx, orderId);
@@ -152,7 +208,7 @@ export class DeliveryService {
         data: { status: 'FAILED', error: code },
       });
       // Taken over: the other worker decides.
-      if (count === 0) return false;
+      if (count === 0) return null;
       const { buyerEmail } = await tx.order.findUniqueOrThrow({
         where: { id: orderId },
         select: { buyerEmail: true },
@@ -162,25 +218,28 @@ export class DeliveryService {
         (u) => covered.has(u.id) && u.status === 'ISSUED' && !u.deliveryHold,
       );
       // Held or cancelled meanwhile, or the address has changed: nothing to flag.
-      if (!isWaiting || buyerEmail !== mail.to) return false;
-      if (!REFUSED_FOR_GOOD.test(code)) {
-        // The first try for these units since their last email, at the address they have now.
+      if (!isWaiting || buyerEmail !== address) return null;
+      if (!isFinal) {
+        // The first try for these units since their last message, at the address they have now.
         const [tries] = await tx.$queryRaw<[{ first: Date }]>`
           SELECT min("createdAt") AS first FROM "DeliveryAttempt"
           WHERE "unitId" = ANY(${unitIds}::uuid[]) AND status = 'FAILED'
+            AND medium = ${message.medium}::"DeliveryMedium"
             AND error IS DISTINCT FROM 'OLD_ADDRESS'
             AND "createdAt" > COALESCE((
               SELECT max("createdAt") FROM "DeliveryAttempt"
               WHERE "unitId" = ANY(${unitIds}::uuid[]) AND status = 'SENT'), '-infinity')`;
         const now = await this.clock.now(tx);
-        if (now.getTime() - tries.first.getTime() < GIVE_UP_AFTER_MS) return false;
+        if (now.getTime() - tries.first.getTime() < GIVE_UP_AFTER_MS) return null;
       }
-      await refreshOrderStatus(tx, orderId, { add: ['DELIVERY_FAILED'] });
-      return true;
+      // A refused chat is no way to reach the buyer. An address that comes later is.
+      const flag = isFinal && message.medium === 'CHAT' ? 'NO_BUYER_EMAIL' : 'DELIVERY_FAILED';
+      await refreshOrderStatus(tx, orderId, { add: [flag] });
+      return flag;
     });
   }
 
-  /** Saves that the email was sent. A unit held or refunded meanwhile isn't marked delivered. */
+  /** Saves that the message was sent. A unit held or refunded meanwhile isn't marked delivered. */
   private complete({ orderId, unitIds, attemptIds }: Claim): Promise<void> {
     return this.db.runInTransaction(async (tx) => {
       await lockOrders(tx, [orderId]);
@@ -220,11 +279,24 @@ export class DeliveryService {
   }
 }
 
+const NAMES = { EMAIL: 'email', CHAT: 'chat message' } as const;
+
+const hasChat = (adapter: ChannelAdapter): adapter is ChannelAdapter & ChatAdapter =>
+  adapter.messageBuyer !== undefined;
+
+function failureOf({ medium }: Message, error: unknown): Failure {
+  if (medium === 'EMAIL') {
+    const code = error instanceof MailError ? error.message : 'MAIL_ERROR';
+    return { code, isFinal: REFUSED_FOR_GOOD.test(code) };
+  }
+  const reason = error instanceof MarketplaceError ? error.reason : 'unknown error';
+  return { code: `CHAT: ${reason}`, isFinal: error instanceof MessageRefusedError };
+}
+
 /** Names no address and no eSIM: the link is the only way to the QR codes. */
-function readyMail(to: string, orderNo: string, count: number, link: string): Mail {
+function readyMessage(orderNo: string, count: number, link: string): Omit<Mail, 'to'> {
   const [esims, are] = count === 1 ? ['eSIM', 'is'] : ['eSIMs', 'are'];
   return {
-    to,
     subject: `Your ${esims} ${are} ready (order ${orderNo})`,
     text: [
       `Order ${orderNo}: ${count} ${esims} ${are} ready.`,

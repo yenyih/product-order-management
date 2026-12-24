@@ -18,6 +18,8 @@ export type NormalisedOrder = {
   paymentState: PaymentState;
   buyerName: string | null;
   buyerEmail: string | null;
+  /** For the marketplace's chat. */
+  buyerExternalId?: string | null;
   orderedAt: Date;
   paidAt: Date | null;
   /**
@@ -96,7 +98,7 @@ export class OrderIntakeService {
       }
       let replaced = false;
       let differs = false;
-      /** Units that were waiting for the buyer's email address. */
+      /** Units that were waiting for a way to reach the buyer. */
       let ready: string[] = [];
       // A cancelled version only cancels, whatever else it says.
       if (!created && !isOld && order.paymentState !== 'CANCELLED') {
@@ -211,11 +213,11 @@ const grossOf = ({ items }: NormalisedOrder): string =>
  */
 async function insertOrder(tx: Tx, order: NormalisedOrder): Promise<boolean> {
   const inserted = await tx.$executeRaw`
-    INSERT INTO "Order" (channel, "externalOrderId", "buyerName", "buyerEmail", "grossMyr",
-                         "usdMyrRate", "orderedAt")
+    INSERT INTO "Order" (channel, "externalOrderId", "buyerName", "buyerEmail",
+                         "buyerExternalId", "grossMyr", "usdMyrRate", "orderedAt")
     SELECT ${order.channel}::"Channel", ${order.externalOrderId}, ${order.buyerName},
-           ${order.buyerEmail}, ${grossOf(order)}::numeric, "usdMyrRate",
-           ${order.orderedAt}::timestamptz
+           ${order.buyerEmail}, ${order.buyerExternalId ?? null}, ${grossOf(order)}::numeric,
+           "usdMyrRate", ${order.orderedAt}::timestamptz
     FROM "PricingSetting" ORDER BY "effectiveFrom" DESC, id DESC LIMIT 1
     ON CONFLICT (channel, "externalOrderId") DO NOTHING`;
   return inserted === 1;
@@ -223,12 +225,20 @@ async function insertOrder(tx: Tx, order: NormalisedOrder): Promise<boolean> {
 
 type StoredOrder = Pick<
   Order,
-  'id' | 'buyerName' | 'buyerEmail' | 'orderedAt' | 'paidAt' | 'cancelledAt' | 'attentionReason'
+  | 'id'
+  | 'buyerName'
+  | 'buyerEmail'
+  | 'buyerExternalId'
+  | 'orderedAt'
+  | 'paidAt'
+  | 'cancelledAt'
+  | 'attentionReason'
 >;
 
 async function lockOrder(tx: Tx, order: NormalisedOrder): Promise<StoredOrder> {
   const [stored] = await tx.$queryRaw<StoredOrder[]>`
-    SELECT id, "buyerName", "buyerEmail", "orderedAt", "paidAt", "cancelledAt", "attentionReason"
+    SELECT id, "buyerName", "buyerEmail", "buyerExternalId", "orderedAt", "paidAt", "cancelledAt",
+           "attentionReason"
     FROM "Order"
     WHERE channel = ${order.channel}::"Channel" AND "externalOrderId" = ${order.externalOrderId}
     FOR UPDATE`;
@@ -465,8 +475,8 @@ function isSameBuyer(stored: StoredOrder, order: NormalisedOrder): boolean {
 }
 
 /**
- * Fills in buyer details that the stored order doesn't have yet. True if the order now has an
- * email address and had none.
+ * Fills in buyer details that the stored order doesn't have yet. True if there is now a way to
+ * reach the buyer that wasn't there: an email address, or without one the marketplace's chat.
  */
 async function addMissingBuyer(
   tx: Tx,
@@ -475,10 +485,16 @@ async function addMissingBuyer(
 ): Promise<boolean> {
   const buyerName = stored.buyerName ?? order.buyerName;
   const buyerEmail = stored.buyerEmail ?? order.buyerEmail;
-  const isComplete = buyerName === stored.buyerName && buyerEmail === stored.buyerEmail;
+  const buyerExternalId = stored.buyerExternalId ?? order.buyerExternalId ?? null;
+  const hasNewEmail = buyerEmail !== stored.buyerEmail;
+  const hasNewId = buyerExternalId !== stored.buyerExternalId;
+  const isComplete = buyerName === stored.buyerName && !hasNewEmail && !hasNewId;
   if (stored.cancelledAt || isComplete) return false;
-  await tx.order.update({ where: { id: stored.id }, data: { buyerName, buyerEmail } });
-  return buyerEmail !== stored.buyerEmail;
+  await tx.order.update({
+    where: { id: stored.id },
+    data: { buyerName, buyerEmail, buyerExternalId },
+  });
+  return hasNewEmail || (hasNewId && buyerEmail === null);
 }
 
 /**
@@ -551,6 +567,8 @@ async function removeContents(tx: Tx, orderId: string, order: NormalisedOrder): 
   await tx.$executeRaw`
     UPDATE "Order" SET "grossMyr" = ${grossOf(order)}::numeric,
       "buyerName" = COALESCE(${order.buyerName}, "buyerName"),
-      "buyerEmail" = COALESCE(${order.buyerEmail}, "buyerEmail"), "updatedAt" = now()
+      "buyerEmail" = COALESCE(${order.buyerEmail}, "buyerEmail"),
+      "buyerExternalId" = COALESCE(${order.buyerExternalId ?? null}, "buyerExternalId"),
+      "updatedAt" = now()
     WHERE id = ${orderId}::uuid`;
 }

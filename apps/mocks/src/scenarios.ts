@@ -26,7 +26,7 @@ const ISSUE_FAIL = /^issue_fail:(?!0000)\d{4}$/;
 
 /** A marketplace's calls, and what each can do. `fail` is an HTTP 500, as in an outage. */
 const MARKETPLACE_TARGET =
-  /^(shopee|lazada)\.(token|orders|refunds|products|finance|fulfil|push|new_order)$/;
+  /^(shopee|lazada)\.(token|orders|refunds|products|finance|fulfil|chat|push|new_order)$/;
 const MARKETPLACE_BEHAVIOURS = [
   'success',
   'fail',
@@ -34,6 +34,8 @@ const MARKETPLACE_BEHAVIOURS = [
   'token_expired',
   'timeout_after_accept',
 ];
+/** `refused`: the marketplace doesn't pass the message on, however often it is sent. */
+const CHAT_BEHAVIOURS = [...MARKETPLACE_BEHAVIOURS, 'refused'];
 /** For `lazada.fulfil`: the reply says nothing about one of the items. */
 const FULFIL_BEHAVIOURS = [...MARKETPLACE_BEHAVIOURS, 'missing_result'];
 /** `minimal_push`: only what a push can't do without, and none of its other fields. */
@@ -80,13 +82,16 @@ function marketplaceProblem(target: string, behaviour: string): string | undefin
   if (target === 'shopee.new_order' && behaviour === 'not_digital') {
     return 'Shopee does not say whether an item is digital';
   }
-  const known = target.endsWith('.push')
-    ? PUSH_BEHAVIOURS
-    : target.endsWith('.new_order')
-      ? NEW_ORDER_BEHAVIOURS
-      : target === 'lazada.fulfil'
-        ? FULFIL_BEHAVIOURS
-        : MARKETPLACE_BEHAVIOURS;
+  const own: Record<string, string[]> = {
+    'shopee.push': PUSH_BEHAVIOURS,
+    'lazada.push': PUSH_BEHAVIOURS,
+    'shopee.new_order': NEW_ORDER_BEHAVIOURS,
+    'lazada.new_order': NEW_ORDER_BEHAVIOURS,
+    'shopee.chat': CHAT_BEHAVIOURS,
+    'lazada.chat': CHAT_BEHAVIOURS,
+    'lazada.fulfil': FULFIL_BEHAVIOURS,
+  };
+  const known = own[target] ?? MARKETPLACE_BEHAVIOURS;
   return known.includes(behaviour) ? undefined : `behaviour must be one of ${known.join(', ')}`;
 }
 

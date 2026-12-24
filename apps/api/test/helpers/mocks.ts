@@ -14,6 +14,7 @@ export interface MarketplaceState {
   prices: Record<string, string>;
   published: Record<string, unknown>;
   confirmed: string[];
+  messages: { buyerId: string; text: string }[];
   listings: { itemId: string; skuId: string; sku: string; price: string }[];
 }
 

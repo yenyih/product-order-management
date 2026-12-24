@@ -65,6 +65,7 @@ export class ShopeeMock extends MarketplaceMock {
     'POST /api/v2/product/add_item': ['products', (params) => this.addItem(params)],
     'POST /api/v2/product/init_tier_variation': ['products', (params) => this.addModels(params)],
     'POST /api/v2/product/update_price': ['products', (params) => this.updatePrice(params)],
+    'POST /api/v2/sellerchat/send_message': ['chat', (params) => this.sendMessage(params)],
     'GET /api/v2/payment/get_escrow_detail': ['finance', (params) => this.escrow(params)],
   };
 
@@ -101,7 +102,7 @@ export class ShopeeMock extends MarketplaceMock {
         return failed('invalid_acceess_token', 'Invalid access_token, please have a check.', 403);
       }
       if (query.get('shop_id') !== shopId) return failed('error_shop', 'shopid is invalid');
-      reply = endpoint![1]({ ...Object.fromEntries(query), ...parseObject(text) });
+      reply = endpoint![1]({ ...Object.fromEntries(query), ...parseObject(text), behaviour });
     }
     return behaviour === 'timeout_after_accept' ? 'hang' : reply;
   }
@@ -214,6 +215,7 @@ export class ShopeeMock extends MarketplaceMock {
       order_list: found.map((order) => {
         const optional: Record<string, unknown> = {
           buyer_username: order.buyerName,
+          buyer_user_id: order.buyerId ? idNumber(order.buyerId) : null,
           pay_time: order.paidAt ?? null,
           total_amount: order.paidAt ? Number(grossOf(order).toFixed(2)) : null,
           item_list: order.items.map(shopeeItem),
@@ -323,6 +325,18 @@ export class ShopeeMock extends MarketplaceMock {
         .filter((each) => !isGood(each))
         .map(({ model_id }) => ({ model_id, failed_reason: 'Wrong model_id.' })),
     });
+  }
+
+  /** Not in Shopee's public documentation: see ShopeeAdapter.messageBuyer. */
+  private sendMessage({ to_id, message_type, content, behaviour }: Params): ApiReply {
+    const { text } = (content ?? {}) as { text?: unknown };
+    const isKnown = [...this.orders.values()].some(({ buyerId }) => buyerId === String(to_id));
+    if (typeof to_id !== 'number' || message_type !== 'text' || !text || !isKnown) {
+      return failed('error_param', 'Wrong parameters');
+    }
+    if (behaviour === 'refused') return failed('error_permission', "You don't have the permission.");
+    this.messages.push({ buyerId: String(to_id), text: String(text) });
+    return ok({ message_id: String(this.messages.length), to_id, message_type, content });
   }
 
   private escrow({ order_sn }: Params): ApiReply {

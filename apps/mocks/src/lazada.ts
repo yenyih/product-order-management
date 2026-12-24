@@ -80,6 +80,8 @@ export class LazadaMock extends MarketplaceMock {
     'GET /order/get': ['orders', (params) => this.orderDetail(params)],
     'GET /order/items/get': ['orders', (params) => this.orderItems(params)],
     'POST /order/digital/delivered': ['fulfil', (params) => this.deliverDigital(params)],
+    'GET /im/session/open': ['chat', (params) => this.openSession(params)],
+    'POST /im/message/send': ['chat', (params) => this.sendMessage(params)],
     'GET /reverse/getreverseordersforseller': ['refunds', (params) => this.listReverse(params)],
     'GET /order/reverse/return/detail/list': ['refunds', (params) => this.reverseDetail(params)],
     'POST /product/create': ['products', (params) => this.createProduct(params)],
@@ -246,6 +248,7 @@ export class LazadaMock extends MarketplaceMock {
           order_id: idNumber(order.id),
           name: item.title,
           variation: item.variation,
+          buyer_id: order.buyerId ? idNumber(order.buyerId) : null,
           sku: item.sku,
           sku_id: item.skuId,
           status: statusOf(line),
@@ -289,6 +292,23 @@ export class LazadaMock extends MarketplaceMock {
       };
     });
     return ok({ result: { success: true, data: { orders: results } } });
+  }
+
+  private openSession({ order_id, behaviour }: Params): ApiReply {
+    const order = this.orders.get(String(order_id));
+    if (!order) return failed('16', 'Invalid Order ID');
+    if (behaviour === 'refused') return failed('-22', 'order out of day limit: 30');
+    return ok({ session_id: `100_2_${order.buyerId}_1_103` });
+  }
+
+  private sendMessage({ session_id, template_id, txt }: Params): ApiReply {
+    const buyerId = /^100_2_(\d*)_1_103$/.exec(String(session_id))?.[1];
+    if (buyerId === undefined || template_id !== '1' || !txt) {
+      return ok({ success: 'false', err_code: '1', err_message: 'mock error' });
+    }
+    this.messages.push({ buyerId, text: String(txt) });
+    const data = { message_id: String(this.messages.length), template_id: '1' };
+    return ok({ success: 'true', err_code: '0', err_message: 'SUCCESS', data });
   }
 
   private listReverse(params: Params): ApiReply {

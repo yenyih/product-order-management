@@ -7,9 +7,11 @@ import type { PaymentState } from '../orders/order-status.js';
 import { digestOf } from '../webhooks/digest.js';
 import {
   type BetweenPages,
+  type BuyerMessage,
   type ChannelAdapter,
   MalformedPushError,
   MarketplaceError,
+  MessageRefusedError,
   NotFoundError,
   type NormalisedRefund,
   type PublishInput,
@@ -145,6 +147,7 @@ const orderSchema = z.object({
   /** Null until the order is paid. */
   total_amount: amount.nullish(),
   buyer_username: z.string().nullish(),
+  buyer_user_id: idText.nullish(),
   recipient_address: z.object({ name: z.string().nullish() }).nullish(),
   item_list: z.array(itemSchema).min(1),
 });
@@ -245,6 +248,7 @@ export class ShopeeAdapter implements ChannelAdapter {
       buyerName: shownName(order.recipient_address?.name) ?? shownName(order.buyer_username),
       // Shopee gives sellers no address of the buyer's: v2.order.get_order_detail has none.
       buyerEmail: null,
+      buyerExternalId: order.buyer_user_id ?? null,
       orderedAt: order.create_time,
       paidAt: paymentState === 'PAID' ? (order.pay_time ?? null) : null,
       isLate: paymentState === 'PAID' && LATE.has(order.order_status),
@@ -409,6 +413,27 @@ export class ShopeeAdapter implements ChannelAdapter {
     this.logger.log(`Shopee has no call to confirm digital order ${externalOrderId}: staff do it`);
   }
 
+  /**
+   * UNCONFIRMED: Shopee shows v2.sellerchat.send_message only to apps that may use its chat
+   * (https://open.shopee.com/documents/v2/v2.sellerchat.send_message asks for a login). The path and
+   * body are from a public SDK, npm shopee-openapi-v2 1.0.39, dist/chat.d.ts. Its errors are not
+   * documented either. Shopee may also block links to other sites in the chat, or drop such a
+   * message without an error: try it with a real order before relying on it.
+   */
+  async messageBuyer({ buyerId, text }: BuyerMessage): Promise<void> {
+    try {
+      await this.post('sellerchat/send_message', {
+        to_id: idNumber(buyerId),
+        message_type: 'text',
+        content: { text },
+      });
+    } catch (error) {
+      if (!(error instanceof MarketplaceError) || !error.code) throw error;
+      if (PASSING_ERRORS.has(error.code)) throw error;
+      throw new MessageRefusedError(error.call, error.reason, error.code);
+    }
+  }
+
   async fetchSettlement(externalOrderId: string): ReturnType<ChannelAdapter['fetchSettlement']> {
     const order = await this.orderDetail(externalOrderId);
     const name = 'payment/get_escrow_detail';
@@ -435,7 +460,8 @@ export class ShopeeAdapter implements ChannelAdapter {
       order_sn_list: orderSn,
       // Without it, a PENDING order looks as if it could be shipped.
       request_order_status_pending: 'true',
-      response_optional_fields: 'buyer_username,recipient_address,item_list,pay_time,total_amount',
+      response_optional_fields:
+        'buyer_user_id,buyer_username,recipient_address,item_list,pay_time,total_amount',
     });
     const { order_list } = read(name, orderListSchema, reply);
     const index = order_list.findIndex((order) => order.order_sn === orderSn);
@@ -480,7 +506,7 @@ export class ShopeeAdapter implements ChannelAdapter {
       reply = await this.send(name, params, body, newToken);
     }
     if (isNotFound(reply)) throw new NotFoundError(name, reply.code);
-    if (reply.code) throw new MarketplaceError(name, reply.code);
+    if (reply.code) throw new MarketplaceError(name, reply.code, reply.code);
     return read(name, z.record(z.string(), z.unknown()), reply.body.response);
   }
 
@@ -548,6 +574,22 @@ const isTokenRefused = (reply: MarketplaceReply) =>
  */
 const isRefreshTokenRefused = (reply: MarketplaceReply) =>
   reply.code !== '' && /refresh.?token/i.test(`${reply.code} ${messageOf(reply)}`);
+
+/**
+ * From the common error list: outages, limits, and problems of ours that pass. Any other answer to a
+ * message is a refusal. `error_auth` is one too: it also says that the app may not use the chat, and
+ * no buyer should wait 24 hours for that.
+ */
+const PASSING_ERRORS = new Set([
+  'error_server',
+  'error_network',
+  'error_limit',
+  'error_rate_limit',
+  'error_sign',
+  'error_partner_key_expired',
+  'invalid_acceess_token',
+  'invalid_access_token',
+]);
 
 /**
  * v2.order.get_order_detail documents "Wrong parameters, detail: the order is not found.". The code

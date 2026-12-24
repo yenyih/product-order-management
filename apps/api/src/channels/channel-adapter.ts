@@ -39,11 +39,18 @@ export interface ChannelAdapter {
   ): Promise<{ externalSkuId: string; error: string | null }[]>;
   /** Tells the marketplace that the buyer has everything. Safe to repeat. */
   confirmFulfilment(externalOrderId: string): Promise<void>;
+  /**
+   * Sends the buyer of an order a chat message. Left out if the marketplace has no chat. Throws
+   * MessageRefusedError if it won't pass the message on, however often it is sent.
+   */
+  messageBuyer?(message: BuyerMessage): Promise<void>;
   /** `final`: the marketplace won't change the figures any more. */
   fetchSettlement(externalOrderId: string): Promise<{ final: boolean; entries: SettlementInput[] }>;
 }
 
 export type BetweenPages = () => Promise<void>;
+
+export type BuyerMessage = { externalOrderId: string; buyerId: string; text: string };
 
 export type NormalisedRefund = {
   externalRefundId: string;
@@ -79,8 +86,10 @@ export class MarketplaceError extends Error {
   override name = 'MarketplaceError';
 
   constructor(
-    call: string,
+    readonly call: string,
     readonly reason: string,
+    /** The marketplace's own error code, if it answered with one. */
+    readonly code?: string,
   ) {
     super(`${call}: ${reason}`);
   }
@@ -88,6 +97,10 @@ export class MarketplaceError extends Error {
 
 export class NotFoundError extends MarketplaceError {
   override name = 'NotFoundError';
+}
+
+export class MessageRefusedError extends MarketplaceError {
+  override name = 'MessageRefusedError';
 }
 
 /** An order that must not be bought for. Asking again gives the same answer. */

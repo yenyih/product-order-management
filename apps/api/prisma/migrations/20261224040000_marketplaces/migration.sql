@@ -29,3 +29,6 @@ CREATE INDEX "MarketplaceFetch_requestedAt_pending_idx"
   ON "MarketplaceFetch" ("requestedAt") WHERE "status" = 'PENDING';
 CREATE INDEX "Order_id_unconfirmed_idx" ON "Order" ("id")
   WHERE "status" = 'DELIVERED' AND "channel" <> 'WEBSITE' AND "channelConfirmedAt" IS NULL;
+
+ALTER TABLE "Order" ADD COLUMN "buyerExternalId" TEXT;
+ALTER TYPE "DeliveryMedium" ADD VALUE 'CHAT';

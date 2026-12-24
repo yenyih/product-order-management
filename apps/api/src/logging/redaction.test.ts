@@ -18,6 +18,7 @@ const SENSITIVE = [
   'qrCode',
   'iccid',
   'buyerEmail',
+  'buyerExternalId',
   'email',
 ];
 const LPA = 'LPA:1$smdp.example.com$MATCH-42';

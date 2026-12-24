@@ -35,14 +35,16 @@ export class DeliveryHandler implements OnModuleInit {
 }
 
 /**
- * Ready units that can be emailed. Without an address, or once it was given up, they wait for staff
- * and not for a job.
+ * Ready units whose buyer can be emailed, or else written to in the marketplace's chat. Without
+ * either, or once it was refused or given up, they wait for staff and not for a job.
  */
 const undelivered = (idleSince: Date) => Prisma.sql`
   SELECT u.id::text AS "entityId" FROM "EsimUnit" u
   JOIN "OrderItem" i ON i.id = u."orderItemId" JOIN "Order" o ON o.id = i."orderId"
-  WHERE u.status = 'ISSUED' AND NOT u."deliveryHold" AND o."buyerEmail" IS NOT NULL
-    AND 'DELIVERY_FAILED' <> ALL(string_to_array(COALESCE(o."attentionReason", ''), ','))
+  CROSS JOIN LATERAL string_to_array(COALESCE(o."attentionReason", ''), ',') AS reasons
+  WHERE u.status = 'ISSUED' AND NOT u."deliveryHold" AND 'DELIVERY_FAILED' <> ALL(reasons)
+    AND (o."buyerEmail" IS NOT NULL
+      OR (o."buyerExternalId" IS NOT NULL AND 'NO_BUYER_EMAIL' <> ALL(reasons)))
     AND u."updatedAt" < ${idleSince}::timestamptz
     AND NOT EXISTS (
       SELECT 1 FROM "DeliveryAttempt" a

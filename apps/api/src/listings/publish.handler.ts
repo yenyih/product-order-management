@@ -39,6 +39,8 @@ import { readContents, type StoredContents } from './listing-store.js';
 const TYPE = 'listing.publish_requested';
 /** The sweep leaves a listing alone for this long after its last event. */
 const SWEEP_AFTER_MS = 10 * 60_000;
+/** How long a marketplace may take to show a new item in its lookup, as far as we count on it. */
+const LOOK_AGAIN_MS = 10 * 60_000;
 const MAX_ERROR = 300;
 
 /** What a job has to throw, if anything. Everything is saved by then. */
@@ -111,7 +113,14 @@ export class PublishHandler implements OnModuleInit {
     const { id: listingId, externalItemId } = listing;
     const ref = { listingId, externalItemId, skus: contents.variations.map(({ sku }) => sku) };
     const job: Job = { listing, contents, ref };
-    return this.publish(lease, job);
+    switch (listing.status) {
+      case 'PUBLISHING':
+        return this.publish(lease, job);
+      case 'LIVE':
+        return this.sendTitle(lease, job);
+      default:
+        return this.takeOffSale(lease, job);
+    }
   }
 
   // ---------------------------------------------------------------- Publishing
@@ -128,6 +137,10 @@ export class PublishHandler implements OnModuleInit {
         // Since a new cost. Nobody has seen these prices yet, so they don't have to start.
         return await this.refuse(lease, job, 'its prices now break a limit of the channel');
       }
+      if (!found && this.mayStillAppear(lease, job)) {
+        const reason = 'an earlier try may have made the item, which is not found yet';
+        return await this.postpone(lease, job, new MarketplaceError('lookup', reason));
+      }
       await this.leases.renew(lease);
       item = await adapter.publishListing(input, found, (id) => this.keepItemId(lease, id));
     } catch (error) {
@@ -138,6 +151,12 @@ export class PublishHandler implements OnModuleInit {
       return this.postpone(lease, job, error);
     }
     return this.saveLive(lease, job, input, item);
+  }
+
+  /** For a while after the first try without an answer: sending it again could make a second item. */
+  private mayStillAppear({ startedAt }: Lease, { listing }: Job): boolean {
+    const since = listing.marketplaceFailingSince;
+    return since !== null && startedAt.getTime() - since.getTime() < LOOK_AGAIN_MS;
   }
 
   private async inputOf({ listing, contents }: Job): Promise<PublishInput> {
@@ -240,6 +259,77 @@ export class PublishHandler implements OnModuleInit {
         await this.outbox.add(tx, [{ type: 'listing.prices_changed', entityId: id }]);
       }
       return null;
+    });
+  }
+
+  // ---------------------------------------------------------------- Changes
+
+  private async sendTitle(lease: Lease, job: Job): Promise<Failure> {
+    const { id, channel, title, externalItemId } = job.listing;
+    lease.hasSent = true;
+    try {
+      await this.adapters.of(channel as Marketplace).changeTitle(externalItemId!, title);
+    } catch (error) {
+      if (!(error instanceof MarketplaceError)) throw error;
+      if (!(error instanceof ListingRefusedError)) return this.postpone(lease, job, error);
+      const reason = reasonFor(error);
+      return this.save(lease, job, async (tx) => {
+        await tx.listing.update({ where: { id }, data: failedWith(reason) });
+        await this.record(tx, id, 'listing.refused', reason);
+        return null;
+      });
+    }
+    return this.save(lease, job, async (tx) => {
+      await tx.listing.update({ where: { id }, data: SYNCED });
+      return null;
+    });
+  }
+
+  /**
+   * No error is final here, not even a refusal: the item is still on sale. Nobody may have told us
+   * its id, so it is looked up.
+   */
+  private async takeOffSale(lease: Lease, job: Job): Promise<Failure> {
+    const { id, channel } = job.listing;
+    const adapter = this.adapters.of(channel as Marketplace);
+    let { externalItemId } = job.listing;
+    lease.hasSent = true;
+    try {
+      const found = await adapter.findListing(job.ref);
+      externalItemId = found?.externalItemId ?? externalItemId;
+      if (!externalItemId) return await this.lookAgain(lease, job);
+      if (found?.state !== 'OFF_SALE') {
+        await this.leases.renew(lease);
+        await adapter.takeOffSale(externalItemId);
+      }
+    } catch (error) {
+      if (!(error instanceof MarketplaceError)) throw error;
+      return this.postpone(lease, job, error);
+    }
+    return this.save(lease, job, async (tx) => {
+      await tx.listing.update({ where: { id }, data: { externalItemId, ...SYNCED } });
+      return null;
+    });
+  }
+
+  /** An item that was just made may not be found yet. So it has to be missing twice. */
+  private lookAgain(lease: Lease, job: Job): Promise<Failure> {
+    const { id, marketplaceFailingSince: since } = job.listing;
+    const age = since ? lease.startedAt.getTime() - since.getTime() : 0;
+    return this.save(lease, job, async (tx) => {
+      if (since && age >= LOOK_AGAIN_MS) {
+        await tx.listing.update({ where: { id }, data: SYNCED });
+        return null;
+      }
+      await tx.listing.update({
+        where: { id },
+        data: {
+          marketplaceError: 'No item was found. We look once more to be sure',
+          marketplaceFailingSince: since ?? lease.startedAt,
+          pushLeasedUntil: null,
+        },
+      });
+      return new RetryLater(LOOK_AGAIN_MS - age, 'no item was found');
     });
   }
 

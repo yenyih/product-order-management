@@ -122,6 +122,13 @@ const ITEM_DETAILS = {
 /** eSIMs don't run out. */
 const STOCK = 9999;
 
+/** An item in REVIEWING goes on sale by itself. */
+const ITEM_STATES: Record<string, MarketplaceItem['state']> = {
+  NORMAL: 'ON_SALE',
+  REVIEWING: 'ON_SALE',
+  UNLIST: 'OFF_SALE',
+};
+
 const pushSchema = z.object({
   code: z.int(),
   shop_id: idText.optional(),
@@ -214,6 +221,10 @@ const itemInfoSchema = z.object({
     .nullish(),
 });
 type ItemInfo = NonNullable<z.infer<typeof itemInfoSchema>['item_list']>[number];
+const unlistSchema = z.object({
+  success_list: z.array(z.object({ item_id: idText })).nullish(),
+  failure_list: z.array(z.object({ failed_reason: z.string().nullish() })).nullish(),
+});
 const pricesSchema = z.object({
   success_list: z.array(z.object({ model_id: idText })).nullish(),
   failure_list: z.array(z.object({ model_id: idText, failed_reason: z.string() })).nullish(),
@@ -381,7 +392,7 @@ export class ShopeeAdapter implements ChannelAdapter {
       await betweenCalls(externalItemId);
       skus = await this.addModels(externalItemId, listing);
     }
-    if (!found?.isOnSale) {
+    if (found?.state !== 'ON_SALE') {
       await betweenCalls(externalItemId);
       // Also the title: the item may be from an earlier try. Refusing this doesn't undo what is
       // there, so it isn't a ListingRefusedError.
@@ -452,9 +463,27 @@ export class ShopeeAdapter implements ChannelAdapter {
     return {
       externalItemId: item.item_id,
       skus: skusOf(read(name, modelsSchema, models)),
-      // An item in REVIEWING goes on sale by itself.
-      isOnSale: ['NORMAL', 'REVIEWING'].includes(item.item_status),
+      state: ITEM_STATES[item.item_status] ?? 'BLOCKED',
     };
+  }
+
+  async changeTitle(externalItemId: string, title: string): Promise<void> {
+    await this.post('product/update_item', {
+      item_id: idNumber(externalItemId),
+      item_name: title,
+    }).catch(refuseListing);
+  }
+
+  /** v2.product.unlist_item. Shopee refuses it during a promotion or a review, which both pass. */
+  async takeOffSale(externalItemId: string): Promise<void> {
+    const name = 'product/unlist_item';
+    const reply = await this.post(name, {
+      item_list: [{ item_id: idNumber(externalItemId), unlist: true }],
+    });
+    const { success_list, failure_list } = read(name, unlistSchema, reply);
+    if (success_list?.some(({ item_id }) => item_id === externalItemId)) return;
+    const reason = plainText(failure_list?.[0]?.failed_reason);
+    throw new MarketplaceError(name, 'the item is still on sale', undefined, reason);
   }
 
   private async itemsWithSku(itemSku: string): Promise<string[]> {

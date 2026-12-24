@@ -2,6 +2,7 @@ import type { Channel } from '@esim/domain';
 import { HttpStatus, Injectable, Module } from '@nestjs/common';
 import { AuditModule } from '../audit/audit.module.js';
 import { AuditService } from '../audit/audit.service.js';
+import { Clock, ClockModule } from '../clock.js';
 import { lockListings } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
@@ -14,8 +15,11 @@ import { lockPricing, readLimits, readSetting } from '../pricing/price-book.js';
 import {
   figuresOf,
   type ListingContents,
+  refusalToArchive,
+  refusalToChangeLive,
   refusalToEdit,
   refusalToPublish,
+  refusalToSync,
   type Violation,
   violationsOf,
 } from './listing-rules.js';
@@ -37,6 +41,7 @@ export interface SavedListing {
 export class ListingService {
   constructor(
     private readonly db: PrismaService,
+    private readonly clock: Clock,
     private readonly audit: AuditService,
     private readonly outbox: OutboxService,
   ) {}
@@ -77,7 +82,11 @@ export class ListingService {
     });
   }
 
-  /** Replaces all of a listing's contents. `version` is the one that staff saw. */
+  /**
+   * Replaces all of a listing's contents. `version` is the one that staff saw. A listing that is live
+   * on the website has to stay publishable, and one that is live on a marketplace keeps all but its
+   * title.
+   */
   save(
     id: string,
     version: number,
@@ -87,14 +96,26 @@ export class ListingService {
     return this.db.runInTransaction(async (tx) => {
       const listing = await this.lock(tx, id, version);
       check(refusalToEdit(listing));
-      const { products } = await this.examine(tx, listing.channel, contents, id);
+      const { channel, status } = listing;
+      const isLive = status === 'LIVE';
       const before = await readContents(tx, id);
-      await writeContents(tx, { id, channel: listing.channel, isOnSale: false }, contents);
+      if (isLive) check(refusalToChangeLive(channel, before, contents));
+      const { products, violations } = await this.examine(tx, channel, contents, id);
+      const isTitleOnly = isLive && channel !== 'WEBSITE';
+      if (isLive && !isTitleOnly) refuseViolations(violations);
+      if (!isTitleOnly) await writeContents(tx, { id, channel, isOnSale: isLive }, contents);
+      const isNewTitle = isTitleOnly && before.title !== contents.title;
       const saved = await tx.listing.update({
         where: { id },
-        data: { ...columnsOf(contents), version: { increment: 1 } },
+        data: {
+          ...columnsOf(contents),
+          version: { increment: 1 },
+          ...(isLive && !isTitleOnly && { limitBreach: false }),
+          ...(isNewTitle && UNSENT),
+        },
         select: { id: true, version: true },
       });
+      if (isNewTitle) await this.tellMarketplace(tx, id);
       const codeOf = (productId: string) => products.get(productId)!.productCode;
       const { added, removed } = difference(before, contents, codeOf);
       await this.audit.record(tx, [
@@ -141,9 +162,7 @@ export class ListingService {
           status,
           version: { increment: 1 },
           ...(listing.status === 'DRAFT' && { limitBreach: false }),
-          marketplaceStatus: isWebsite ? null : 'PENDING',
-          marketplaceError: null,
-          marketplaceFailingSince: null,
+          ...(!isWebsite && UNSENT),
         },
         select: { id: true, version: true, status: true },
       });
@@ -159,6 +178,77 @@ export class ListingService {
       ]);
       if (!isWebsite) await this.tellMarketplace(tx, id);
       return saved;
+    });
+  }
+
+  /**
+   * Ends a listing for good, and frees its products at once. If the marketplace has its item, or may
+   * have it, a job takes that off sale.
+   */
+  archive(id: string, version: number, actorId: string): Promise<SavedListing> {
+    return this.db.runInTransaction(async (tx) => {
+      const listing = await this.lock(tx, id, version);
+      check(refusalToArchive(listing));
+      const { channel, status, pushLeasedUntil, marketplaceStatus, externalItemId } = listing;
+      if (status === 'PUBLISHING' && pushLeasedUntil && pushLeasedUntil > (await this.clock.now(tx))) {
+        check({
+          code: 'MARKETPLACE_BUSY',
+          message: 'The marketplace is creating this listing right now. Try again in a minute',
+        });
+      }
+      await tx.$executeRaw`
+        UPDATE "ListingVariation" SET active = false, "updatedAt" = now()
+        WHERE "listingId" = ${id}::uuid AND active`;
+      const mayHaveItem =
+        channel !== 'WEBSITE' &&
+        (status !== 'DRAFT' || marketplaceStatus !== null || externalItemId !== null);
+      const saved = await tx.listing.update({
+        where: { id },
+        data: {
+          status: 'ARCHIVED',
+          version: { increment: 1 },
+          limitBreach: false,
+          pushFailingSince: null,
+          ...(mayHaveItem && UNSENT),
+        },
+        select: { id: true, version: true },
+      });
+      await this.audit.record(tx, [
+        {
+          actorId,
+          action: 'listing.archive',
+          entity: 'Listing',
+          entityId: id,
+          before: { status },
+          after: { status: 'ARCHIVED' },
+        },
+      ]);
+      if (mayHaveItem) await this.tellMarketplace(tx, id);
+      return saved;
+    });
+  }
+
+  /** Tells the marketplace once more what it has refused, or didn't answer to for 24 hours. */
+  sync(id: string, actorId: string): Promise<SavedListing> {
+    return this.db.runInTransaction(async (tx) => {
+      await lockListings(tx, [id]);
+      const listing = await tx.listing.findUnique({ where: { id } });
+      if (!listing) throw listingNotFound();
+      check(refusalToSync(listing));
+      const { status, version, marketplaceError: error } = listing;
+      await tx.listing.update({ where: { id }, data: UNSENT });
+      await this.audit.record(tx, [
+        {
+          actorId,
+          action: 'listing.sync',
+          entity: 'Listing',
+          entityId: id,
+          before: { status, error },
+          after: null,
+        },
+      ]);
+      await this.tellMarketplace(tx, id);
+      return { id, version };
     });
   }
 
@@ -218,6 +308,13 @@ function refuseViolations(violations: Violation[]): void {
 export const listingNotFound = () =>
   notFound({ code: 'LISTING_NOT_FOUND', message: 'No such listing' });
 
+/** The marketplace has yet to take over a change. It gets 24 hours of its own. */
+const UNSENT = {
+  marketplaceStatus: 'PENDING',
+  marketplaceError: null,
+  marketplaceFailingSince: null,
+} as const;
+
 /** What is stored in the listing's own row. */
 const columnsOf = ({ destinationId, productType, title, tier1Name, tier2Name }: ListingContents) => ({
   destinationId,
@@ -250,7 +347,7 @@ function difference(
 }
 
 @Module({
-  imports: [AuditModule, OutboxModule],
+  imports: [ClockModule, AuditModule, OutboxModule],
   providers: [ListingService],
   exports: [ListingService],
 })

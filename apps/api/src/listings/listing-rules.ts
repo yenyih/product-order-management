@@ -161,7 +161,7 @@ export function figuresOf(prices: Decimal[], limits: ChannelLimits) {
   };
 }
 
-export type ListingAction = 'EDIT' | 'PUBLISH';
+export type ListingAction = 'EDIT' | 'EDIT_TITLE' | 'PUBLISH' | 'ARCHIVE' | 'SYNC';
 
 /** What the rules below need to know. */
 export interface ListingState {
@@ -171,27 +171,84 @@ export interface ListingState {
 }
 
 /** What staff can do with a listing now. */
-export const actionsOf = (listing: ListingState): ListingAction[] => [
-  ...(refusalToEdit(listing) ? [] : (['EDIT'] as const)),
-  ...(refusalToPublish(listing) ? [] : (['PUBLISH'] as const)),
-];
+export const actionsOf = (listing: ListingState): ListingAction[] => {
+  const isTitleOnly = listing.status === 'LIVE' && listing.channel !== 'WEBSITE';
+  const actions: [ListingAction, Refusal | null][] = [
+    [isTitleOnly ? 'EDIT_TITLE' : 'EDIT', refusalToEdit(listing)],
+    ['PUBLISH', refusalToPublish(listing)],
+    ['ARCHIVE', refusalToArchive(listing)],
+    ['SYNC', refusalToSync(listing)],
+  ];
+  return actions.flatMap(([action, refusal]) => (refusal ? [] : [action]));
+};
+
+const PUBLISHING: Refusal = {
+  code: 'LISTING_IS_PUBLISHING',
+  message: 'The marketplace is still creating this listing',
+};
+const ARCHIVED: Refusal = { code: 'LISTING_ARCHIVED', message: 'This listing was archived' };
 
 export function refusalToEdit({ status }: ListingState): Refusal | null {
+  if (status === 'PUBLISHING') return PUBLISHING;
+  return status === 'ARCHIVED' ? ARCHIVED : null;
+}
+
+/** One that was given up while it was being published can be published again. */
+export function refusalToPublish({ status, marketplaceStatus }: ListingState): Refusal | null {
   switch (status) {
     case 'DRAFT':
       return null;
     case 'PUBLISHING':
-      return { code: 'LISTING_IS_PUBLISHING', message: 'This listing is being published' };
+      return marketplaceStatus === 'FAILED' ? null : PUBLISHING;
     case 'LIVE':
-      return { code: 'LISTING_IS_LIVE', message: 'This listing is live' };
+      return { code: 'LISTING_IS_LIVE', message: 'This listing is live already' };
     case 'ARCHIVED':
-      return { code: 'LISTING_ARCHIVED', message: 'This listing was archived' };
+      return ARCHIVED;
   }
 }
 
-/** One that was given up while it was being published can be published again. */
-export function refusalToPublish(listing: ListingState): Refusal | null {
-  const { status, marketplaceStatus } = listing;
-  if (status === 'PUBLISHING' && marketplaceStatus === 'FAILED') return null;
-  return refusalToEdit(listing);
+export const refusalToArchive = ({ status }: ListingState): Refusal | null =>
+  status === 'ARCHIVED' ? ARCHIVED : null;
+
+/** A draft that was refused has to be published again instead. */
+export const refusalToSync = ({ status, marketplaceStatus }: ListingState): Refusal | null =>
+  marketplaceStatus === 'FAILED' && status !== 'DRAFT'
+    ? null
+    : { code: 'NOTHING_FAILED', message: 'Nothing about this listing has failed' };
+
+/** Where moving a product is a matter of a new listing, as a marketplace's SKUs can't be moved. */
+export function refusalToChangeLive(
+  channel: Channel,
+  before: ListingContents,
+  after: ListingContents,
+): Refusal | null {
+  const isSame = (names: (keyof ListingContents)[]) =>
+    names.every((name) => JSON.stringify(before[name]) === JSON.stringify(after[name]));
+  if (channel === 'WEBSITE') {
+    return isSame(['destinationId', 'productType'])
+      ? null
+      : {
+          code: 'LISTING_IS_LIVE',
+          message:
+            'The destination and type of a live listing cannot change. Publish a new listing, and ' +
+            'archive this one',
+        };
+  }
+  const isUnchanged =
+    isSame(['destinationId', 'productType', 'tier1Name', 'tier2Name', 'options1', 'options2']) &&
+    pairsOf(before) === pairsOf(after);
+  return isUnchanged
+    ? null
+    : {
+        code: 'LISTING_IS_LIVE',
+        message:
+          'Only the title of a listing that is live on a marketplace can change. Publish a new ' +
+          'listing, and archive this one',
+      };
 }
+
+const pairsOf = ({ variations }: ListingContents) =>
+  variations
+    .map(({ productId, option1, option2 }) => JSON.stringify([productId, option1, option2]))
+    .sort()
+    .join();

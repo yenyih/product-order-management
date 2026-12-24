@@ -456,9 +456,9 @@ export class LazadaAdapter implements ChannelAdapter {
     found: MarketplaceItem | null = null,
   ): Promise<PublishedItem> {
     if (found) {
-      const { externalItemId, skus, isOnSale } = found;
+      const { externalItemId, skus, state } = found;
       requireSkus('/products/get', listing, skus);
-      if (!isOnSale) throw new MarketplaceError('/products/get', 'the product is inactive');
+      if (state !== 'ON_SALE') throw new MarketplaceError('/products/get', 'the product is inactive');
       return { externalItemId, skus, hasSentPrices: false };
     }
     const { title, description, tier1Name, tier2Name, variations } = listing;
@@ -494,6 +494,8 @@ export class LazadaAdapter implements ChannelAdapter {
    * docs/api/product-api.md), as Lazada's own pages need a browser.
    */
   async findListing({ skus }: ListingRef): Promise<MarketplaceItem | null> {
+    // Without any, Lazada would answer with everything it has.
+    if (skus.length === 0) return null;
     const name = '/products/get';
     const reply = await this.get(name, {
       filter: 'all',
@@ -507,11 +509,31 @@ export class LazadaAdapter implements ChannelAdapter {
         skus: Object.fromEntries(
           all.flatMap(({ SellerSku, SkuId }) => (skus.includes(SellerSku) ? [[SellerSku, SkuId]] : [])),
         ),
-        isOnSale: !/^inactive$/i.test(status ?? ''),
+        state: /^inactive$/i.test(status ?? '') ? ('OFF_SALE' as const) : ('ON_SALE' as const),
       }));
     // There should be one. If not, the most complete.
     const count = (item: MarketplaceItem) => Object.keys(item.skus).length;
     return products.sort((a, b) => count(b) - count(a)).find((item) => count(item) > 0) ?? null;
+  }
+
+  /**
+   * /product/update. UNCONFIRMED: whether a product may be sent with nothing but its id and the new
+   * name, or whether Lazada also wants its category and SKUs.
+   */
+  async changeTitle(externalItemId: string, title: string): Promise<void> {
+    const Product = { ItemId: externalItemId, Attributes: { name: title } };
+    const payload = JSON.stringify({ Request: { Product } });
+    await this.post('/product/update', { payload }).catch(refuseListing);
+  }
+
+  /** /product/deactivate, which takes the whole product if no SKUs are named. */
+  async takeOffSale(externalItemId: string): Promise<void> {
+    const item = `<ItemId>${xmlText(externalItemId)}</ItemId>`;
+    const apiRequestBody = `<Request><Product>${item}</Product></Request>`;
+    await this.post('/product/deactivate', { apiRequestBody }).catch((error: unknown) => {
+      if (error instanceof MarketplaceError && error.code === ALREADY_INACTIVE) return;
+      throw error;
+    });
   }
 
   /**
@@ -782,6 +804,8 @@ function refuseListing(error: unknown): never {
   }
   throw error;
 }
+/** /product/deactivate: "The current item is already in the Inactive state". */
+const ALREADY_INACTIVE = 'E0004';
 /** /im/session/open: "only order IDs created within 30 days can be used". */
 const ORDER_TOO_OLD_TO_CHAT = '-22';
 /** From the error lists of /order/get and /order/items/get. */

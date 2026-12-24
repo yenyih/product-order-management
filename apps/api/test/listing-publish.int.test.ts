@@ -416,6 +416,38 @@ describe('a marketplace that gives no answer', () => {
     expect((await row(id)).status).toBe('LIVE');
   });
 
+  it.each(MARKETPLACES)('%s, and a lookup that knows no item yet: nothing is sent again', async (channel) => {
+    const id = await published(grid({ channel }));
+    await mocks.scenario(`${nameOf(channel)}.products`, 'success');
+    await mocks.scenario(`${nameOf(channel)}.products`, 'timeout_after_accept');
+    expect(await failure(id)).toBeInstanceOf(RetryLater);
+    const adapter = worker.app.get(ChannelAdapters).of(channel);
+    const at = async (ms: number, known: boolean) => {
+      later(ms);
+      const create = vi.spyOn(adapter, 'publishListing');
+      if (!known) vi.spyOn(adapter, 'findListing').mockResolvedValueOnce(null);
+      const error = await failure(id);
+      return [error instanceof RetryLater, create.mock.calls.length];
+    };
+    expect(await at(61_000, false)).toEqual([true, 0]);
+    expect(await at(5 * 60_000, false)).toEqual([true, 0]);
+    // Found after all.
+    expect(await at(7 * 60_000, true)).toEqual([false, 1]);
+    expect((await row(id)).status).toBe('LIVE');
+    expect(await items(channel)).toHaveLength(1);
+  });
+
+  it('is asked again to create it after ten minutes without a trace of it', async () => {
+    const id = await published();
+    await mocks.scenario('shopee.products', 'success');
+    await mocks.scenario('shopee.products', 'fail');
+    expect(await failure(id)).toBeInstanceOf(RetryLater);
+    later(11 * 60_000);
+    await worker.runAllJobs();
+    expect((await row(id)).status).toBe('LIVE');
+    expect(await items('SHOPEE')).toHaveLength(1);
+  });
+
   it('keeps the listing for a job that has taken over', async () => {
     const id = await published();
     const until = new Date(Date.now() + HOUR);
@@ -444,7 +476,7 @@ describe('a refused listing', () => {
     expect((await variationsOf(id)).some(({ active }) => active)).toBe(false);
     const { marketplace, actions } = await listings.detail(id);
     expect(marketplace.error).toContain(reason);
-    expect(actions).toEqual(['EDIT', 'PUBLISH']);
+    expect(actions).toEqual(['EDIT', 'PUBLISH', 'ARCHIVE']);
     expect(await db.auditLog.findMany({ where: { action: 'listing.refused' } })).toMatchObject([
       { actorId: null, entityId: id, after: { reason: expect.stringContaining(reason) } },
     ]);
@@ -473,12 +505,12 @@ describe('a refused listing', () => {
     await mocks.scenario('lazada.products', 'success');
     await mocks.scenario('lazada.products', 'timeout_after_accept');
     expect(await failure(id)).toBeInstanceOf(RetryLater);
-    later(61_000);
-    // The lookup doesn't know it yet, so it is sent again, which Lazada refuses.
+    later(11 * 60_000);
+    // The lookup still doesn't know it, so it is sent again, which Lazada refuses.
     vi.spyOn(adapter, 'findListing').mockResolvedValueOnce(null);
     expect(await failure(id)).toBeInstanceOf(RetryLater);
     expect((await row(id)).status).toBe('PUBLISHING');
-    later(130_000);
+    later(13 * 60_000);
     await worker.runAllJobs();
     expect((await row(id)).status).toBe('LIVE');
     expect(await items('LAZADA')).toHaveLength(1);

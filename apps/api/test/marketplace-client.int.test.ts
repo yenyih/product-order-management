@@ -426,7 +426,7 @@ describe.each(KITS)('$channel client', (kit) => {
       const adapter = newAdapter();
       expect(await adapter.findListing(ref)).toBeNull();
       const { externalItemId, skus } = await adapter.publishListing(listing);
-      const item = { externalItemId, skus, isOnSale: true };
+      const item = { externalItemId, skus, state: 'ON_SALE' };
       expect(await adapter.findListing(ref)).toEqual(item);
       expect(await adapter.findListing({ ...ref, externalItemId })).toEqual(item);
       // One that is gone doesn't hide the one that is there.

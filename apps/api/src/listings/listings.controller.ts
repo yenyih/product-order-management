@@ -159,6 +159,25 @@ export class ListingsController {
     return this.listings.publish(parseInput(id, listingId), input.version, staff.id);
   }
 
+  @Post(':id/archive')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('listings.edit')
+  archive(
+    @CurrentUser() staff: CurrentStaff,
+    @Param('id') listingId: string,
+    @Body() body: unknown,
+  ) {
+    const input = parseInput(versionInput, body);
+    return this.listings.archive(parseInput(id, listingId), input.version, staff.id);
+  }
+
+  @Post(':id/sync')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('listings.edit')
+  sync(@CurrentUser() staff: CurrentStaff, @Param('id') listingId: string) {
+    return this.listings.sync(parseInput(id, listingId), staff.id);
+  }
+
   @Put(':id')
   @RequirePermission('listings.edit')
   save(@CurrentUser() staff: CurrentStaff, @Param('id') listingId: string, @Body() body: unknown) {

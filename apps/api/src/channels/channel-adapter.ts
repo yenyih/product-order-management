@@ -41,6 +41,10 @@ export interface ChannelAdapter {
     found?: MarketplaceItem | null,
     betweenCalls?: (externalItemId: string) => Promise<void>,
   ): Promise<PublishedItem>;
+  /** Throws ListingRefusedError if the marketplace won't take the title. */
+  changeTitle(externalItemId: string, title: string): Promise<void>;
+  /** Safe to repeat. A new item is needed to sell the same again. */
+  takeOffSale(externalItemId: string): Promise<void>;
   /**
    * One result per SKU, in the same order. Never throws for a price that wasn't taken: some of the
    * others may have been. It waits for `betweenCalls` before each call after the first, and stops if
@@ -115,7 +119,8 @@ export type MarketplaceItem = {
   externalItemId: string;
   /** The marketplace's own id for each of our SKUs that it has. */
   skus: Record<string, string>;
-  isOnSale: boolean;
+  /** BLOCKED: the marketplace keeps it off sale, and may let it back. */
+  state: 'ON_SALE' | 'OFF_SALE' | 'BLOCKED';
 };
 
 export type PublishedItem = {

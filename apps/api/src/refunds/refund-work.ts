@@ -291,7 +291,7 @@ export class RefundWork {
       })),
     );
     const unitIds = uncovered.map(({ id }) => id);
-    this.record(refund.id, 'open_for_cancellation', { unitIds });
+    this.record(refund.id, 'open_for_cancellation', { unitIds }, null, null);
   }
 
   /** Active lines of an item that don't name their unit yet. */

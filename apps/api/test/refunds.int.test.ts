@@ -2335,6 +2335,11 @@ describe('an order cancelled after we had bought', () => {
 
     const own = (await refundsOf(order)).find(({ externalRefundId }) => externalRefundId === null);
     expect(own).toMatchObject({ status: 'REQUESTED', lines: [{ unitId: sent!.id }] });
+    // Staff confirmed the units. That the code then opened another refund is not their doing.
+    expect(await audits('refund.confirm_units')).toMatchObject([{ actorId: operations.user.id }]);
+    expect(await audits('refund.open_for_cancellation')).toMatchObject([
+      { actorId: null, after: { refundId: own!.id, unitIds: [sent!.id] } },
+    ]);
     expect(await codesOf(order)).toEqual(['CANCELLED_AFTER_PURCHASE']);
     await jobs();
     ok(await approve(own!.id));

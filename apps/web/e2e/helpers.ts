@@ -1,6 +1,9 @@
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { promisify } from 'node:util';
 import { expect, type Page } from '@playwright/test';
-import { WEBSITE_API_KEY } from './stack.ts';
+import { signProvider } from '../../../packages/domain/src/signature.ts';
+import { SECRETS, WEBSITE_API_KEY } from './stack.ts';
 
 /** USD 2.88 at the provider, MYR 17.28 here. */
 export const PRODUCT = 'A-0047-ES-AU-K7-MQ-D-4D/60D-1GB';
@@ -122,4 +125,63 @@ export async function pageLinkOf({ email }: TestOrder): Promise<string> {
   const link = /http\S+\/order\/[\w-]{43}/.exec(text)?.[0];
   if (!link) throw new Error('No email with a link');
   return link;
+}
+
+/** What the API has, for whoever is logged in on `page`, as the page itself would ask. */
+export const admin = <T>(page: Page, path: string, body?: object): Promise<T> =>
+  page.evaluate(
+    async ([path, body]) => {
+      const response = await fetch(path!, {
+        method: body ? 'POST' : 'GET',
+        headers: body ? { 'content-type': 'application/json' } : {},
+        body,
+      });
+      const text = await response.text();
+      if (!response.ok) throw new Error(`${path} answered ${response.status}: ${text}`);
+      return text ? (JSON.parse(text) as unknown) : null;
+    },
+    [path, body && JSON.stringify(body)] as const,
+  ) as Promise<T>;
+
+/**
+ * Runs SQL on the tests' own database, only to set a test up: to make time pass, as the system
+ * gives some things up after 24 hours, and to learn what only the provider knows. Never to check
+ * what was saved.
+ */
+export async function sql(statement: string): Promise<string> {
+  const id = process.env.E2E_DATABASE_ID!;
+  const psql = ['exec', id, 'psql', '-U', 'test', '-d', 'test', '-tAc', statement];
+  return (await promisify(execFile)('docker', psql)).stdout;
+}
+
+/** The provider's signed event for an issued eSIM, as it sends it. */
+export async function providerReportsIssued(channelOrderNo: string, orderNo: string) {
+  const number = channelOrderNo.replace(/\W/g, '');
+  const key = await sql(
+    `SELECT "idempotencyKey" FROM "EsimPurchase" WHERE "channelOrderNo" = '${channelOrderNo}'`,
+  );
+  const event = {
+    code: '0000',
+    msg: 'success',
+    timestamp: new Date().toISOString(),
+    data: {
+      eventType: 1,
+      businessType: 'ESIM',
+      idempotencyKey: key.trim(),
+      orderInfo: {
+        channelOrderNo,
+        orderNo,
+        iccid: `89${Date.now()}`,
+        qrCode: `LPA:1$rsp.provider.example$LATE${number}`,
+        imsi: `26${Date.now()}`,
+        latestActivationTime: '2027-01-09T14:26:03Z',
+      },
+    },
+  };
+  const response = await fetch(`${process.env.E2E_API_URL}/webhooks/provider`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ...event, sign: signProvider(event, SECRETS.PROVIDER_WEBHOOK_SECRET) }),
+  });
+  if (!response.ok) throw new Error(`The API refused the event: ${await response.text()}`);
 }

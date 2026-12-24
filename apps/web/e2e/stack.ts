@@ -23,7 +23,7 @@ const STOP_WITHIN_MS = 15_000;
 export const WEBSITE_API_KEY = 'e2e-website-key';
 
 /** Local test values only. */
-const SECRETS = {
+export const SECRETS = {
   PROVIDER_ACCOUNT_ID: 'CHANNEL_001',
   PROVIDER_SECRET: 'e2e-provider-secret',
   PROVIDER_WEBHOOK_SECRET: 'e2e-provider-secret',
@@ -43,6 +43,8 @@ export interface Stack {
   webUrl: string;
   apiUrl: string;
   mocksUrl: string;
+  /** The container of the database, for the tests to make time pass in. */
+  databaseId: string;
   stop: () => Promise<void>;
 }
 
@@ -144,7 +146,7 @@ export async function startStack(): Promise<Stack> {
       { WEB_PORT: ports.web, API_URL: apiUrl },
       `${webUrl}/login`,
     );
-    return { webUrl, apiUrl, mocksUrl, stop };
+    return { webUrl, apiUrl, mocksUrl, databaseId: postgres.getId(), stop };
   } catch (error) {
     await stop();
     throw error;

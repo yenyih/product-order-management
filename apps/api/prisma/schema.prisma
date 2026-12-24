@@ -409,6 +409,9 @@ model EsimPurchase {
   /// The first send.
   submittedAt          DateTime?      @db.Timestamptz(3)
   lastSentAt           DateTime?      @db.Timestamptz(3)
+  /// When we learnt that the provider sold this eSIM although the purchase is marked as FAILED. Only
+  /// while another attempt that was sent keeps it from being reopened. Nothing may be bought then.
+  boughtLateAt         DateTime?      @db.Timestamptz(3)
   resolvedAt           DateTime?      @db.Timestamptz(3)
   createdAt            DateTime       @default(now()) @db.Timestamptz(3)
   updatedAt            DateTime       @default(now()) @updatedAt @db.Timestamptz(3)

@@ -1,4 +1,4 @@
-import type { PurchaseStatus, UnitStatus } from '../generated/prisma/client.js';
+import type { EsimPurchase, PurchaseStatus, UnitStatus } from '../generated/prisma/client.js';
 import type { Tx } from './transaction.js';
 
 // Lock tables in this order and never go back: Order, Listing, EsimUnit, EsimPurchase, Refund,
@@ -25,9 +25,11 @@ export async function lockUnits(tx: Tx, ids: string[]): Promise<string[]> {
     SELECT id FROM "EsimUnit" WHERE id = ANY(${ids}::uuid[]) ORDER BY id FOR UPDATE`);
 }
 
-export async function lockPurchases(tx: Tx, ids: string[]): Promise<string[]> {
-  return idsOf(await tx.$queryRaw<Row[]>`
-    SELECT id FROM "EsimPurchase" WHERE id = ANY(${ids}::uuid[]) ORDER BY id FOR UPDATE`);
+/** Locks and returns every purchase of one unit, the first attempt first. Lock the unit first. */
+export async function lockUnitPurchases(tx: Tx, unitId: string): Promise<EsimPurchase[]> {
+  await tx.$queryRaw`
+    SELECT id FROM "EsimPurchase" WHERE "unitId" = ${unitId}::uuid ORDER BY id FOR UPDATE`;
+  return tx.esimPurchase.findMany({ where: { unitId }, orderBy: { attemptNo: 'asc' } });
 }
 
 /** Locks and returns every unit of one order. Lock the order first. */

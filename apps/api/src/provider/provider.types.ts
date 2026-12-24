@@ -11,12 +11,6 @@ export type CreateResult =
    */
   | { kind: 'FAILED'; code: string };
 
-/**
- * The only answers by which order/create refuses to sell: this request bought nothing. On a resend
- * after an unknown outcome an earlier try may have, so the caller must look the order up first.
- */
-export const REFUSED_SUBCODES = ['4001', '4009', '4010', '4013', '5013'];
-
 /** An order as the provider holds it. Its eSIM fields are missing until it has been issued. */
 export interface ProviderOrder {
   orderNo: string;

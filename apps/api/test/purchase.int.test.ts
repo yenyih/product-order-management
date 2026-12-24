@@ -1,10 +1,11 @@
+import { EventEmitter, once } from 'node:events';
 import { money } from '@esim/domain';
 import { Logger } from '@nestjs/common';
 import { Redis } from 'ioredis';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Clock } from '../src/clock.js';
 import { PrismaService } from '../src/db/prisma.service.js';
-import { PurchaseService } from '../src/fulfilment/purchase.service.js';
+import { PurchaseService, RetryRefusedError } from '../src/fulfilment/purchase.service.js';
 import { type NormalisedOrder, OrderIntakeService } from '../src/orders/order-intake.service.js';
 import { RetryLater } from '../src/outbox/handlers.js';
 import { OutboxService } from '../src/outbox/outbox.service.js';
@@ -117,6 +118,24 @@ async function submitAgainIn(purchaseId: string): Promise<number> {
   );
   expect(error).toBeInstanceOf(RetryLater);
   return (error as RetryLater).delayMs;
+}
+
+/**
+ * Random numbers from 0 to 1 that repeat for the same seed (mulberry32). A failed test prints it;
+ * set PURCHASE_TEST_SEED to use it again.
+ */
+function seeded(onTestFailed: (listener: () => void) => void) {
+  const seed = Number(process.env.PURCHASE_TEST_SEED ?? Date.now() % 2 ** 32);
+  onTestFailed(() => console.error(`PURCHASE_TEST_SEED=${seed}`));
+  let state = seed;
+  const random = () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 2 ** 32;
+  };
+  const pick = <T>(choices: readonly T[]): T => choices[Math.floor(random() * choices.length)]!;
+  return { random, pick };
 }
 
 /** The first send has reached the provider or not, and nobody here knows which. */
@@ -454,6 +473,26 @@ describe('a resend more than an hour after the last send', () => {
     expect((await state(purchase.id)).purchase.status).toBe('FAILED');
   });
 
+  it('uses no lookup from before another send', async () => {
+    const { purchase, createOrder } = await sentLongAgo(false);
+    vi.spyOn(client, 'findOrder')
+      .mockImplementationOnce(async () => {
+        // Another worker looks it up too, and sends. Its reply gets lost.
+        await provider.scenario('create', 'timeout_after_accept');
+        await submitAgainIn(purchase.id);
+        later(61 * MINUTE);
+        return null;
+      })
+      .mockResolvedValueOnce(null);
+    await purchases.submit(purchase.id);
+    expect(createOrder).toHaveBeenCalledTimes(1);
+    const [order] = await provider.orders();
+    expect((await state(purchase.id)).purchase).toMatchObject({
+      providerOrderNo: order!.orderNo,
+      sendCount: 2,
+    });
+  });
+
   it('needs no lookup up to an hour', async () => {
     const { purchase } = await sell();
     await sendWithUnknownOutcome(purchase.id, false);
@@ -466,7 +505,13 @@ describe('a resend more than an hour after the last send', () => {
 });
 
 describe('an order found after its purchase was marked as failed', () => {
-  const LATE = 'PURCHASE_FAILED,LATE_PURCHASE';
+  type Sold = Awaited<ReturnType<typeof sell>>;
+  const attempts = (unitId: string) =>
+    db.esimPurchase.findMany({ where: { unitId }, orderBy: { attemptNo: 'asc' } });
+  const orderNos = async () =>
+    Object.fromEntries(
+      (await provider.orders()).map((order) => [order.channelOrderNo, order.orderNo]),
+    );
   /** Marks the purchase as failed, as another worker would. */
   const failNow = async (purchaseId: string) => {
     vi.spyOn(client, 'findOrder').mockResolvedValueOnce(null);
@@ -475,6 +520,64 @@ describe('an order found after its purchase was marked as failed', () => {
     await purchases.submit(purchaseId);
     expect((await state(purchaseId)).purchase.status).toBe('FAILED');
   };
+  /**
+   * The first send reaches the provider so late that the purchase is marked as failed, and that
+   * `during` has run, before it is accepted.
+   */
+  const sellWithLateReply = async (during: (sold: Sold) => Promise<unknown> = async () => {}) => {
+    const sold = await sell(2);
+    const createOrder = client.createOrder.bind(client);
+    sends().mockImplementationOnce(async (order, deadline) => {
+      await failNow(sold.purchase.id);
+      await during(sold);
+      return createOrder(order, deadline);
+    });
+    await purchases.submit(sold.purchase.id);
+    return sold;
+  };
+  /** The provider makes the order of a purchase it had refused or lost. */
+  const register = async ({ channelOrderNo, idempotencyKey }: Sold['purchase']) => {
+    const order = { productCode: PRODUCT_CODE, channelOrderNo, idempotencyKey };
+    const reply = await client.createOrder(order, performance.now() + MINUTE);
+    expect(reply.kind).toBe('ACCEPTED');
+  };
+  const failFirst = async () => {
+    const sold = await sell();
+    await provider.scenario('create', 'fail:4010');
+    await purchases.submit(sold.purchase.id);
+    return sold;
+  };
+  const expectReopened = async (
+    { purchase }: Sold,
+    unit: object = { status: 'PURCHASING', deliveryHold: false },
+    order: object = { status: 'PROCESSING', attentionReason: null },
+  ) => {
+    const after = await state(purchase.id);
+    expect(after.purchase).toMatchObject({
+      status: 'SUBMITTED',
+      providerOrderNo: (await orderNos())[purchase.channelOrderNo],
+      failureCode: null,
+      resolvedAt: null,
+      boughtLateAt: null,
+    });
+    expect(after.unit).toMatchObject(unit);
+    expect(after.order).toMatchObject(order);
+  };
+  const expectFlagged = async ({ purchase, unitId }: Sold) => {
+    const after = await state(purchase.id);
+    expect(after.purchase).toMatchObject({
+      status: 'FAILED',
+      providerOrderNo: (await orderNos())[purchase.channelOrderNo],
+      boughtLateAt: new Date(now),
+    });
+    expect(after.order).toMatchObject({
+      status: 'NEEDS_ATTENTION',
+      attentionReason: 'LATE_PURCHASE',
+    });
+    await expect(purchases.retryFailed(unitId, STAFF)).rejects.toMatchObject({
+      code: 'ALREADY_BOUGHT',
+    });
+  };
   let error: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
@@ -482,32 +585,28 @@ describe('an order found after its purchase was marked as failed', () => {
     error = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => {});
   });
 
-  it('is saved and flagged when a late reply says so, and blocks a new attempt', async () => {
-    const { purchase, unitId } = await sell();
-    const createOrder = client.createOrder.bind(client);
-    sends().mockImplementationOnce(async (order, deadline) => {
-      const reply = await createOrder(order, deadline);
-      await failNow(purchase.id);
-      return reply;
+  it('reopens it when a late reply says so', async () => {
+    const sold = await sellWithLateReply(() => db.outboxEvent.deleteMany());
+    await expectReopened(sold);
+    expect(await db.outboxEvent.findMany()).toMatchObject([
+      { type: 'finance.stale', entityId: sold.orderId },
+    ]);
+    expect(error).not.toHaveBeenCalled();
+    await expect(purchases.retryFailed(sold.unitId, STAFF)).rejects.toMatchObject({
+      code: 'UNIT_NOT_FAILED',
     });
-    await purchases.submit(purchase.id);
-
-    const after = await state(purchase.id);
-    expect(after.purchase).toMatchObject({
-      status: 'FAILED',
-      failureCode: '4010',
-      providerOrderNo: (await provider.orders())[0]!.orderNo,
-    });
-    expect(after.order).toMatchObject({ status: 'NEEDS_ATTENTION', attentionReason: LATE });
-    expect(error).toHaveBeenCalledTimes(1);
-    await expect(purchases.retryFailed(unitId, STAFF)).rejects.toMatchObject({
-      code: 'ALREADY_BOUGHT',
-    });
-    expect(await db.esimPurchase.count()).toBe(1);
+    await purchases.submit(sold.purchase.id);
+    expect(await provider.orders()).toHaveLength(1);
   });
 
-  it('is saved and flagged when one job finds it while another marks the failure', async () => {
-    const { purchase } = await sell();
+  it('reopens it even if the lookup that checks the late reply fails', async () => {
+    const sold = await sellWithLateReply(() => provider.scenario('orders', 'fail:2000'));
+    await expectReopened(sold);
+  });
+
+  it('reopens it when one job finds the order while another marks the failure', async () => {
+    const sold = await sell();
+    const { purchase } = sold;
     await sendWithUnknownOutcome(purchase.id, true);
     await db.esimPurchase.update({ where: { id: purchase.id }, data: { failureCode: '4010' } });
     const findOrder = client.findOrder.bind(client);
@@ -517,9 +616,7 @@ describe('an order found after its purchase was marked as failed', () => {
       return found;
     });
     await purchases.submit(purchase.id);
-    const after = await state(purchase.id);
-    expect(after.purchase.providerOrderNo).toBe((await provider.orders())[0]!.orderNo);
-    expect(after.order.attentionReason).toBe(LATE);
+    await expectReopened(sold);
   });
 
   it('is never lost, whichever of the two saves first', async () => {
@@ -539,16 +636,10 @@ describe('an order found after its purchase was marked as failed', () => {
     await Promise.allSettled(
       sold.flatMap(({ purchase }) => [purchases.submit(purchase.id), purchases.submit(purchase.id)]),
     );
-    const after = await Promise.all(sold.map(({ purchase }) => state(purchase.id)));
-    for (const { purchase, order } of after) {
-      expect(purchase.providerOrderNo).not.toBeNull();
-      expect([purchase.status, order.attentionReason]).toEqual(
-        purchase.status === 'FAILED' ? ['FAILED', LATE] : ['SUBMITTED', null],
-      );
-    }
+    await Promise.all(sold.map((each) => expectReopened(each)));
   });
 
-  it('is not flagged when the provider itself shows it as failed', async () => {
+  it('only saves the number when the provider itself shows it as failed', async () => {
     const { purchase } = await sell();
     await sendWithUnknownOutcome(purchase.id, true);
     await db.esimPurchase.update({ where: { id: purchase.id }, data: { failureCode: '4010' } });
@@ -559,9 +650,359 @@ describe('an order found after its purchase was marked as failed', () => {
     });
     await purchases.submit(purchase.id);
     const after = await state(purchase.id);
-    expect(after.purchase.providerOrderNo).toBe('PV-1');
+    expect(after.purchase).toMatchObject({
+      status: 'FAILED',
+      providerOrderNo: 'PV-1',
+      boughtLateAt: null,
+    });
     expect(after.order.attentionReason).toBe('PURCHASE_FAILED');
   });
+
+  it('keeps PURCHASE_FAILED while another unit is failed', async () => {
+    const sold = await sellWithLateReply(({ purchases: [, other] }) =>
+      db.esimUnit.update({ where: { id: other!.unitId }, data: { status: 'FAILED' } }),
+    );
+    await expectReopened(sold, undefined, { attentionReason: 'PURCHASE_FAILED' });
+  });
+
+  describe('when two staff retry at once', () => {
+    it('cancels the attempt that the first has just created', async () => {
+      const sold = await failFirst();
+      const findOrder = client.findOrder.bind(client);
+      let second = '';
+      vi.spyOn(client, 'findOrder').mockImplementationOnce(async (channelOrderNo) => {
+        vi.mocked(client.findOrder).mockResolvedValueOnce(null);
+        second = await purchases.retryFailed(sold.unitId, STAFF);
+        await register(sold.purchase);
+        return findOrder(channelOrderNo);
+      });
+      await expect(purchases.retryFailed(sold.unitId, STAFF)).rejects.toMatchObject({
+        code: 'ALREADY_BOUGHT',
+      });
+      expect((await state(second)).purchase).toMatchObject({
+        status: 'CANCELLED',
+        sendCount: 0,
+        resolvedAt: new Date(now),
+      });
+      await expectReopened(sold);
+      await runPurchaseJobs();
+      expect(await provider.orders()).toHaveLength(1);
+    });
+
+    it('creates no attempt when the proof is saved first', async () => {
+      const sold = await failFirst();
+      const findOrder = client.findOrder.bind(client);
+      vi.spyOn(client, 'findOrder').mockImplementationOnce(async () => {
+        await register(sold.purchase);
+        vi.mocked(client.findOrder).mockImplementationOnce(findOrder);
+        await expect(purchases.retryFailed(sold.unitId, STAFF)).rejects.toMatchObject({
+          code: 'ALREADY_BOUGHT',
+        });
+        return null;
+      });
+      await expect(purchases.retryFailed(sold.unitId, STAFF)).rejects.toMatchObject({
+        code: 'UNIT_NOT_FAILED',
+      });
+      await expectReopened(sold);
+      expect(await attempts(sold.unitId)).toHaveLength(1);
+      await runPurchaseJobs();
+      expect(await provider.orders()).toHaveLength(1);
+    });
+  });
+
+  it.each([
+    ['queued', false],
+    ['on hold', true],
+  ])('cancels a second attempt that is %s', async (_, deliveryHold) => {
+    const sold = await sellWithLateReply(async ({ unitId }) => {
+      await purchases.retryFailed(unitId, STAFF);
+      await hold(unitId, deliveryHold);
+    });
+    await expectReopened(sold, { status: 'PURCHASING', deliveryHold });
+    const [, second] = await attempts(sold.unitId);
+    expect(second!.status).toBe('CANCELLED');
+    await hold(sold.unitId, false);
+    await purchases.submit(second!.id);
+    expect(Object.keys(await orderNos())).toEqual([sold.purchase.channelOrderNo]);
+  });
+
+  it('flags it when a second attempt has been accepted', async () => {
+    const sold = await sellWithLateReply(async ({ unitId }) =>
+      purchases.submit(await purchases.retryFailed(unitId, STAFF)),
+    );
+    await expectFlagged(sold);
+    expect(error).toHaveBeenCalledTimes(1);
+    const [, second] = await attempts(sold.unitId);
+    expect(second).toMatchObject({ status: 'SUBMITTED', failureCode: null });
+    expect(second!.providerOrderNo).toBe((await orderNos())[second!.channelOrderNo]);
+    expect(await provider.orders()).toHaveLength(2);
+  });
+
+  it('reopens it once a second attempt with an unknown outcome is given up', async () => {
+    const sold = await sellWithLateReply(async ({ unitId }) => {
+      const id = await purchases.retryFailed(unitId, STAFF);
+      await sendWithUnknownOutcome(id, false);
+    });
+    await expectFlagged(sold);
+    const [, second] = await attempts(sold.unitId);
+
+    // Known proof: the second is looked up, and not sent again.
+    const createOrder = sends();
+    createOrder.mockClear();
+    expect(await submitAgainIn(second!.id)).toBe(MINUTE);
+    later(10 * MINUTE);
+    await purchases.submit(second!.id);
+    expect(createOrder).not.toHaveBeenCalled();
+    expect((await state(second!.id)).purchase.status).toBe('FAILED');
+    await expectReopened(sold);
+    await expect(purchases.retryFailed(sold.unitId, STAFF)).rejects.toMatchObject({
+      code: 'UNIT_NOT_FAILED',
+    });
+    expect(await attempts(sold.unitId)).toHaveLength(2);
+    expect(Object.keys(await orderNos())).toEqual([sold.purchase.channelOrderNo]);
+  });
+
+  it('reopens it when the send of a second attempt is refused', async () => {
+    const createOrder = client.createOrder.bind(client);
+    let second = Promise.resolve();
+    let refuse = () => {};
+    const sold = await sellWithLateReply(async ({ unitId }) => {
+      const id = await purchases.retryFailed(unitId, STAFF);
+      await new Promise<void>((sent) => {
+        vi.mocked(client.createOrder).mockImplementationOnce(async (order, deadline) => {
+          sent();
+          await new Promise<void>((resolve) => (refuse = resolve));
+          await provider.scenario('create', 'fail:4010');
+          return createOrder(order, deadline);
+        });
+        second = purchases.submit(id);
+      });
+    });
+    await expectFlagged(sold);
+    refuse();
+    await second;
+    await expectReopened(sold);
+    expect(await attempts(sold.unitId)).toMatchObject([{}, { status: 'FAILED', failureCode: '4010' }]);
+    expect(Object.keys(await orderNos())).toEqual([sold.purchase.channelOrderNo]);
+  });
+
+  it('reopens it when a second attempt had already failed', async () => {
+    const sold = await sellWithLateReply(async ({ unitId }) => {
+      const id = await purchases.retryFailed(unitId, STAFF);
+      await provider.scenario('create', 'fail:4010');
+      await purchases.submit(id);
+    });
+    await expectReopened(sold);
+    expect(Object.keys(await orderNos())).toEqual([sold.purchase.channelOrderNo]);
+  });
+
+  it('leaves a unit cancelled', async () => {
+    const sold = await sellWithLateReply(async ({ unitId, cancel }) => {
+      await purchases.retryFailed(unitId, STAFF);
+      await cancel();
+    });
+    await expectReopened(
+      sold,
+      { status: 'CANCELLED', deliveryHold: false },
+      { status: 'NEEDS_ATTENTION', attentionReason: 'CANCELLED_AFTER_PURCHASE' },
+    );
+  });
+
+  it('leaves a unit refunded', async () => {
+    const sold = await sellWithLateReply(({ unitId }) =>
+      db.esimUnit.update({ where: { id: unitId }, data: { status: 'REFUNDED' } }),
+    );
+    await expectReopened(sold, { status: 'REFUNDED' });
+  });
+
+  it('counts once when the same proof comes twice at once', async () => {
+    const sold = await failFirst();
+    await register(sold.purchase);
+    await db.outboxEvent.deleteMany();
+    let waiting = 0;
+    let open = () => {};
+    const both = new Promise<void>((resolve) => (open = resolve));
+    const findOrder = client.findOrder.bind(client);
+    vi.spyOn(client, 'findOrder').mockImplementation(async (channelOrderNo) => {
+      const found = await findOrder(channelOrderNo);
+      if (++waiting === 2) open();
+      await both;
+      return found;
+    });
+    const results = await Promise.allSettled([
+      purchases.retryFailed(sold.unitId, STAFF),
+      purchases.retryFailed(sold.unitId, STAFF),
+    ]);
+    expect(results).toMatchObject([
+      { status: 'rejected', reason: { code: 'ALREADY_BOUGHT' } },
+      { status: 'rejected', reason: { code: 'ALREADY_BOUGHT' } },
+    ]);
+    await expectReopened(sold);
+    expect(await eventCount('finance.stale', sold.orderId)).toBe(1);
+    expect(await provider.orders()).toHaveLength(1);
+  });
+
+  it('never sends an unsent attempt beside it, and reopens it instead', async () => {
+    const sold = await failFirst();
+    const second = await purchases.retryFailed(sold.unitId, STAFF);
+    await register(sold.purchase);
+    const providerOrderNo = (await orderNos())[sold.purchase.channelOrderNo];
+    await db.esimPurchase.update({
+      where: { id: sold.purchase.id },
+      data: { boughtLateAt: new Date(now), providerOrderNo },
+    });
+    const createOrder = sends();
+    await purchases.submit(second);
+    expect(createOrder).not.toHaveBeenCalled();
+    expect((await state(second)).purchase.status).toBe('CANCELLED');
+    await expectReopened(sold);
+  });
+
+  it('is cleared when the provider then reports the order as failed', async () => {
+    const { purchase, unitId } = await sell();
+    await sendWithUnknownOutcome(purchase.id, true);
+    await db.esimPurchase.update({ where: { id: purchase.id }, data: { failureCode: '4010' } });
+    const { channelOrderNo } = purchase;
+    vi.spyOn(client, 'findOrder').mockImplementationOnce(async () => {
+      await failNow(purchase.id);
+      vi.mocked(client.findOrder).mockResolvedValueOnce(null);
+      await purchases.submit(await purchases.retryFailed(unitId, STAFF));
+      await db.esimPurchase.update({
+        where: { id: purchase.id },
+        data: { boughtLateAt: new Date(now), providerOrderNo: 'PV-1' },
+      });
+      await db.order.updateMany({ data: { attentionReason: 'LATE_PURCHASE' } });
+      return { orderNo: 'PV-1', channelOrderNo, orderStatus: 'NOTACTIVE', profileStatus: 'failed' };
+    });
+    await purchases.submit(purchase.id);
+    const after = await state(purchase.id);
+    expect(after.purchase).toMatchObject({ status: 'FAILED', boughtLateAt: null });
+    expect(after.order).toMatchObject({ status: 'PROCESSING', attentionReason: null });
+  });
+
+  it('never leads to more orders than sends without proof, in any sequence', async ({
+    onTestFailed,
+  }) => {
+    const { random, pick } = seeded(onTestFailed);
+    const sold = await Promise.all(Array.from({ length: 30 }, () => sell()));
+    const createOrder = client.createOrder.bind(client);
+    /** Sends that reach the provider later, by unit. */
+    const underway = new Map<string, (() => Promise<unknown>)[]>();
+    const unitOf = async (channelOrderNo: string) =>
+      (await db.esimPurchase.findUniqueOrThrow({ where: { channelOrderNo } })).unitId;
+    /** Order numbers known when the current step began, by unit. */
+    let proven = new Map<string, string[]>();
+    const sentWithoutProof = new Map<string, Set<string>>();
+    const sentDespiteProof: string[] = [];
+    const warn = vi.mocked(Logger.prototype.warn);
+
+    sends().mockImplementation(async (order, deadline) => {
+      const unitId = await unitOf(order.channelOrderNo);
+      const others = (proven.get(unitId) ?? []).filter((no) => no !== order.channelOrderNo);
+      if (others.length > 0) sentDespiteProof.push(order.channelOrderNo);
+      else {
+        const sent = sentWithoutProof.get(unitId) ?? new Set();
+        sentWithoutProof.set(unitId, sent.add(order.channelOrderNo));
+      }
+      const lateOnes = ['late', 'late but refused', 'late but refused', 'slow', 'slow'];
+      const outcome = pick([...lateOnes, 'accept', 'lose reply', 'refuse', 'refuse', 'refuse']);
+      switch (outcome) {
+        case 'accept':
+          return createOrder(order, deadline);
+        case 'lose reply':
+          await createOrder(order, deadline);
+          return { kind: 'RETRY', reason: 'test' };
+        case 'late':
+        case 'late but refused':
+          underway.set(unitId, [
+            ...(underway.get(unitId) ?? []),
+            () => createOrder(order, Infinity),
+          ]);
+          return outcome === 'late'
+            ? { kind: 'RETRY', reason: 'test' }
+            : { kind: 'FAILED', code: '4010' };
+        case 'slow':
+          // Others go on while this call still waits for its reply.
+          return new Promise((resolve) => {
+            underway.set(unitId, [
+              ...(underway.get(unitId) ?? []),
+              async () => resolve(await createOrder(order, Infinity)),
+            ]);
+            slowCalls.emit(unitId);
+          });
+        default:
+          return { kind: 'FAILED', code: '4010' };
+      }
+    });
+    const slowCalls = new EventEmitter().setMaxListeners(0);
+    const submissions: Promise<void>[] = [];
+    const submit = (unitId: string, purchaseId: string) => {
+      const slow = once(slowCalls, unitId);
+      const submission = purchases.submit(purchaseId);
+      submissions.push(submission);
+      return Promise.race([submission, slow]);
+    };
+
+    const arrive = async (unitId: string) => {
+      const sending = underway.get(unitId) ?? [];
+      underway.delete(unitId);
+      await Promise.all(sending.map((send) => send()));
+    };
+    const act = async (unitId: string) => {
+      const all = await attempts(unitId);
+      switch (pick(['submit', 'submit', 'retry', 'retry', 'arrive'])) {
+        case 'submit':
+          return submit(unitId, pick([pick(all), all.at(-1)!]).id);
+        case 'retry':
+          return purchases.retryFailed(unitId, STAFF);
+        default:
+          return arrive(unitId);
+      }
+    };
+    const surprises = (results: PromiseSettledResult<unknown>[]) =>
+      results.flatMap((result) =>
+        result.status === 'rejected' &&
+        !(result.reason instanceof RetryLater) &&
+        !(result.reason instanceof RetryRefusedError)
+          ? [String(result.reason)]
+          : [],
+      );
+    const step = async (left: number, actions: (unitId: string) => Promise<unknown>[]) => {
+      if (left === 0) return;
+      const known = await db.esimPurchase.findMany({ where: { providerOrderNo: { not: null } } });
+      proven = new Map(
+        sold.map(({ unitId }) => [
+          unitId,
+          known.filter((row) => row.unitId === unitId).map((row) => row.channelOrderNo),
+        ]),
+      );
+      const results = await Promise.allSettled(sold.flatMap(({ unitId }) => actions(unitId)));
+      expect(surprises(results)).toEqual([]);
+      later(Math.floor(random() * 15) * MINUTE);
+      await step(left - 1, actions);
+    };
+    await step(25, (unitId) => [act(unitId), act(unitId), act(unitId)]);
+    await Promise.all(sold.map(({ unitId }) => arrive(unitId)));
+    expect(surprises(await Promise.allSettled(submissions))).toEqual([]);
+
+    expect(sentDespiteProof).toEqual([]);
+    // The run is worth something only if it got there.
+    expect(warn.mock.calls.filter(([text]) => /: reopened$/.test(text)).length).toBeGreaterThan(0);
+    const made = await Promise.all(
+      (await provider.orders()).map(async ({ channelOrderNo }) => ({
+        channelOrderNo,
+        unitId: await unitOf(channelOrderNo),
+      })),
+    );
+    const rows = await Promise.all(sold.map(({ unitId }) => attempts(unitId)));
+    sold.forEach(({ unitId }, index) => {
+      const orders = made.filter((order) => order.unitId === unitId);
+      expect(orders.length).toBeLessThanOrEqual(sentWithoutProof.get(unitId)?.size ?? 0);
+      // Proof on a failed attempt is only left while another one is live.
+      const isLive = rows[index]!.some(({ status }) => status === 'SUBMITTED');
+      if (rows[index]!.some((row) => row.boughtLateAt !== null)) expect(isLive).toBe(true);
+    });
+  }, 60_000);
 });
 
 describe('a webhook that comes before the reply', () => {
@@ -581,6 +1022,14 @@ describe('a webhook that comes before the reply', () => {
   ] as const)('keeps %o when the reply is a yes, and adds the order number', async (data) => {
     const error = vi.spyOn(Logger.prototype, 'error');
     const { purchase } = await sell();
+    const { channelOrderNo } = purchase;
+    // Only asked about a purchase marked as failed.
+    vi.spyOn(client, 'findOrder').mockResolvedValue({
+      orderNo: 'PV-1',
+      channelOrderNo,
+      orderStatus: 'NOTACTIVE',
+      profileStatus: 'failed',
+    });
     resolveDuringCall(purchase.id, data, { kind: 'ACCEPTED', providerOrderNo: 'PV-1' });
     await purchases.submit(purchase.id);
     const after = await state(purchase.id);
@@ -589,13 +1038,15 @@ describe('a webhook that comes before the reply', () => {
     expect(error).not.toHaveBeenCalled();
   });
 
-  it('raises no alarm when it reported a refusal code itself', async () => {
+  it('keeps a failure with an order number, even if the lookup shows nothing', async () => {
     const error = vi.spyOn(Logger.prototype, 'error');
     const { purchase } = await sell();
     const data = { status: 'FAILED', failureCode: '4010', providerOrderNo: 'PV-1' } as const;
     resolveDuringCall(purchase.id, data, { kind: 'ACCEPTED', providerOrderNo: 'PV-1' });
     await purchases.submit(purchase.id);
-    expect((await state(purchase.id)).order.attentionReason).toBeNull();
+    const after = await state(purchase.id);
+    expect(after.purchase).toMatchObject(data);
+    expect(after.order.attentionReason).toBeNull();
     expect(error).not.toHaveBeenCalled();
   });
 
@@ -832,29 +1283,12 @@ async function runPurchaseJobs(timeoutMs?: number) {
   expect(await worker.failedJobs()).toEqual([]);
 }
 
-/** The same numbers from 0 to 1 for the same seed (mulberry32). */
-function seededRandom(seed: number): () => number {
-  let state = seed;
-  return () => {
-    state = (state + 0x6d2b79f5) | 0;
-    let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
-    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
-    return ((mixed ^ (mixed >>> 14)) >>> 0) / 2 ** 32;
-  };
-}
-
 describe('purchase jobs', () => {
   it('buy 100 units exactly once each, through random timeouts', async ({ onTestFailed }) => {
-    // Set PURCHASE_TEST_SEED to repeat a failed run.
-    const seed = Number(process.env.PURCHASE_TEST_SEED ?? Date.now() % 2 ** 32);
-    onTestFailed(() => console.error(`PURCHASE_TEST_SEED=${seed}`));
-    const random = seededRandom(seed);
+    const { pick } = seeded(onTestFailed);
     const sold = await sell(100);
     const behaviours = ['timeout_after_accept', 'fail:2000', 'rate_limited', 'success', 'success'];
-    const chosen = Array.from(
-      { length: 150 },
-      () => behaviours[Math.floor(random() * behaviours.length)]!,
-    );
+    const chosen = Array.from({ length: 150 }, () => pick(behaviours));
     for (const behaviour of chosen) {
       // eslint-disable-next-line no-await-in-loop -- the mock plays them in this order
       await provider.scenario('create', behaviour);
@@ -1102,29 +1536,6 @@ describe('retryFailed', () => {
   });
 
   describe('looks the failed attempt up first', () => {
-    it('and refuses when the provider has the order', async () => {
-      const error = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => {});
-      const { purchase, unitId } = await sell();
-      await sendWithUnknownOutcome(purchase.id, true);
-      await db.esimPurchase.update({ where: { id: purchase.id }, data: { failureCode: '4010' } });
-      later(10 * MINUTE);
-      vi.spyOn(client, 'findOrder').mockResolvedValueOnce(null);
-      await purchases.submit(purchase.id);
-
-      await expect(purchases.retryFailed(unitId, STAFF)).rejects.toEqual(
-        refusedWith('ALREADY_BOUGHT'),
-      );
-      const after = await state(purchase.id);
-      expect(after.purchase).toMatchObject({
-        status: 'FAILED',
-        providerOrderNo: (await provider.orders())[0]!.orderNo,
-      });
-      expect(after.unit.status).toBe('FAILED');
-      expect(after.order.attentionReason).toBe('PURCHASE_FAILED,LATE_PURCHASE');
-      expect(error).toHaveBeenCalledTimes(1);
-      expect(await db.esimPurchase.count()).toBe(1);
-    });
-
     it('and refuses for now when the lookup fails', async () => {
       const { unitId } = await failFirst();
       await provider.scenario('orders', 'fail:2000');
@@ -1158,28 +1569,21 @@ describe('retryFailed', () => {
       },
     );
 
-    it.each([
-      ['4001', false],
-      ['4010', false],
-      ['NOT_FOUND', false],
-      ['5044', true],
-    ])('and, when it is missing there, with an order number and code %s: allowed %s', async (failureCode, allowed) => {
+    it.each(['4010', '5044'])('and goes on after a webhook failure with %s, when it is missing there', async (failureCode) => {
       const { purchase, unitId } = await failFirst();
       await db.esimPurchase.update({
         where: { id: purchase.id },
         data: { failureCode, providerOrderNo: 'PV-1' },
       });
-      const retry = purchases.retryFailed(unitId, STAFF);
-      if (allowed) await expect(retry).resolves.toEqual(expect.any(String));
-      else await expect(retry).rejects.toEqual(refusedWith('ALREADY_BOUGHT'));
+      expect((await state(await purchases.retryFailed(unitId, STAFF))).purchase.attemptNo).toBe(2);
     });
 
-    it('and refuses when the order turns up right after the lookup', async () => {
+    it('and refuses when another job saves proof right after the lookup', async () => {
       const { purchase, unitId } = await failFirst();
       vi.spyOn(client, 'findOrder').mockImplementationOnce(async () => {
         await db.esimPurchase.update({
           where: { id: purchase.id },
-          data: { providerOrderNo: 'PV-1' },
+          data: { providerOrderNo: 'PV-1', boughtLateAt: new Date(now) },
         });
         return null;
       });

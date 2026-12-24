@@ -5,7 +5,6 @@ import { providerConfig } from '../config.js';
 import {
   type CreateResult,
   ProviderError,
-  REFUSED_SUBCODES,
   type ProviderOrder,
   type ProviderProductList,
   type ProviderProfile,
@@ -36,6 +35,11 @@ const SUCCESS = '0000';
 /** The wrapper around every business error: the subCode says which one. */
 const BUSINESS_ERROR = '5000';
 const TOKEN_REFUSED = ['2003', '2004'];
+/**
+ * The only answers by which order/create refuses to sell: this request bought nothing. On a resend
+ * after an unknown outcome an earlier try may have, so the caller must look the order up first.
+ */
+const REFUSED_SUBCODES = ['4001', '4009', '4010', '4013', '5013'];
 const PAGE_SIZE = 100;
 
 const isObject = (value: unknown): value is Record<string, unknown> =>

@@ -15,7 +15,7 @@ export type AttentionReason =
   | 'PAID_AFTER_CANCEL'
   /** The provider sold us no eSIM for a unit. Staff can start another attempt. */
   | 'PURCHASE_FAILED'
-  /** The provider sold us an eSIM after all, for a purchase already marked as failed. */
+  /** The provider sold us an eSIM after all for a failed purchase, and a newer one was sent. */
   | 'LATE_PURCHASE';
 
 /** `Order.attentionReason` with `reason` in it, after any earlier ones. */

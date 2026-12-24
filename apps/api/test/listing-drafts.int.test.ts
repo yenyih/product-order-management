@@ -376,6 +376,34 @@ describe('GET /admin/listings', () => {
   });
 });
 
+describe('GET /admin/listings/choices', () => {
+  it('names the destinations and what each channel allows, to everyone', async () => {
+    const finance = await signIn(testApp.app, db, 'FINANCE');
+    const { status, body } = await finance.get('/admin/listings/choices');
+    expect(status).toBe(200);
+    expect(body).toEqual({
+      destinations: ['China', 'Hong Kong & Macau', 'Singapore', 'Thailand', 'Vietnam'].map(
+        (name) => ({ id: expect.any(String), name }),
+      ),
+      limits: {
+        WEBSITE: { maxTiers: 2, maxVariations: null, maxPriceRatio: null },
+        SHOPEE: { maxTiers: 2, maxVariations: 50, maxPriceRatio: '7' },
+        LAZADA: { maxTiers: 2, maxVariations: 60, maxPriceRatio: null },
+      },
+    });
+    expect(body.destinations[0].id).toBe(catalogue.destinationId('CN'));
+  });
+
+  it('shows the limits that are set now', async () => {
+    await db.channelConfig.update({
+      where: { channel: 'LAZADA' },
+      data: { maxVariations: 40, maxPriceRatio: '6.5' },
+    });
+    const { limits } = (await admin.get('/admin/listings/choices')).body;
+    expect(limits.LAZADA).toEqual({ maxTiers: 2, maxVariations: 40, maxPriceRatio: '6.5' });
+  });
+});
+
 describe('GET /admin/products', () => {
   const list = async (query: object = {}, staff = admin) =>
     (await staff.get('/admin/products', query)).body;

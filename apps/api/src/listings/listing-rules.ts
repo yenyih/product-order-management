@@ -171,9 +171,15 @@ export function figuresOf(prices: Decimal[], limits: ChannelLimits) {
     highestMyr: highest ? toText(highest) : null,
     /** Highest divided by lowest, with 2 decimals. */
     ratio: lowest && highest && !lowest.isZero() ? toText(highest.dividedBy(lowest)) : null,
-    limits: { ...limits, maxPriceRatio: limits.maxPriceRatio?.toFixed() ?? null },
+    limits: shownLimits(limits),
   };
 }
+
+/** As text, like all that is compared with money. */
+export const shownLimits = (limits: ChannelLimits) => ({
+  ...limits,
+  maxPriceRatio: limits.maxPriceRatio?.toFixed() ?? null,
+});
 
 export type ListingAction = 'EDIT' | 'EDIT_TITLE' | 'PUBLISH' | 'ARCHIVE' | 'SYNC';
 

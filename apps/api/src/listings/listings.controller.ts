@@ -141,6 +141,12 @@ export class ListingsController {
     return this.listings.validate(input.channel, contentsOf(input), input.listingId);
   }
 
+  @Get('choices')
+  @RequirePermission('listings.view')
+  choices() {
+    return this.lists.choices();
+  }
+
   @Get(':id')
   @RequirePermission('listings.view')
   detail(@CurrentUser() staff: CurrentStaff, @Param('id') listingId: string) {

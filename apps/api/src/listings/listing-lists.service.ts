@@ -13,7 +13,7 @@ import { containing, pageOf } from '../http/paging.js';
 import { dataLabelOf, LISTED, priceOf, readLimits, readSetting } from '../pricing/price-book.js';
 import { describeListing } from './listing-description.js';
 import { listingNotFound } from './listing.service.js';
-import { actionsOf, figuresOf } from './listing-rules.js';
+import { actionsOf, figuresOf, shownLimits } from './listing-rules.js';
 import { readPrices } from './listing-store.js';
 
 export interface ListingFilters {
@@ -124,6 +124,23 @@ export class ListingLists {
     );
     const page = pageOf(rows, limit, (last) => last.id);
     return { ...page, items: await this.views(page.items, role) };
+  }
+
+  /** What a new listing can be made for, and what each channel allows. */
+  async choices() {
+    const destinations = await this.db.destination.findMany({
+      select: { id: true, name: true },
+      orderBy: { name: 'asc' },
+    });
+    const { WEBSITE, SHOPEE, LAZADA } = await readLimits(this.db);
+    return {
+      destinations,
+      limits: {
+        WEBSITE: shownLimits(WEBSITE),
+        SHOPEE: shownLimits(SHOPEE),
+        LAZADA: shownLimits(LAZADA),
+      },
+    };
   }
 
   async detail(id: string, role: Role) {

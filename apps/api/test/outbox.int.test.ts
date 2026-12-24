@@ -215,13 +215,31 @@ describe('OutboxRelay', () => {
     expect(calls).toEqual(['unit-1']);
   });
 
-  it('sends the rest when an event has a type it does not know', async () => {
+  it('never claims an event of a type it does not know', async () => {
     const error = muteLogger('error');
     await db.outboxEvent.create({ data: { type: 'from.the.future', entityId: 'x' } });
     await add('unit-1');
-    expect(await worker.relay.runOnce()).toBe(1);
-    expect((await events()).filter((event) => !event.publishedAt)).toMatchObject([{ entityId: 'x' }]);
-    expect(error).toHaveBeenCalledExactlyOnceWith('Unknown event types: from.the.future');
+    // The unknown event is older, and still doesn't take a place in the batch.
+    expect(await worker.relay.runOnce(1)).toBe(1);
+    expect(await worker.relay.runOnce()).toBe(0);
+    expect(await events()).toMatchObject([
+      { entityId: 'unit-1', publishedAt: expect.any(Date) },
+      { entityId: 'x', publishedAt: null, claimedUntil: null },
+    ]);
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it('reports unpublished events of unknown types', async () => {
+    const error = muteLogger('error');
+    await add('unit-1');
+    await worker.relay.reportUnknownTypes();
+    expect(error).not.toHaveBeenCalled();
+
+    await db.outboxEvent.createMany({
+      data: ['b.future', 'a.future', 'b.future'].map((type) => ({ type, entityId: 'x' })),
+    });
+    await worker.relay.reportUnknownTypes();
+    expect(error).toHaveBeenCalledExactlyOnceWith('Unknown event types: a.future, b.future');
   });
 });
 
@@ -504,6 +522,59 @@ describe('OutboxWorker', () => {
     await valkey.flushdb();
     await add('unit-2');
     await vi.waitFor(() => expect(calls).toEqual(['unit-1', 'unit-2']), 10_000);
+  });
+
+  it('relays again at once after a full batch', async () => {
+    muteLogger('warn');
+    record('purchase.requested');
+    const relay = vi.spyOn(worker.app.get(OutboxRelay), 'runOnce');
+    relay.mockResolvedValueOnce(100).mockResolvedValueOnce(100).mockResolvedValue(0);
+    worker.app.get(OutboxWorker).start();
+    // Without that, the third run would come two seconds after the first.
+    await vi.waitFor(() => expect(relay).toHaveBeenCalledTimes(3), { timeout: 800 });
+  });
+
+  it('reports unknown event types as soon as it starts', async () => {
+    muteLogger('warn');
+    const error = muteLogger('error');
+    await db.outboxEvent.create({ data: { type: 'from.the.future', entityId: 'x' } });
+    worker.app.get(OutboxWorker).start();
+    await vi.waitFor(() =>
+      expect(error).toHaveBeenCalledExactlyOnceWith('Unknown event types: from.the.future'),
+    );
+  });
+
+  it('counts a relay run that fails as progress, but not one that hangs', async () => {
+    muteLogger('warn');
+    muteLogger('error');
+    const progress = vi.fn();
+    let end = () => {};
+    const relay = vi
+      .spyOn(worker.app.get(OutboxRelay), 'runOnce')
+      .mockRejectedValueOnce(new Error('Valkey is down'))
+      .mockImplementation(() => new Promise<number>((resolve) => (end = () => resolve(0))));
+    worker.app.get(OutboxWorker).start({ onRelayProgress: progress });
+
+    await vi.waitFor(() => expect(relay).toHaveBeenCalledTimes(2), 3000);
+    await sleep(1500);
+    expect(progress).toHaveBeenCalledTimes(1);
+    end();
+    await vi.waitFor(() => expect(progress).toHaveBeenCalledTimes(2));
+    // Let the next run end, so that closing doesn't wait for it.
+    await vi.waitFor(() => expect(relay).toHaveBeenCalledTimes(3), 3000);
+    end();
+  });
+});
+
+describe('startTestWorker', () => {
+  it.each([undefined, '7'])('leaves PROVIDER_CREATE_QPS at %s when closed', async (before) => {
+    await worker.close();
+    vi.stubEnv('PROVIDER_CREATE_QPS', before);
+    const other = await startTestWorker();
+    await other.close();
+    expect(process.env.PROVIDER_CREATE_QPS).toBe(before);
+    vi.unstubAllEnvs();
+    worker = await startTestWorker();
   });
 });
 

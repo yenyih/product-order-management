@@ -30,6 +30,7 @@ export interface TestWorker {
  */
 export async function startTestWorker(): Promise<TestWorker> {
   // High, so that `runAllJobs` never has to wait for the purchase limit.
+  const setQps = process.env.PROVIDER_CREATE_QPS === undefined;
   process.env.PROVIDER_CREATE_QPS ??= '1000';
   const module = await Test.createTestingModule({ imports: [WorkerModule] }).compile();
   const app = await module.init();
@@ -106,6 +107,7 @@ export async function startTestWorker(): Promise<TestWorker> {
     close: async () => {
       if (workers) await app.get(JobConsumer).closeWorkers(workers);
       await app.close();
+      if (setQps) delete process.env.PROVIDER_CREATE_QPS;
     },
   };
 }

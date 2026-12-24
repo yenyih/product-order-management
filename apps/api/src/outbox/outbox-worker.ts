@@ -3,7 +3,7 @@ import { Cleanup } from './cleanup.js';
 import { JobConsumer } from './consumer.js';
 import { OutboxHandlers } from './handlers.js';
 import type { JobWorker } from './queues.js';
-import { OutboxRelay } from './relay.js';
+import { OutboxRelay, RELAY_BATCH } from './relay.js';
 import { Sweeper } from './sweeper.js';
 import { startTimer } from './timer.js';
 
@@ -28,13 +28,25 @@ export class OutboxWorker implements OnModuleDestroy {
     private readonly handlers: OutboxHandlers,
   ) {}
 
-  start(): void {
+  /**
+   * `onRelayProgress` is called each time a relay run ends, also with an error: an outage is not
+   * a reason to restart the process, but a run that never ends is.
+   */
+  start({ onRelayProgress = () => {} }: { onRelayProgress?: () => void } = {}): void {
     const missing = this.handlers.typesWithoutHandler();
     if (missing.length > 0) this.logger.warn(`No handler for ${missing.join(', ')}`);
 
     this.workers = this.consumer.createWorkers({ autorun: true });
     this.stopTimers = [
-      startTimer('relay', SECOND_MS, () => this.relay.runOnce()),
+      startTimer('relay', SECOND_MS, async () => {
+        try {
+          // A full batch means there may be more waiting.
+          return (await this.relay.runOnce()) === RELAY_BATCH;
+        } finally {
+          onRelayProgress();
+        }
+      }),
+      startTimer('unknown event types', 30 * SECOND_MS, () => this.relay.reportUnknownTypes()),
       startTimer('sweeper', 5 * MINUTE_MS, () => this.sweeper.runOnce()),
       startTimer('cleanup', 60 * MINUTE_MS, () => this.cleanup.runOnce()),
     ];

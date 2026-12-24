@@ -3,8 +3,9 @@ import { Logger } from '@nestjs/common';
 const logger = new Logger('Timer');
 
 /**
- * Runs `run` now, then again `everyMs` after each run ends, so runs never overlap. The returned
- * function stops it and waits for the current run.
+ * Runs `run` now, then again `everyMs` after each run ends, so runs never overlap. A run that
+ * resolves to `true` has more to do, and the next one follows at once. The returned function
+ * stops it and waits for the current run.
  */
 export function startTimer(
   name: string,
@@ -15,15 +16,16 @@ export function startTimer(
   let next: NodeJS.Timeout | undefined;
 
   const tick = async () => {
+    let more = false;
     try {
-      await run();
+      more = (await run()) === true;
     } catch (error) {
       logger.error(`${name} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
     if (stopped) return;
     next = setTimeout(() => {
       current = tick();
-    }, everyMs);
+    }, more ? 0 : everyMs);
   };
   let current = tick();
 

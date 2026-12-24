@@ -5,6 +5,9 @@ import { OUTBOX_TYPES, type OutboxType } from './events.js';
  * Thrown by a handler to run its job again after `delayMs`, without using up one of its tries.
  * To give up at once instead, throw BullMQ's `UnrecoverableError`. Any other error is retried
  * with growing delays until the tries run out.
+ *
+ * Giving up ends only that job, not the work: the sweeper queues it again for as long as its
+ * sweep matches it. So first save a final state that the sweep excludes.
  */
 export class RetryLater extends Error {
   constructor(

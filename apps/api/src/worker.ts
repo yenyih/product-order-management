@@ -7,16 +7,14 @@ import { WorkerModule } from './worker.module.js';
 
 // The container health check reads this file's age.
 const HEARTBEAT_FILE = '/tmp/worker-heartbeat';
-const HEARTBEAT_MS = 5000;
 
 const app = await NestFactory.createApplicationContext(WorkerModule);
-app.get(OutboxWorker).start();
 const beat = () => writeFileSync(HEARTBEAT_FILE, '');
 beat();
-const heartbeat = setInterval(beat, HEARTBEAT_MS);
+// Refreshed by the relay, so a hung relay makes the container unhealthy.
+app.get(OutboxWorker).start({ onRelayProgress: beat });
 
 const shutdown = async () => {
-  clearInterval(heartbeat);
   await app.close();
   new Logger('Worker').log('Stopped');
 };

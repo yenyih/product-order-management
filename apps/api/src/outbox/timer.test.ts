@@ -31,6 +31,17 @@ describe('startTimer', () => {
     await stop();
   });
 
+  it('runs again at once while the run returns true', async () => {
+    const run = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockResolvedValue(1);
+    const stop = startTimer('test', 1000, run);
+
+    await vi.advanceTimersByTimeAsync(10);
+    expect(run).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(900);
+    expect(run).toHaveBeenCalledTimes(3);
+    await stop();
+  });
+
   it('logs an error and goes on', async () => {
     const error = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => {});
     const run = vi.fn().mockRejectedValueOnce(new Error('no luck')).mockResolvedValue(undefined);

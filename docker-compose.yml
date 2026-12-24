@@ -62,7 +62,7 @@ services:
     pull_policy: never
     command: node dist/worker.js
     healthcheck:
-      # The worker touches this file every 5 s; unhealthy once it is older than 20 s.
+      # Touched after every relay run, about once a second; unhealthy once it is older than 20 s.
       test: test "$$(($$(date +%s) - $$(stat -c %Y /tmp/worker-heartbeat)))" -lt 20
       interval: 5s
       timeout: 3s

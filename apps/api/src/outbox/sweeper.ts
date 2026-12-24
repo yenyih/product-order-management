@@ -10,7 +10,8 @@ export interface Sweep {
   type: OutboxType;
   /**
    * A SELECT with one text column named "entityId", returning each entity whose work should be
-   * finished by now but isn't.
+   * finished by now but isn't. It must exclude work that was given up on: a handler that gives up
+   * ends only that job, so it first saves a final state for this to leave out.
    */
   due: Prisma.Sql;
 }

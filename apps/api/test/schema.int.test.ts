@@ -89,6 +89,26 @@ describe('unique rules', () => {
   });
 });
 
+describe('a variation and its listing', () => {
+  it('must be on the same channel', async () => {
+    const { id, variations } = await createListing(db, { channel: 'SHOPEE' });
+    const { id: otherProductId } = await createProduct(db);
+    const { option1Id, option2Id } = variations[0]!;
+    const constraint = '"ListingVariation_listingId_channel_fkey"';
+
+    await expect(
+      db.$executeRaw`UPDATE "ListingVariation" SET channel = 'LAZADA' WHERE "listingId" = ${id}::uuid`,
+    ).rejects.toThrow(constraint);
+    await expect(
+      db.$executeRaw`
+        INSERT INTO "ListingVariation"
+          ("listingId", channel, "productId", "option1Id", "option2Id", sku)
+        VALUES (${id}::uuid, 'LAZADA', ${otherProductId}::uuid, ${option2Id}::uuid,
+          ${option1Id}::uuid, 'wrong-channel')`,
+    ).rejects.toThrow(constraint);
+  });
+});
+
 describe('checks', () => {
   it.each([
     ['Order', '"grossMyr" = -0.01', 'Order_grossMyr_check'],
@@ -181,6 +201,41 @@ describe('ids and defaults', () => {
       SELECT i.id, n FROM "OrderItem" i CROSS JOIN generate_series(1, i.quantity) n
       WHERE i.id = ${item.id}::uuid ON CONFLICT DO NOTHING`;
     expect(inserted).toBe(49);
+  });
+});
+
+describe('optional and named values', () => {
+  it('stores the seeded pricing default without a user', async () => {
+    await expect(
+      db.$executeRaw`INSERT INTO "PricingSetting" (markup, "usdMyrRate") VALUES (1.5, 4)`,
+    ).resolves.toBe(1);
+  });
+
+  it('records how a unit was delivered, not where it was sold', async () => {
+    const { units } = await createOrder(db);
+    const insert = (medium: string) => db.$executeRaw`
+      INSERT INTO "DeliveryAttempt" ("unitId", medium)
+      VALUES (${units[0]!.id}::uuid, ${medium}::"DeliveryMedium")`;
+
+    await expect(insert('EMAIL')).resolves.toBe(1);
+    await expect(insert('STAFF_LINK')).resolves.toBe(1);
+    await expect(insert('SHOPEE')).rejects.toThrow('invalid input value for enum');
+  });
+
+  it('applies a provider status only if it is newer', async () => {
+    const { id } = await createPurchase(db, (await createOrder(db)).units[0]!.id);
+    const apply = (status: string, at: string) => db.$executeRaw`
+      UPDATE "EsimPurchase" SET "orderStatus" = ${status}, "orderStatusAt" = ${at}::timestamptz
+      WHERE id = ${id}::uuid
+        AND ("orderStatusAt" IS NULL OR "orderStatusAt" < ${at}::timestamptz)`;
+
+    expect(await apply('INUSE', '2026-01-02T00:00:00Z')).toBe(1);
+    expect(await apply('NOTACTIVE', '2026-01-01T00:00:00Z')).toBe(0);
+    expect(await db.esimPurchase.findUniqueOrThrow({ where: { id } })).toMatchObject({
+      orderStatus: 'INUSE',
+      orderStatusAt: new Date('2026-01-02T00:00:00Z'),
+      profileStateAt: null,
+    });
   });
 });
 

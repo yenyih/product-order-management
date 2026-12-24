@@ -49,6 +49,9 @@ CREATE TYPE "UnitStatus" AS ENUM ('PENDING', 'PURCHASING', 'ISSUED', 'DELIVERED'
 CREATE TYPE "PurchaseStatus" AS ENUM ('CREATED', 'SUBMITTED', 'SUCCEEDED', 'FAILED', 'SURPLUS', 'CANCELLED');
 
 -- CreateEnum
+CREATE TYPE "DeliveryMedium" AS ENUM ('EMAIL', 'STAFF_LINK');
+
+-- CreateEnum
 CREATE TYPE "DeliveryStatus" AS ENUM ('PENDING', 'SENT', 'FAILED');
 
 -- CreateEnum
@@ -195,7 +198,7 @@ CREATE TABLE "PricingSetting" (
     "markup" DECIMAL(12,6) NOT NULL,
     "usdMyrRate" DECIMAL(12,6) NOT NULL,
     "effectiveFrom" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    "createdById" UUID NOT NULL,
+    "createdById" UUID,
     "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "PricingSetting_pkey" PRIMARY KEY ("id")
@@ -265,7 +268,9 @@ CREATE TABLE "EsimPurchase" (
     "qrCode" TEXT,
     "imsi" TEXT,
     "orderStatus" TEXT,
+    "orderStatusAt" TIMESTAMPTZ(3),
     "profileState" TEXT,
+    "profileStateAt" TIMESTAMPTZ(3),
     "activatedAt" TIMESTAMPTZ(3),
     "latestActivationTime" TIMESTAMPTZ(3),
     "failureCode" TEXT,
@@ -281,7 +286,7 @@ CREATE TABLE "EsimPurchase" (
 CREATE TABLE "DeliveryAttempt" (
     "id" UUID NOT NULL DEFAULT uuid_v7(),
     "unitId" UUID NOT NULL,
-    "channel" "Channel" NOT NULL,
+    "medium" "DeliveryMedium" NOT NULL,
     "status" "DeliveryStatus" NOT NULL DEFAULT 'PENDING',
     "sentAt" TIMESTAMPTZ(3),
     "error" TEXT,
@@ -476,6 +481,9 @@ CREATE INDEX "Listing_channel_status_id_idx" ON "Listing"("channel", "status", "
 CREATE UNIQUE INDEX "Listing_channel_externalItemId_key" ON "Listing"("channel", "externalItemId");
 
 -- CreateIndex
+CREATE UNIQUE INDEX "Listing_id_channel_key" ON "Listing"("id", "channel");
+
+-- CreateIndex
 CREATE UNIQUE INDEX "ListingOption_listingId_tier_label_key" ON "ListingOption"("listingId", "tier", "label");
 
 -- CreateIndex
@@ -623,7 +631,7 @@ ALTER TABLE "Listing" ADD CONSTRAINT "Listing_destinationId_fkey" FOREIGN KEY ("
 ALTER TABLE "ListingOption" ADD CONSTRAINT "ListingOption_listingId_fkey" FOREIGN KEY ("listingId") REFERENCES "Listing"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "ListingVariation" ADD CONSTRAINT "ListingVariation_listingId_fkey" FOREIGN KEY ("listingId") REFERENCES "Listing"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "ListingVariation" ADD CONSTRAINT "ListingVariation_listingId_channel_fkey" FOREIGN KEY ("listingId", "channel") REFERENCES "Listing"("id", "channel") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
 ALTER TABLE "ListingVariation" ADD CONSTRAINT "ListingVariation_productId_fkey" FOREIGN KEY ("productId") REFERENCES "ProviderProduct"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
@@ -702,7 +710,6 @@ ALTER TABLE "Session" ADD CONSTRAINT "Session_userId_fkey" FOREIGN KEY ("userId"
 
 -- AddForeignKey
 ALTER TABLE "AuditLog" ADD CONSTRAINT "AuditLog_actorId_fkey" FOREIGN KEY ("actorId") REFERENCES "User"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
-
 
 -- Everything below is written by hand. Prisma can't express the checks, and ignores both them
 -- and the partial indexes when comparing, so `migrate dev` leaves them alone.

@@ -418,7 +418,8 @@ async function nextAttempt(tx: Tx, unitId: string) {
     },
   });
   if (!unit) throw new RetryRefusedError('UNIT_NOT_FOUND');
-  const plan = planRetry(unit);
+  const refunds = await tx.refundLine.count({ where: { unitId, active: true } });
+  const plan = planRetry({ ...unit, hasRefund: refunds > 0 });
   if (typeof plan === 'string') throw new RetryRefusedError(plan);
 
   const { latest, attemptNo, channelOrderNo } = plan;

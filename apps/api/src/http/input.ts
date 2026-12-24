@@ -1,3 +1,4 @@
+import { money, toText } from '@esim/domain';
 import { z } from 'zod';
 
 /** Without control characters and broken Unicode, which PostgreSQL refuses or changes. */
@@ -15,3 +16,20 @@ export const time = z.iso
   .refine((date) => date.getUTCFullYear() >= 2000 && date.getUTCFullYear() < 2100, 'Not a likely time');
 
 export const id = z.uuid();
+
+/** Ids of things to act on together. */
+export const distinctIds = z
+  .array(id)
+  .min(1)
+  .max(500)
+  .refine((ids) => new Set(ids).size === ids.length, 'Each id can be named once');
+
+/** Text in, and text out with exactly 2 decimals. */
+export const amount = z
+  .string()
+  .regex(/^\d{1,10}(\.\d{1,2})?$/, {
+    error: 'Use text with at most 2 decimals, such as "17.28"',
+    // What follows is done only to amounts that can be read.
+    abort: true,
+  })
+  .transform((value) => toText(money(value)));

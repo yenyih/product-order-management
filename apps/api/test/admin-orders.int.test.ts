@@ -1003,7 +1003,7 @@ describe('acknowledging', () => {
     await report('5044');
     shift = 1000;
     await report('0000');
-    expect(await attention(id)).toEqual({ SURPLUS_ESIM: ['acknowledge'] });
+    expect(await attention(id)).toEqual({ SURPLUS_ESIM: ['record-credit', 'acknowledge'] });
   });
 
   it('keeps PAID_AFTER_CANCEL away', async () => {
@@ -1124,7 +1124,7 @@ describe('an eSIM sold for a unit that is over', () => {
     expect(await unitsOf(id)).toMatchObject([
       { status: 'CANCELLED', purchases: [{ status: 'SUCCEEDED' }] },
     ]);
-    expect(await attention(id)).toEqual({ CANCELLED_AFTER_PURCHASE: [], [CODE]: ['acknowledge'] });
+    expect(await attention(id)).toEqual({ CANCELLED_AFTER_PURCHASE: [], [CODE]: ['record-credit', 'acknowledge'] });
     expect((await acknowledge(id, CODE)).status).toBe(200);
     await apply(idempotencyKey, '0000');
     expect(Object.keys(await attention(id))).toEqual(['CANCELLED_AFTER_PURCHASE']);
@@ -1162,7 +1162,7 @@ describe('an eSIM sold for a unit that is over', () => {
     expect(await attention(id)).not.toHaveProperty(CODE);
     shift = 1000;
     await issue('0000');
-    expect(await attention(id)).toMatchObject({ [CODE]: ['acknowledge'] });
+    expect(await attention(id)).toMatchObject({ [CODE]: ['record-credit', 'acknowledge'] });
   });
 
   it('is not shown again when the eSIM of a sale that was acknowledged comes', async () => {
@@ -1195,11 +1195,11 @@ describe('an eSIM sold for a unit that is over', () => {
       code: '0000',
       esim: { orderNo: 'PV-2', iccid: 'LATE-2', qrCode: 'LPA:1$2' },
     });
-    expect(await attention(id)).toEqual({ [CODE]: ['acknowledge'] });
+    expect(await attention(id)).toEqual({ [CODE]: ['record-credit', 'acknowledge'] });
     await acknowledge(id, CODE);
     await db.esimPurchase.update({ where: { id: first.id }, data: { providerOrderNo: null } });
     await apply(first.idempotencyKey, '0000');
-    expect(await attention(id)).toEqual({ SURPLUS_ESIM: ['acknowledge'], [CODE]: ['acknowledge'] });
+    expect(await attention(id)).toEqual({ SURPLUS_ESIM: ['record-credit', 'acknowledge'], [CODE]: ['record-credit', 'acknowledge'] });
   });
 
   it('is no longer shown for a sale that was taken back, although another one stands', async () => {

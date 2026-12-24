@@ -7,6 +7,7 @@ import type { Tx } from '../db/transaction.js';
 import { forgetFailedTries, markDelivered } from '../fulfilment/deliveries.js';
 import { OrderPageLinks } from '../fulfilment/page-links.js';
 import { ApiError } from '../http/api-error.js';
+import { check, notFound, type Refusal } from '../http/refusal.js';
 import type { OutboxEventInput } from '../outbox/events.js';
 import { OutboxService } from '../outbox/outbox.service.js';
 import { announceFulfilled } from './fulfilled.js';
@@ -25,7 +26,6 @@ import {
   refuseIdentifying,
   refuseMarkingSent,
   refuseResending,
-  type Refusal,
 } from './order-rules.js';
 import {
   acknowledgeReasons,
@@ -42,13 +42,6 @@ const NOT_ON_SALE: Refusal = {
   code: 'PRODUCT_NOT_ON_SALE',
   message: 'The provider does not sell this product any more. Choose another one',
 };
-
-const notFound = (body: Refusal) => new ApiError(HttpStatus.NOT_FOUND, body);
-
-/** Throws if there is a reason not to go on. */
-function check(refusal: Refusal | null): void {
-  if (refusal) throw new ApiError(HttpStatus.CONFLICT, refusal);
-}
 
 /** Why units are held when an order is paid. */
 const HELD_CODES: AttentionReason[] = ['FIRST_SEEN_LATE', 'ORDER_CHANGED'];

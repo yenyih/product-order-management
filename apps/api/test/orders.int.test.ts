@@ -375,16 +375,18 @@ describe('GET /v1/orders/:id', () => {
   it('returns the status of the order and its units, and nothing internal', async () => {
     const body = order({ items: [{ quantity: 2 }, { sku: 'NO-SUCH-SKU' }] });
     await post(body);
+    const units = await db.esimUnit.findMany({ orderBy: { unitIndex: 'asc' } });
     const res = await get(body.orderId);
     expect(res.status).toBe(200);
     expect(res.body).toEqual({
       orderId: body.orderId,
       status: 'NEEDS_ATTENTION',
       items: [
-        { lineId: '1', quantity: 2, units: [{ status: 'PENDING' }, { status: 'PENDING' }] },
+        { lineId: '1', quantity: 2, units: units.map(({ id }) => ({ id, status: 'PENDING' })) },
         { lineId: '2', quantity: 1, units: [] },
       ],
     });
+    expect(units).toHaveLength(2);
   });
 
   it('finds website orders only', async () => {

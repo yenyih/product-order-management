@@ -24,6 +24,7 @@ import { OutboxRelay } from '../src/outbox/relay.js';
 import { Sweeper } from '../src/outbox/sweeper.js';
 import { ValkeyService } from '../src/valkey/valkey.service.js';
 import { InboundHandler } from '../src/webhooks/inbound.handler.js';
+import { RefundHandler } from '../src/refunds/refund.handler.js';
 import { startTestApp, type TestApp } from './helpers/containers.js';
 import { countQueries } from './helpers/count-queries.js';
 import { type FreezableProxy, startFreezableProxy } from './helpers/freezable-proxy.js';
@@ -62,7 +63,7 @@ afterEach(async () => {
 /** The tests use purchase events as samples, with handlers of their own. */
 const startWorker = () =>
   startTestWorker({
-    without: [PurchaseHandler, InboundHandler, DeliveryHandler, FetchHandler, FulfilledHandler],
+    without: [PurchaseHandler, InboundHandler, DeliveryHandler, FetchHandler, FulfilledHandler, RefundHandler],
   });
 const add = (...entityIds: string[]) => addTyped('purchase.requested', ...entityIds);
 const addTyped = (type: OutboxType, ...entityIds: string[]) =>

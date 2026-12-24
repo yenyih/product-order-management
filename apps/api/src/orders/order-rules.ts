@@ -1,16 +1,12 @@
 import type { Permission } from '../auth/permissions.js';
 import { planRetry } from '../fulfilment/retry-rules.js';
 import type { Prisma } from '../generated/prisma/client.js';
+import type { Refusal } from '../http/refusal.js';
+import { refuseSpareCredit } from '../refunds/refund-rules.js';
 import { type AttentionReason, reasonsOf } from './order-status.js';
 
 // What staff may do with an order now. The actions and the order's page both ask these rules, so
 // they can't disagree.
-
-/** Why an action isn't possible, in words for staff. */
-export interface Refusal {
-  code: string;
-  message: string;
-}
 
 /** What the rules look at. */
 export const ORDER_STATE = {
@@ -22,7 +18,17 @@ export const ORDER_STATE = {
   paidAt: true,
   cancelledAt: true,
   attentionReason: true,
-  refunds: { select: { id: true } },
+  refunds: {
+    orderBy: { id: 'asc' },
+    select: {
+      id: true,
+      status: true,
+      lines: {
+        where: { active: true },
+        select: { refundId: true, unitId: true, appliedAt: true, creditStatus: true },
+      },
+    },
+  },
   items: {
     orderBy: { externalLineId: 'asc' },
     select: {
@@ -38,7 +44,14 @@ export const ORDER_STATE = {
           deliveryHold: true,
           purchases: {
             orderBy: { attemptNo: 'desc' },
-            select: { status: true, attemptNo: true, channelOrderNo: true, boughtLateAt: true },
+            select: {
+              id: true,
+              status: true,
+              attemptNo: true,
+              channelOrderNo: true,
+              boughtLateAt: true,
+              providerCreditUsd: true,
+            },
           },
         },
       },
@@ -49,6 +62,9 @@ export const ORDER_STATE = {
 export type OrderState = Prisma.OrderGetPayload<{ select: typeof ORDER_STATE }>;
 type Item = OrderState['items'][number];
 type Unit = Item['units'][number];
+
+/** Nothing more happens to these units. */
+const ENDED: Unit['status'][] = ['CANCELLED', 'REFUNDED'];
 
 const idsOf = (units: Unit[]) => units.map(({ id }) => id);
 const unitsOf = (order: OrderState) => order.items.flatMap(({ units }) => units);
@@ -77,10 +93,20 @@ export const failedAndUnwanted = ({ cancelledAt, items }: OrderState): string[] 
       .filter(({ status }) => status === 'FAILED'),
   );
 
+/** Leaves out an item whose units were all refunded, as nothing is left to buy for it. */
 export const hasUnknownItem = ({ items }: OrderState): boolean =>
-  items.some((item) => !item.cancelledAt && item.productId === null);
+  items.some(
+    ({ cancelledAt, productId, units }) =>
+      !cancelledAt &&
+      productId === null &&
+      (units.length === 0 || units.some(({ status }) => !ENDED.includes(status))),
+  );
 
 const CANCELLED = { code: 'ORDER_CANCELLED', message: 'This order is cancelled' };
+/** One that was rejected or withdrawn doesn't count. */
+export const hasRefund = ({ refunds }: OrderState): boolean =>
+  refunds.some(({ status }) => status !== 'REJECTED' && status !== 'WITHDRAWN');
+
 const NOT_PAID = { code: 'ORDER_NOT_PAID', message: 'This order is not paid yet' };
 const HAS_REFUND = {
   code: 'ORDER_HAS_REFUND',
@@ -93,7 +119,7 @@ type Rule = (order: OrderState) => Refusal | null;
 export const refuseBuying: Rule = (order) => {
   if (order.cancelledAt) return CANCELLED;
   if (!order.paidAt) return NOT_PAID;
-  if (order.refunds.length > 0) return HAS_REFUND;
+  if (hasRefund(order)) return HAS_REFUND;
   if (neverBought(order).length > 0) return null;
   return {
     code: 'NOTHING_TO_BUY',
@@ -117,7 +143,7 @@ export const refuseIdentifying = (order: OrderState, item: Item): Refusal | null
   if (item.productId !== null) {
     return { code: 'ITEM_ALREADY_IDENTIFIED', message: 'This item already has another product' };
   }
-  return order.refunds.length > 0 ? HAS_REFUND : null;
+  return hasRefund(order) ? HAS_REFUND : null;
 };
 
 export const refuseResending: Rule = (order) => {
@@ -177,7 +203,10 @@ export function canAcknowledge(order: OrderState, code: AttentionReason): boolea
       return (
         order.cancelledAt !== null || (neverBought(order).length === 0 && !hasUnknownItem(order))
       );
+    case 'REFUND_CONFLICT':
+      return true;
     case 'CANCELLED_AFTER_PURCHASE':
+    case 'REFUND_NEEDS_UNIT':
     case 'PURCHASE_DELAYED':
     case 'NO_BUYER_EMAIL':
     case 'DELIVERY_FAILED':
@@ -196,13 +225,29 @@ export type OrderAction =
   | 'page-link'
   | 'mark-sent'
   | 'retry-confirmation'
+  | 'record-credit'
   | 'acknowledge';
 
-export const permissionOf = (action: OrderAction): Permission =>
-  action === 'retry-purchase' ? 'purchases.retry' : 'orders.manage';
+export function permissionOf(action: OrderAction): Permission {
+  if (action === 'retry-purchase') return 'purchases.retry';
+  return action === 'record-credit' ? 'refunds.record_credit' : 'orders.manage';
+}
 
-export const unitActions = (unit: Unit): OrderAction[] =>
-  typeof planRetry(unit) === 'string' ? [] : ['retry-purchase'];
+/** The unit's line in the refund that counts, if it has one. */
+export const refundLineOf = ({ refunds }: OrderState, unit: Unit) =>
+  refunds.flatMap(({ lines }) => lines).find(({ unitId }) => unitId === unit.id);
+
+export function unitActions(order: OrderState, unit: Unit): OrderAction[] {
+  const plan = planRetry({ ...unit, hasRefund: refundLineOf(order, unit) !== undefined });
+  return typeof plan === 'string' ? [] : ['retry-purchase'];
+}
+
+/** Whether the credit for this eSIM is recorded on its purchase, and not on a refund. */
+export const isSpareEsim = (
+  order: OrderState,
+  unit: Unit,
+  purchase: Pick<Unit['purchases'][number], 'status' | 'boughtLateAt'>,
+): boolean => refuseSpareCredit({ unit, purchase, line: refundLineOf(order, unit) }) === null;
 
 export const itemActions = (order: OrderState, item: Item): OrderAction[] =>
   refuseIdentifying(order, item) ? [] : ['identify'];
@@ -210,7 +255,7 @@ export const itemActions = (order: OrderState, item: Item): OrderAction[] =>
 /** Everything that is possible now, with the order or any part of it. */
 export function orderActions(order: OrderState): OrderAction[] {
   const possible: Record<OrderAction, boolean> = {
-    'retry-purchase': unitsOf(order).some((unit) => unitActions(unit).length > 0),
+    'retry-purchase': unitsOf(order).some((unit) => unitActions(order, unit).length > 0),
     'buy-held-units': !refuseBuying(order),
     'close-held-units': !refuseClosing(order),
     identify: order.items.some((item) => itemActions(order, item).length > 0),
@@ -219,6 +264,9 @@ export function orderActions(order: OrderState): OrderAction[] {
     'page-link': true,
     'mark-sent': !refuseMarkingSent(order),
     'retry-confirmation': !refuseConfirming(order),
+    'record-credit': unitsOf(order).some((unit) =>
+      unit.purchases.some((each) => each.providerCreditUsd === null && isSpareEsim(order, unit, each)),
+    ),
     acknowledge: reasonsOf(order.attentionReason).some((code) => canAcknowledge(order, code)),
   };
   return (Object.keys(possible) as OrderAction[]).filter((action) => possible[action]);

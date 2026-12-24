@@ -4,6 +4,8 @@ import type { EsimPurchase, EsimUnit } from '../generated/prisma/client.js';
 /** Why a failed purchase can't be tried again. */
 export type RetryRefusal =
   | 'UNIT_NOT_FOUND'
+  /** An open or completed refund names it. */
+  | 'UNIT_HAS_REFUND'
   | 'UNIT_ON_HOLD'
   /** Not failed, or someone else has just started the next attempt. */
   | 'UNIT_NOT_FAILED'
@@ -27,6 +29,8 @@ type Attempt = Pick<EsimPurchase, 'status' | 'attemptNo' | 'channelOrderNo' | 'b
 export type RetryUnit<A extends Attempt = Attempt> = Pick<EsimUnit, 'status' | 'deliveryHold'> & {
   /** Every attempt, the latest first. */
   purchases: A[];
+  /** Open or completed. */
+  hasRefund: boolean;
 };
 
 /** What the next attempt after the unit's failed ones would be, or why there may be none. */
@@ -36,6 +40,7 @@ export function planRetry<A extends Attempt>(
   // A cancelled attempt was never sent, and says nothing. It only keeps its number.
   const latest = unit.purchases.find((purchase) => purchase.status !== 'CANCELLED');
   if (unit.purchases.some((purchase) => purchase.boughtLateAt)) return 'ALREADY_BOUGHT';
+  if (unit.hasRefund) return 'UNIT_HAS_REFUND';
   if (unit.deliveryHold) return 'UNIT_ON_HOLD';
   if (unit.status !== 'FAILED') return 'UNIT_NOT_FAILED';
   if (latest?.status !== 'FAILED') return 'PURCHASE_NOT_FAILED';

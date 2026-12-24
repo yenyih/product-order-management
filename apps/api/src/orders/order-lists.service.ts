@@ -7,11 +7,14 @@ import { ApiError } from '../http/api-error.js';
 import { encodeCursor, type Page, pageOf, type TimeCursor } from '../http/paging.js';
 import { attentionOf } from './attention.js';
 import {
+  hasRefund,
+  isSpareEsim,
   itemActions,
   ORDER_STATE,
   type OrderAction,
   orderActions,
   permissionOf,
+  refundLineOf,
   unitActions,
 } from './order-rules.js';
 import { type AttentionReason, reasonsOf } from './order-status.js';
@@ -83,18 +86,14 @@ const detailSelect = (withCosts: boolean) =>
             purchases: {
               orderBy: { attemptNo: 'desc' },
               select: {
-                id: true,
-                attemptNo: true,
-                status: true,
-                channelOrderNo: true,
+                ...ORDER_STATE.items.select.units.select.purchases.select,
                 providerOrderNo: true,
                 failureCode: true,
                 sendCount: true,
                 submittedAt: true,
                 lastSentAt: true,
                 resolvedAt: true,
-                boughtLateAt: true,
-                costUsd: withCosts,
+                costUsd: true,
               },
             },
             deliveries: {
@@ -166,6 +165,7 @@ export class OrderLists {
   /** `role` decides about costs, and which actions are named. */
   async detail(orderId: string, role: Role) {
     const withCosts = can(role, 'profit.view');
+    const mayRecordCredit = can(role, 'refunds.record_credit');
     const order = await this.db.order.findUnique({
       where: { id: orderId },
       select: detailSelect(withCosts),
@@ -191,7 +191,8 @@ export class OrderLists {
       paidAt: order.paidAt,
       cancelledAt: order.cancelledAt,
       channelConfirmedAt: order.channelConfirmedAt,
-      hasRefund: order.refunds.length > 0,
+      hasRefund: hasRefund(order),
+      refunds: order.refunds.map(({ id, status }) => ({ id, status })),
       attention: attentionOf(order, order.attention).map((each) => ({
         ...each,
         actions: allowed(each.actions),
@@ -218,11 +219,19 @@ export class OrderLists {
           status: unit.status,
           isOnHold: unit.deliveryHold,
           deliveredAt: unit.deliveredAt,
-          actions: allowed(unitActions(unit)),
-          purchases: unit.purchases.map(({ costUsd, ...purchase }) => ({
-            ...purchase,
-            ...(withCosts && { costUsd: toText(costUsd) }),
-          })),
+          actions: allowed(unitActions(order, unit)),
+          refundId: refundLineOf(order, unit)?.refundId ?? null,
+          purchases: unit.purchases.map(({ costUsd, providerCreditUsd, ...purchase }) => {
+            const isSpare = mayRecordCredit && isSpareEsim(order, unit, purchase);
+            return {
+              ...purchase,
+              canRecordCredit: isSpare,
+              ...((withCosts || isSpare) && {
+                costUsd: toText(costUsd),
+                providerCreditUsd: providerCreditUsd && toText(providerCreditUsd),
+              }),
+            };
+          }),
           deliveries: unit.deliveries,
         })),
       })),

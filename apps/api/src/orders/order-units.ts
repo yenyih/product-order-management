@@ -11,12 +11,21 @@ type OrderName = { channel: Channel; externalOrderId: string };
 export const orderNoPrefix = ({ channel, externalOrderId }: OrderName) =>
   `${CHANNEL_PREFIX[channel]}-${externalOrderId}-`;
 
-/** Adds the units that items with a known product don't have yet. */
-export async function insertUnits(tx: Tx, orderId: string): Promise<void> {
+/**
+ * Adds the units that items with a known product don't have yet. An item in `unknownItemIds` gets
+ * its units too: nothing can be bought for them, but a refund can name them.
+ */
+export async function insertUnits(
+  tx: Tx,
+  orderId: string,
+  unknownItemIds: string[] = [],
+): Promise<void> {
   await tx.$executeRaw`
     INSERT INTO "EsimUnit" ("orderItemId", "unitIndex")
     SELECT i.id, n FROM "OrderItem" i CROSS JOIN generate_series(1, i.quantity) n
-    WHERE i."orderId" = ${orderId}::uuid AND i."productId" IS NOT NULL ON CONFLICT DO NOTHING`;
+    WHERE i."orderId" = ${orderId}::uuid
+      AND (i."productId" IS NOT NULL OR i.id = ANY(${unknownItemIds}::uuid[]))
+    ON CONFLICT DO NOTHING`;
 }
 
 /**

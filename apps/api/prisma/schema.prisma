@@ -455,10 +455,15 @@ model EsimPurchase {
   /// so what the provider said before this can't bring the purchase back.
   failureReportedAt    DateTime?      @db.Timestamptz(3)
   resolvedAt           DateTime?      @db.Timestamptz(3)
+  /// What the provider credited us for a spare eSIM: a second one for its unit, or one that no
+  /// refund line takes care of. The credit for a refunded unit is on its refund line.
+  providerCreditUsd    Decimal?       @db.Decimal(12, 2)
+  creditRecordedById   String?        @db.Uuid
   createdAt            DateTime       @default(now()) @db.Timestamptz(3)
   updatedAt            DateTime       @default(now()) @updatedAt @db.Timestamptz(3)
 
-  unit EsimUnit @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  unit             EsimUnit @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  creditRecordedBy User?    @relation(fields: [creditRecordedById], references: [id], onDelete: Restrict)
 
   @@unique([unitId, attemptNo])
 }
@@ -506,34 +511,46 @@ enum FinanceState {
   FINAL
 }
 
+/// Partial index: (requestedAt, id) while it is neither closed, rejected nor withdrawn.
 model Refund {
-  id               String       @id @default(dbgenerated("uuid_v7()")) @db.Uuid
-  orderId          String       @db.Uuid
-  channel          Channel
-  /// Marketplace refunds are recognised by `externalRefundId`, website ones by `requestKey`.
-  externalRefundId String?
-  requestKey       String?      @unique
-  status           RefundStatus @default(REQUESTED)
-  reason           String
-  requestedAt      DateTime     @default(now()) @db.Timestamptz(3)
+  id                String       @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  orderId           String       @db.Uuid
+  channel           Channel
+  /// Marketplace refunds are recognised by `externalRefundId`, website ones by `requestKey`. One
+  /// that we opened because a paid order was cancelled has neither, until the marketplace names its own.
+  externalRefundId  String?
+  requestKey        String?      @unique
+  status            RefundStatus @default(REQUESTED)
+  reason            String
+  requestedAt       DateTime     @default(now()) @db.Timestamptz(3)
+  /// When we last read it from the marketplace. What was read before that comes too late to count.
+  reportedAt        DateTime?    @db.Timestamptz(3)
   /// Null when the marketplace decided.
-  decidedById      String?      @db.Uuid
-  decidedAt        DateTime?    @db.Timestamptz(3)
-  createdAt        DateTime     @default(now()) @db.Timestamptz(3)
-  updatedAt        DateTime     @default(now()) @updatedAt @db.Timestamptz(3)
+  decidedById       String?      @db.Uuid
+  decidedAt         DateTime?    @db.Timestamptz(3)
+  /// Why staff rejected it.
+  rejectionReason   String?
+  buyerRefundedAt   DateTime?    @db.Timestamptz(3)
+  /// Both are for a payment that staff made. A marketplace pays the buyer itself.
+  buyerRefundedById String?      @db.Uuid
+  paymentReference  String?
+  createdAt         DateTime     @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime     @default(now()) @updatedAt @db.Timestamptz(3)
 
-  order     Order        @relation(fields: [orderId, channel], references: [id, channel], onDelete: Restrict, onUpdate: Restrict)
-  decidedBy User?        @relation(fields: [decidedById], references: [id], onDelete: Restrict)
-  lines     RefundLine[]
+  order           Order        @relation(fields: [orderId, channel], references: [id, channel], onDelete: Restrict, onUpdate: Restrict)
+  decidedBy       User?        @relation("decided", fields: [decidedById], references: [id], onDelete: Restrict)
+  buyerRefundedBy User?        @relation("paid", fields: [buyerRefundedById], references: [id], onDelete: Restrict)
+  lines           RefundLine[]
 
   @@unique([channel, externalRefundId])
   @@unique([id, orderId]) // FK target
   @@index([orderId])
   @@index([status, requestedAt, id])
+  @@index([requestedAt, id])
 }
 
 /// Partial indexes: unique (unitId) while active, so a unit is refunded once; (id) while
-/// creditStatus is PENDING.
+/// creditStatus is PENDING; (refundId) while usageDueAt is set.
 model RefundLine {
   id                 String         @id @default(dbgenerated("uuid_v7()")) @db.Uuid
   refundId           String         @db.Uuid
@@ -545,7 +562,21 @@ model RefundLine {
   unitId             String?        @db.Uuid
   /// False once rejected or withdrawn, which allows a later request for the same unit.
   active             Boolean        @default(true)
+  /// The units that this line has put on hold, and may release: its own, or while that isn't known,
+  /// all undelivered ones of the item. A unit that was on hold already isn't among them. NOT NULL is
+  /// added in the migration.
+  heldUnitIds        String[]       @default([]) @db.Uuid
+  /// When the unit was refunded or cancelled because of this line.
+  appliedAt          DateTime?      @db.Timestamptz(3)
   usageAtRequest     UsageAtRequest @default(UNKNOWN)
+  /// The last time the provider was asked, also if it gave no answer.
+  usageCheckedAt     DateTime?      @db.Timestamptz(3)
+  /// Set while a job still has to ask.
+  usageDueAt         DateTime?      @db.Timestamptz(3)
+  /// The provider's words of that check. Not every card reports data, and day passes have no total.
+  profileState       String?
+  usedMb             String?
+  totalMb            String?
   // Two amounts, because what the buyer gets back and what the provider credits us differ.
   buyerRefundMyr     Decimal?       @db.Decimal(12, 2)
   /// Null until recorded. A recorded 0 means the provider credited nothing.
@@ -730,8 +761,10 @@ model User {
   sessions        Session[]
   channelPrices   ChannelPrice[]
   pricingSettings PricingSetting[]
-  decidedRefunds  Refund[]
+  decidedRefunds  Refund[]         @relation("decided")
+  paidRefunds     Refund[]         @relation("paid")
   recordedCredits RefundLine[]
+  spareCredits    EsimPurchase[]
   auditLogs       AuditLog[]
   acknowledged    AttentionFact[]
 }

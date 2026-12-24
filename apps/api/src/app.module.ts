@@ -11,6 +11,8 @@ import { LoggingModule } from './logging/logging.module.js';
 import { AdminOrdersModule } from './orders/admin-orders.controller.js';
 import { WebsiteOrdersModule } from './orders/website-orders.controller.js';
 import { OutboxModule } from './outbox/outbox.module.js';
+import { AdminRefundsModule } from './refunds/admin-refunds.controller.js';
+import { WebsiteRefundsModule } from './refunds/website-refunds.controller.js';
 import { ValkeyModule } from './valkey/valkey.module.js';
 import { MarketplaceWebhookModule } from './webhooks/marketplace-webhook.controller.js';
 import { ProviderWebhookModule } from './webhooks/provider-webhook.controller.js';
@@ -22,12 +24,14 @@ import { ProviderWebhookModule } from './webhooks/provider-webhook.controller.js
     ValkeyModule,
     OutboxModule,
     WebsiteOrdersModule,
+    WebsiteRefundsModule,
     ProviderWebhookModule,
     MarketplaceWebhookModule,
     OrderPageModule,
     AuthModule,
     AuditListModule,
     AdminOrdersModule,
+    AdminRefundsModule,
     AdminFetchesModule,
   ],
   controllers: [HealthController],

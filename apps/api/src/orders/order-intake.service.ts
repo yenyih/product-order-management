@@ -10,6 +10,7 @@ import { hasDelay } from '../fulfilment/purchase-attention.js';
 import type { Order, UnitStatus } from '../generated/prisma/client.js';
 import type { OutboxEventInput } from '../outbox/events.js';
 import { OutboxService } from '../outbox/outbox.service.js';
+import { RefundService } from '../refunds/refund.service.js';
 import {
   type AttentionReason,
   type NewReason,
@@ -64,6 +65,7 @@ export class OrderIntakeService {
     private readonly db: PrismaService,
     private readonly outbox: OutboxService,
     private readonly clock: Clock,
+    private readonly refunds: RefundService,
   ) {}
 
   /**
@@ -96,7 +98,9 @@ export class OrderIntakeService {
       const reasons: NewReason[] = [];
       const settled: AttentionReason[] = [];
       if (cancelled) {
-        if (cancelled.wasSent) reasons.push('CANCELLED_AFTER_PURCHASE');
+        if (await this.refunds.openForCancellation(tx, orderId, cancelled.sentUnitIds)) {
+          reasons.push('CANCELLED_AFTER_PURCHASE');
+        }
         if (!cancelled.hasUnknownSku) settled.push('UNKNOWN_SKU');
         if ((await readyUnits(tx, orderId)).length === 0) {
           settled.push('NO_BUYER_EMAIL', 'DELIVERY_FAILED');
@@ -156,8 +160,10 @@ export class OrderIntakeService {
       } else if (order.paymentState === 'CANCELLED' && !stored.cancelledAt) {
         moved = true;
         await tx.order.update({ where: { id: orderId }, data: { cancelledAt: new Date() } });
-        const { wasSent } = await cancelUnits(tx, orderId);
-        if (wasSent) reasons.push('CANCELLED_AFTER_PURCHASE');
+        const { sentUnitIds } = await cancelUnits(tx, orderId);
+        if (await this.refunds.openForCancellation(tx, orderId, sentUnitIds)) {
+          reasons.push('CANCELLED_AFTER_PURCHASE');
+        }
         // Every unit is cancelled or on hold now, so none is left to deliver.
         settled.push('NO_BUYER_EMAIL', 'DELIVERY_FAILED');
         const now = await this.clock.now(tx);
@@ -298,6 +304,7 @@ async function insertItems(
 /** Nothing more happens to these units. */
 const FINISHED: UnitStatus[] = ['DELIVERED', 'CANCELLED', 'REFUNDED'];
 
+/** From now on they wait for staff, also if a refund had put them on hold and releases them. */
 async function holdUnits(tx: Tx, orderId: string): Promise<void> {
   const units = await lockOrderUnits(tx, orderId);
   const open = units.filter((unit) => !FINISHED.includes(unit.status));
@@ -305,19 +312,24 @@ async function holdUnits(tx: Tx, orderId: string): Promise<void> {
     where: { id: { in: open.map((unit) => unit.id) } },
     data: { deliveryHold: true },
   });
+  await tx.refundLine.updateMany({
+    where: { refund: { orderId }, active: true },
+    data: { heldUnitIds: [] },
+  });
 }
 
 /**
  * Cancels what the provider hasn't been asked for, and holds back the rest, delivered or not, so
  * that the order page stops showing it.
  * A worker claims a unit before it sends the purchase, so only a unit still PENDING is safe to
- * cancel. With `itemIds`, only the units of those items.
+ * cancel. With `itemIds`, only the units of those items. `sentUnitIds` are those that the provider
+ * was asked for.
  */
 async function cancelUnits(
   tx: Tx,
   orderId: string,
   itemIds?: Set<string>,
-): Promise<{ wasSent: boolean }> {
+): Promise<{ sentUnitIds: string[] }> {
   const all = await lockOrderUnits(tx, orderId);
   const units = itemIds ? all.filter((unit) => itemIds.has(unit.orderItemId)) : all;
   const unitIds = new Set(units.map((unit) => unit.id));
@@ -346,7 +358,8 @@ async function cancelUnits(
     where: { unitId: { in: cancelIds }, status: 'CREATED' },
     data: { status: 'CANCELLED', resolvedAt: new Date() },
   });
-  return { wasSent: sent.length > 0 || hold.length > 0 };
+  const sentUnitIds = new Set([...sent.map(({ unitId }) => unitId), ...hold.map(({ id }) => id)]);
+  return { sentUnitIds: [...sentUnitIds] };
 }
 
 /**
@@ -357,7 +370,7 @@ async function cancelLines(
   tx: Tx,
   orderId: string,
   externalLineIds: string[],
-): Promise<{ wasSent: boolean; hasUnknownSku: boolean } | null> {
+): Promise<{ sentUnitIds: string[]; hasUnknownSku: boolean } | null> {
   if (externalLineIds.length === 0) return null;
   const items = await tx.orderItem.findMany({
     where: { orderId, externalLineId: { in: externalLineIds }, cancelledAt: null },
@@ -365,7 +378,7 @@ async function cancelLines(
   });
   if (items.length === 0) return null;
   const ids = items.map(({ id }) => id);
-  const { wasSent } = await cancelUnits(tx, orderId, new Set(ids));
+  const { sentUnitIds } = await cancelUnits(tx, orderId, new Set(ids));
   await tx.orderItem.updateMany({ where: { id: { in: ids } }, data: { cancelledAt: new Date() } });
   const [{ hasUnknownSku }] = await tx.$queryRaw<[{ hasUnknownSku: boolean }]>`
     UPDATE "Order" o SET "grossMyr" = left_over.gross, "updatedAt" = now()
@@ -376,7 +389,7 @@ async function cancelLines(
     ) left_over
     WHERE o.id = ${orderId}::uuid
     RETURNING left_over."hasUnknownSku"`;
-  return { wasSent, hasUnknownSku };
+  return { sentUnitIds, hasUnknownSku };
 }
 
 interface StoredItem {

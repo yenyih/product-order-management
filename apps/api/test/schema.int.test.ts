@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { PrismaService } from '../src/db/prisma.service.js';
+import { createUser } from './helpers/staff.js';
 import { startTestApp, type TestApp } from './helpers/containers.js';
 import { createListing, createOrder, createProduct, createPurchase } from './helpers/factories.js';
 
@@ -194,6 +195,45 @@ describe('rows that belong together', () => {
       await expect(insert({ unitId: null }, { buyer: '17.28' })).resolves.toBe(1);
       await expect(insert({ unitId: order.units[0]!.id }, recorded)).resolves.toBe(1);
     });
+  });
+
+  it('keeps what a refund says together', async () => {
+    const { id: orderId, channel, item, units } = await createOrder(db);
+    const user = await createUser(db);
+    const { id } = await db.refund.create({ data: { orderId, channel, reason: 'test' } });
+    const at = new Date();
+    const paid = { status: 'BUYER_REFUNDED' as const, buyerRefundedAt: at, buyerRefundedById: user.id };
+    const change = (data: object) => db.refund.update({ where: { id }, data });
+    await expect(change({ requestKey: 'k' })).rejects.toThrow('"Refund_key_check"');
+    await expect(change({ status: 'CLOSED' })).rejects.toThrow('"Refund_buyerRefundedAt_check"');
+    await expect(change({ buyerRefundedAt: at })).rejects.toThrow('"Refund_buyerRefundedAt_check"');
+    await expect(change(paid)).rejects.toThrow('"Refund_payment_check"');
+    for (const paymentReference of ['', 'x'.repeat(101)]) {
+      // eslint-disable-next-line no-await-in-loop
+      await expect(change({ ...paid, paymentReference })).rejects.toThrow('"Refund_payment_check"');
+    }
+    await change({ ...paid, paymentReference: 'BANK-1' });
+
+    const line = { refundId: id, orderId, orderItemId: item.id, creditStatus: 'PENDING' as const };
+    const add = (data: object) => db.refundLine.create({ data: { ...line, ...data } });
+    const unitId = units[0]!.id;
+    await expect(add({ appliedAt: at })).rejects.toThrow('"RefundLine_applied_check"');
+    await expect(add({ appliedAt: at, unitId, active: false })).rejects.toThrow('"RefundLine_applied_check"');
+    await expect(
+      add({ unitId, active: false, creditStatus: 'RECORDED', providerCreditUsd: '1' }),
+    ).rejects.toThrow('"RefundLine_recorded_active_check"');
+  });
+
+  it('credits a spare eSIM with no more than it cost, and says who recorded it', async () => {
+    const { units } = await createOrder(db);
+    const user = await createUser(db);
+    const { id } = await createPurchase(db, units[0]!.id, { status: 'SURPLUS' });
+    const credit = (providerCreditUsd: string, creditRecordedById: string | null = user.id) =>
+      db.esimPurchase.update({ where: { id }, data: { providerCreditUsd, creditRecordedById } });
+    await expect(credit('2.89')).rejects.toThrow('"EsimPurchase_providerCreditUsd_check"');
+    await expect(credit('-0.01')).rejects.toThrow('"EsimPurchase_providerCreditUsd_check"');
+    await expect(credit('1', null)).rejects.toThrow('"EsimPurchase_creditRecordedById_check"');
+    await credit('2.88');
   });
 
   describe('an order item', () => {
@@ -455,7 +495,9 @@ describe('indexes', () => {
         "Order_status_orderedAt_id_idx (status, "orderedAt", id) (status <> 'DELIVERED'::"OrderStatus")",
         "OutboxEvent_createdAt_unpublished_idx ("createdAt") ("publishedAt" IS NULL)",
         "RefundLine_id_credit_pending_idx (id) ("creditStatus" = 'PENDING'::"CreditStatus")",
+        "RefundLine_refundId_usage_due_idx ("refundId") ("usageDueAt" IS NOT NULL)",
         "RefundLine_unitId_active_key ("unitId") active",
+        "Refund_requestedAt_id_open_idx ("requestedAt", id) (status = ANY (ARRAY['REQUESTED'::"RefundStatus", 'APPROVED'::"RefundStatus", 'BUYER_REFUNDED'::"RefundStatus"]))",
       ]
     `);
   });
@@ -477,9 +519,11 @@ describe('indexes', () => {
       'AttentionFact.acknowledgedById',
       'ChannelPrice.productId',
       'ChannelPrice.setById',
+      'EsimPurchase.creditRecordedById',
       'Listing.destinationId',
       'OrderItemFinance.destinationId',
       'PricingSetting.createdById',
+      'Refund.buyerRefundedById',
       'Refund.decidedById',
       'RefundLine.creditRecordedById',
       'RefundLine.unitId',

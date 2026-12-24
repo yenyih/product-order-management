@@ -20,7 +20,7 @@ import { websiteConfig } from '../config.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { OrderStatus, UnitStatus } from '../generated/prisma/client.js';
 import { ApiError, parseInput } from '../http/api-error.js';
-import { text, time } from '../http/input.js';
+import { amount, text, time } from '../http/input.js';
 import { type NormalisedOrder, OrderConflictError, OrderIntakeService } from './order-intake.service.js';
 import { OrdersModule } from './orders.module.js';
 
@@ -42,7 +42,8 @@ export class WebsiteKeyGuard implements CanActivate {
   }
 }
 
-const ORDER_ID = /^[\w-]{1,60}$/;
+/** The website's own. */
+export const ORDER_ID = /^[\w-]{1,60}$/;
 /** What the database can hold. */
 const MAX_TOTAL_MYR = money('9999999999.99');
 
@@ -59,13 +60,7 @@ const orderSchema = (maxUnits: number) =>
           lineId: text(60),
           sku: text(100),
           quantity: z.int().positive(),
-          unitPriceMyr: z
-            .string()
-            .regex(/^\d{1,10}(\.\d{1,2})?$/, {
-              error: 'Use text with at most 2 decimals, such as "17.28"',
-              // The total below is taken only of prices that can be read.
-              abort: true,
-            }),
+          unitPriceMyr: amount,
         }),
       )
       .min(1)
@@ -106,10 +101,13 @@ const normalise = (order: OrderRequest): NormalisedOrder => ({
   })),
 });
 
+export const websiteOrderNotFound = () =>
+  new ApiError(HttpStatus.NOT_FOUND, { code: 'ORDER_NOT_FOUND', message: 'No such order' });
+
 interface OrderView {
   orderId: string;
   status: OrderStatus;
-  items: { lineId: string; quantity: number; units: { status: UnitStatus }[] }[];
+  items: { lineId: string; quantity: number; units: { id: string; status: UnitStatus }[] }[];
 }
 
 /** For our own website. `:id` and `orderId` are the website's order ID; `id` is ours. */
@@ -155,18 +153,13 @@ export class WebsiteOrdersController {
               select: {
                 externalLineId: true,
                 quantity: true,
-                units: { orderBy: { unitIndex: 'asc' }, select: { status: true } },
+                units: { orderBy: { unitIndex: 'asc' }, select: { id: true, status: true } },
               },
             },
           },
         })
       : null;
-    if (!order) {
-      throw new ApiError(HttpStatus.NOT_FOUND, {
-        code: 'ORDER_NOT_FOUND',
-        message: 'No such order',
-      });
-    }
+    if (!order) throw websiteOrderNotFound();
     return {
       orderId,
       status: order.status,

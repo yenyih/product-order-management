@@ -61,6 +61,7 @@ const acknowledgeInput = z.strictObject({
 const RETRY_REFUSALS: Record<RetryRefusal, string> = {
   UNIT_NOT_FOUND: 'No such unit',
   UNIT_ON_HOLD: 'This unit is on hold because of a cancellation or a refund. Settle that first',
+  UNIT_HAS_REFUND: 'This unit is being refunded, or has been',
   UNIT_NOT_FAILED: 'This unit has not failed, or someone has just started another attempt',
   PURCHASE_NOT_FAILED: 'The latest purchase of this unit has not failed',
   ALREADY_BOUGHT:

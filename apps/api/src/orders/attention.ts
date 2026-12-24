@@ -23,7 +23,7 @@ const ATTENTION: Record<AttentionReason, { explanation: string; settledBy: Order
   CANCELLED_AFTER_PURCHASE: {
     explanation:
       'The order or an item was cancelled after we had asked the provider for its eSIMs. They are on hold, ' +
-      'and it is settled as a refund.',
+      'and a refund was opened for them. Settle that refund.',
     settledBy: [],
   },
   PAID_AFTER_CANCEL: {
@@ -45,14 +45,14 @@ const ATTENTION: Record<AttentionReason, { explanation: string; settledBy: Order
   },
   SURPLUS_ESIM: {
     explanation:
-      'The provider sold us two eSIMs for one unit. Claim a credit for the spare one, then acknowledge this.',
-    settledBy: ['acknowledge'],
+      'The provider sold us two eSIMs for one unit. Claim a credit for the spare one, and record it.',
+    settledBy: ['record-credit', 'acknowledge'],
   },
   BOUGHT_FOR_ENDED_UNIT: {
     explanation:
       'The provider sold us an eSIM for a unit that was already cancelled or refunded. It is not delivered. ' +
-      'Claim a credit for it, then acknowledge this.',
-    settledBy: ['acknowledge'],
+      'Claim a credit for it, and record it.',
+    settledBy: ['record-credit', 'acknowledge'],
   },
   ESIM_CONFLICT: {
     explanation:
@@ -89,6 +89,18 @@ const ATTENTION: Record<AttentionReason, { explanation: string; settledBy: Order
       'The message with the link to the order page could not be sent. Send it again, correct the email ' +
       'address, or send the link yourself and mark it as sent.',
     settledBy: ['resend-delivery', 'buyer-email', 'page-link', 'mark-sent'],
+  },
+  REFUND_NEEDS_UNIT: {
+    explanation:
+      'The marketplace refunds some of the eSIMs of an item, but does not say which. Those not delivered ' +
+      'yet wait. Open the refund and confirm its units.',
+    settledBy: [],
+  },
+  REFUND_CONFLICT: {
+    explanation:
+      'The marketplace reports a refund that does not fit the order, or that contradicts what it said ' +
+      'before. We kept what we had. Compare the refund with the marketplace, then acknowledge this.',
+    settledBy: ['acknowledge'],
   },
 };
 

@@ -39,7 +39,11 @@ export type AttentionReason =
    * The email or chat message with the order page link can't be sent. Nothing is tried until the
    * address changes.
    */
-  | 'DELIVERY_FAILED';
+  | 'DELIVERY_FAILED'
+  /** The marketplace refunds some units of an item, and doesn't say which. */
+  | 'REFUND_NEEDS_UNIT'
+  /** The marketplace contradicts a refund that is decided, or reports one that doesn't fit. */
+  | 'REFUND_CONFLICT';
 
 /** The codes in `Order.attentionReason`. */
 export const reasonsOf = (reasons: string | null): AttentionReason[] =>
@@ -85,7 +89,11 @@ export function deriveOrderStatus(
  */
 export type AcknowledgeableReason = Exclude<
   AttentionReason,
-  'CANCELLED_AFTER_PURCHASE' | 'PURCHASE_DELAYED' | 'NO_BUYER_EMAIL' | 'DELIVERY_FAILED'
+  | 'CANCELLED_AFTER_PURCHASE'
+  | 'PURCHASE_DELAYED'
+  | 'NO_BUYER_EMAIL'
+  | 'DELIVERY_FAILED'
+  | 'REFUND_NEEDS_UNIT'
 >;
 export interface RaisedReason {
   code: AcknowledgeableReason;

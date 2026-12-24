@@ -858,20 +858,6 @@ describe.each(KITS)('$channel', (kit) => {
     });
   });
 
-  it('stores and queues refunds, which nothing handles yet', async () => {
-    const orderId = await create();
-    const refundId = await mocks.marketplace(name, 'refund', { orderId });
-    await pushed(2);
-    await runJobs();
-    expect(await fetches('REFUND')).toEqual([`${channel}:REFUND:${refundId}`]);
-    expect(logged('log')).toContain(
-      `Refunds are not handled yet: ${channel}:REFUND:${refundId}`,
-    );
-    expect(await db.refund.count()).toBe(0);
-    // Left for the refund task to find.
-    expect(await fetchRow(refundId, 'REFUND')).toMatchObject({ status: 'PENDING', attempts: 0 });
-  });
-
   describe('telling the marketplace', () => {
     /** An order whose only eSIM was delivered at the real time, however far `shift` is. */
     const delivered = async () => {

@@ -1,12 +1,13 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { AuditService } from '../audit/audit.service.js';
 import { Clock } from '../clock.js';
-import { lockOrders, lockUnitPurchases, lockUnits } from '../db/bulk.js';
+import { lockOrderPurchases, lockOrders, lockOrderUnits, lockUnitPurchases } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
 import type { EsimPurchase, UnitStatus } from '../generated/prisma/client.js';
 import type { OutboxEventInput } from '../outbox/events.js';
 import { OutboxService } from '../outbox/outbox.service.js';
+import { RefundService } from '../refunds/refund.service.js';
 import { refreshOrder, soldForEndedUnits } from './purchase-attention.js';
 
 /** A purchase, and the provider's order for it. */
@@ -17,7 +18,7 @@ export interface Sale {
   known: Pick<EsimPurchase, 'providerOrderNo' | 'failureReportedAt'>;
 }
 
-/** One unit whose order, row and purchases are locked. */
+/** One unit whose order, row and purchases are locked, as are the order's other units. */
 export interface LockedUnit {
   tx: Tx;
   orderId: string;
@@ -46,14 +47,17 @@ export class LatePurchaseService {
     private readonly outbox: OutboxService,
     private readonly clock: Clock,
     private readonly audit: AuditService,
+    private readonly refunds: RefundService,
   ) {}
 
-  /** Runs `work` in a transaction that has locked the unit's order, the unit and its purchases. */
+  /** Runs `work` in a transaction that has locked the unit's order, with its units and purchases. */
   inLockedUnit<T>(unitId: string, work: (locked: LockedUnit) => Promise<T>): Promise<T> {
     return this.db.runInTransaction(async (tx) => {
       const orderId = (await orderOfUnit(tx, unitId))!;
       await lockOrders(tx, [orderId]);
-      await lockUnits(tx, [unitId]);
+      // All of the order's, as a refund may have to be settled with this, which looks at them all.
+      await lockOrderUnits(tx, orderId);
+      await lockOrderPurchases(tx, orderId);
       const attempts = await lockUnitPurchases(tx, unitId);
       return work({ tx, orderId, unitId, attempts, now: await this.clock.now(tx) });
     });
@@ -185,8 +189,9 @@ export class LatePurchaseService {
     const live = await tx.esimPurchase.count({
       where: { unitId, status: { in: ['CREATED', 'SUBMITTED', 'SUCCEEDED'] } },
     });
-    if (live === 0) await setUnitStatus(locked, 'FAILED');
-    await refreshOrder(tx, orderId, now, live === 0 ? ['PURCHASE_FAILED'] : []);
+    const hasFailed = live === 0 && (await setUnitStatus(locked, 'FAILED'));
+    await refreshOrder(tx, orderId, now, hasFailed ? ['PURCHASE_FAILED'] : []);
+    if (live === 0) await this.refunds.settleWithoutSale(tx, orderId, unitId);
     await this.markFinanceStale(locked);
   }
 
@@ -215,9 +220,11 @@ async function cancelUnsent({ tx, unitId, now }: LockedUnit, except?: string): P
   });
 }
 
-async function setUnitStatus({ tx, unitId }: LockedUnit, status: UnitStatus): Promise<void> {
-  await tx.esimUnit.updateMany({
+/** False if the unit has ended, and stays as it is. */
+async function setUnitStatus({ tx, unitId }: LockedUnit, status: UnitStatus): Promise<boolean> {
+  const { count } = await tx.esimUnit.updateMany({
     where: { id: unitId, status: { notIn: ENDED } },
     data: { status },
   });
+  return count === 1;
 }

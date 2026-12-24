@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { Order, Purchase, Unit } from './endpoints/orders.ts';
-import { purchaseNote } from './purchase-note.ts';
+import type { Attention, Order, Purchase, Unit } from './endpoints/orders.ts';
+import { attentionText, purchaseNote } from './purchase-note.ts';
 
 const attempt = (attemptNo: number, state: Partial<Purchase> = {}) =>
   ({
@@ -86,5 +86,35 @@ describe('what a purchase says about why it failed', () => {
 
   it('says nothing about an attempt without a failure', () => {
     expect(noteOf(attempt(1, { status: 'SUCCEEDED', failureCode: null }))).toBeUndefined();
+  });
+});
+
+describe('what "What to do" says about a failed purchase', () => {
+  const failed = { code: 'PURCHASE_FAILED', explanation: 'Try again, or acknowledge it.' };
+  const textWith = (...codes: string[]) => {
+    const order = { attention: [failed, ...codes.map((code) => ({ code }))] } as Order;
+    return attentionText(order, failed as Attention);
+  };
+
+  it('is to buy again, in the words of the API', () => {
+    expect(textWith()).toEqual({
+      title: 'Buy again: a purchase failed',
+      explanation: failed.explanation,
+      asksFirst: false,
+    });
+  });
+
+  it('is to ask the provider first while it contradicts itself', () => {
+    const { title, explanation, asksFirst } = textWith('ESIM_CONFLICT');
+    expect(asksFirst).toBe(true);
+    expect(title).toBe('Ask the provider first: a purchase failed');
+    expect(explanation).toMatch(/ask the provider/i);
+    expect(`${title} ${explanation}`).not.toMatch(/try again|^buy again/i);
+  });
+
+  it('leaves the rest as it is', () => {
+    const conflict = { code: 'ESIM_CONFLICT', explanation: 'Two eSIMs.' } as Attention;
+    const order = { attention: [conflict] } as Order;
+    expect(attentionText(order, conflict).explanation).toBe('Two eSIMs.');
   });
 });

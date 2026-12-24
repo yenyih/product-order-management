@@ -1,5 +1,5 @@
-import { purchaseFailure } from './codes.ts';
-import type { Order, Purchase, Unit } from './endpoints/orders.ts';
+import { attentionTitle, purchaseFailure } from './codes.ts';
+import type { Attention, Order, Purchase, Unit } from './endpoints/orders.ts';
 
 /**
  * What a purchase says about how it failed. The cause is always shown. The advice, to buy again or
@@ -23,7 +23,24 @@ export function purchaseNote(order: Order, unit: Unit, purchase: Purchase): stri
     : failure.cause;
 }
 
-function isSafeToAdvise({ attention }: Order, unit: Unit, purchase: Purchase): boolean {
+/** What "What to do" says about one thing that needs attention, at the top of the order's page. */
+export function attentionText(order: Order, { code, explanation }: Attention) {
+  // "Buy again" stays, as the API allows it, but the eSIM it has reported may be this one.
+  if (code === 'PURCHASE_FAILED' && hasConflict(order)) {
+    return {
+      title: 'Ask the provider first: a purchase failed',
+      explanation:
+        'A purchase failed, but the provider has also reported an eSIM that may be the one for it. ' +
+        'Ask the provider about that before anything more is bought.',
+      asksFirst: true,
+    };
+  }
+  return { title: attentionTitle(code), explanation, asksFirst: false };
+}
+
+const hasConflict = ({ attention }: Order) => attention.some(({ code }) => code === 'ESIM_CONFLICT');
+
+function isSafeToAdvise(order: Order, unit: Unit, purchase: Purchase): boolean {
   // The API gives the latest first. A cancelled attempt was never sent, and says nothing.
   const latest = unit.purchases.find(({ status }) => status !== 'CANCELLED');
   return (
@@ -31,7 +48,7 @@ function isSafeToAdvise({ attention }: Order, unit: Unit, purchase: Purchase): b
     unit.status === 'FAILED' &&
     unit.purchases.every(({ boughtLateAt }) => boughtLateAt === null) &&
     // The provider then reports an eSIM that may be this purchase's, though it stays failed.
-    !attention.some(({ code }) => code === 'ESIM_CONFLICT')
+    !hasConflict(order)
   );
 }
 

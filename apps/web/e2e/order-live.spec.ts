@@ -1,4 +1,4 @@
-import { expect, type Page, test } from '@playwright/test';
+import { expect, type Page, type Route, test } from '@playwright/test';
 import { admin, logIn, mock, placeOrder, providerReportsIssued } from './helpers.ts';
 
 // An order that changes by itself: what its purchases say, and when the page looks again.
@@ -145,6 +145,87 @@ test('the page looks again only while something is on its way', async ({ page })
     await looksIn20s();
     expect(await looksIn20s()).toBe(0);
   } finally {
+    await letItFinish(page, order.id);
+  }
+});
+
+test('a slow answer is waited for before the next look', async ({ page }) => {
+  await mock('_scenario', { target: 'create', behaviour: 'fail:2000', count: 1000 });
+  const order = await placeOrder({ status: 'PROCESSING' });
+  await page.clock.install();
+  await logIn(page, 'admin');
+  const path = `/admin/orders/${order.id}`;
+  try {
+    await page.goto(`/orders/${order.id}`);
+    await expect(page.getByTestId('order-status')).toHaveText('In progress');
+
+    // From here on, each look is answered only when the test says so.
+    const held: Route[] = [];
+    let looks = 0;
+    await page.route(
+      (url) => url.pathname === path,
+      (route) => void held.push(route),
+    );
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname === path) looks += 1;
+    });
+    const runFor = async (ms: number) => {
+      await page.clock.runFor(ms);
+      // Whatever that time started has been noted by the time the page answers this.
+      await page.evaluate(() => 0);
+    };
+    const nextLook = () =>
+      expect
+        .poll(async () => {
+          await runFor(1_000);
+          return held.length;
+        })
+        .toBeGreaterThan(0);
+    /** The oldest look gets its answer, with `buyerName` as the buyer. */
+    const answer = async (buyerName: string) => {
+      const route = held.shift()!;
+      const response = await route.fetch();
+      const body = (await response.json()) as object;
+      await route.fulfill({ response, json: { ...body, buyerName } });
+    };
+
+    // Much longer than the wait between two looks.
+    await nextLook();
+    await runFor(20_000);
+    expect(looks).toBe(1);
+    await answer('Slow Answer');
+    await expect(page.getByText('Slow Answer')).toBeVisible();
+
+    // A look that failed is followed by the next one too.
+    await nextLook();
+    await held.shift()!.abort();
+    await nextLook();
+    await runFor(20_000);
+    expect(looks).toBe(3);
+
+    // A tab that is hidden while a look is open asks no more, until it is shown again.
+    const show = (state: string) =>
+      page.evaluate((state) => {
+        Object.defineProperty(document, 'visibilityState', { value: state, configurable: true });
+        document.dispatchEvent(new Event('visibilitychange'));
+      }, state);
+    await show('hidden');
+    await answer('While Hidden');
+    await expect(page.getByText('While Hidden')).toBeVisible();
+    await runFor(20_000);
+    expect(looks).toBe(3);
+    await show('visible');
+    await nextLook();
+
+    // Nor does a page that was left while a look was open.
+    await page.getByRole('link', { name: 'All orders' }).click();
+    await expect(page.getByRole('heading', { name: 'Orders' })).toBeVisible();
+    const before = looks;
+    while (held.length > 0) await answer('Too Late'); // eslint-disable-line no-await-in-loop
+    await runFor(20_000);
+    expect(looks).toBe(before);
+  } finally {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
     await letItFinish(page, order.id);
   }
 });

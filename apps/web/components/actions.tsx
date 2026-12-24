@@ -155,6 +155,11 @@ export function ActionForm<T>({
     },
     [keepFocus],
   );
+  // Still here with what it sent on the page: whatever takes it away later is something else.
+  const [survived, setSurvived] = useState(0);
+  useEffect(() => {
+    hasSent.current = false;
+  }, [survived]);
   const { busy, error, run, forget } = useAction(async () => {
     hasSent.current = false;
     say('');
@@ -162,6 +167,7 @@ export function ActionForm<T>({
     hasSent.current = true;
     await reload();
     say(done);
+    setSurvived((times) => times + 1);
   });
   const [fields, setFields] = useState<string[]>([]);
   const claim = useCallback((name: string) => {

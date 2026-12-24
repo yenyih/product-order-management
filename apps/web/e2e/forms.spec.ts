@@ -1,5 +1,5 @@
 import { expect, type Page, test } from '@playwright/test';
-import { logIn, mock, placeOrder, requestRefund } from './helpers.ts';
+import { admin, logIn, mock, placeOrder, requestRefund } from './helpers.ts';
 
 // What every list, dialog and form has in common: filters, focus and what went wrong.
 
@@ -234,10 +234,10 @@ test('a failed purchase says why, and not that it cost anything', async ({ page 
 });
 
 /** Holds back the app's navigations until the returned function is called, as on a slow line. */
-async function holdNavigations(page: Page): Promise<() => Promise<void>> {
+async function holdNavigations(page: Page, path = '/orders'): Promise<() => Promise<void>> {
   let release = () => {};
   const released = new Promise<void>((resolve) => (release = resolve));
-  const isNavigation = ({ pathname }: URL) => pathname === '/orders';
+  const isNavigation = ({ pathname }: URL) => pathname === path;
   await page.route(isNavigation, async (route) => {
     if (route.request().headers()['rsc']) await released;
     // One that was overtaken by a later one is gone.
@@ -277,6 +277,24 @@ test('filters changed before the address has caught up are all kept', async ({ p
   await release();
   await expect.poll(() => inAddress(page)).toEqual({ channel: 'SHOPEE', status: 'PROCESSING' });
   expect(await chosen(page)).toEqual({ channel: 'SHOPEE', status: 'PROCESSING', from: '' });
+});
+
+test('a tab pressed before the address has caught up is kept', async ({ page }) => {
+  await logIn(page, 'admin');
+  await page.goto('/refunds');
+  const all = page.getByRole('navigation', { name: 'Which refunds' }).getByRole('link', {
+    name: 'All',
+  });
+  // Still a link, for the keyboard and for opening it elsewhere.
+  await expect(all).toHaveAttribute('href', '/refunds?view=all');
+  const status = page.getByLabel('Status');
+  const release = await holdNavigations(page, '/refunds');
+  await all.press('Enter');
+  await status.selectOption('CLOSED');
+  await release();
+  await expect.poll(() => inAddress(page)).toEqual({ view: 'all', status: 'CLOSED' });
+  await expect(status).toHaveValue('CLOSED');
+  await expect(all).toHaveAttribute('aria-current', 'page');
 });
 
 test('"back" wins over a change that has not arrived', async ({ page }) => {
@@ -356,4 +374,25 @@ test('a form that goes away after success leaves the focus at what was done', as
   await reference.press('Enter');
   await expect(statusMessage(page)).toContainText('Saved');
   await expect(statusMessage(page)).toBeFocused();
+});
+
+test('a form that stayed after success does not take the focus later', async ({ page }) => {
+  const order = await placeOrder();
+  const refundId = await requestRefund(order, order.unitIds);
+  await logIn(page, 'admin');
+  await page.goto(`/refunds/${refundId}`);
+  const check = page.getByRole('button', { name: 'Check the use now' });
+  await check.press('Enter');
+  await expect(statusMessage(page)).toContainText('The provider was asked.');
+  await expect(check).toBeEnabled();
+  await page.evaluate(() => (document.activeElement as HTMLElement).blur());
+
+  // A colleague rejects it, and the page reads that when someone comes back to the tab.
+  await admin(page, `/admin/refunds/${refundId}/reject`, { reason: 'Decided by a colleague' });
+  await expect(async () => {
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(check).toHaveCount(0, { timeout: 1_000 });
+  }).toPass();
+  await expect(page.getByTestId('refund-status')).toHaveText('Rejected');
+  expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
 });

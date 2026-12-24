@@ -2,9 +2,9 @@
 
 import Link from 'next/link';
 import { Time } from '@/components/values';
-import { attentionTitle } from '@/lib/codes';
 import type { Attention, Order, OrderAction } from '@/lib/endpoints/orders';
 import { useCan } from '@/lib/permissions';
+import { attentionText } from '@/lib/purchase-note';
 import { AcknowledgeButton, ActionButtons, ORDER_ACTIONS } from './order-actions';
 
 /** Actions on one item or eSIM. Their buttons are there, not here. */
@@ -32,16 +32,17 @@ export function AttentionPanel({ order }: { order: Order }) {
 }
 
 function AttentionItem({ order, attention }: { order: Order; attention: Attention }) {
-  const { code, explanation, facts, actions } = attention;
+  const { code, facts, actions } = attention;
+  const { title, explanation, asksFirst } = attentionText(order, attention);
   const canManage = useCan('orders.manage');
-  const below = actions.flatMap((action) => BELOW[action] ?? []);
+  const below = asksFirst ? [] : actions.flatMap((action) => BELOW[action] ?? []);
   // The one that is about this is among them, if it was not settled meanwhile.
   const openRefunds = SETTLED_BY_REFUND.has(code)
     ? order.refunds.filter(({ status }) => status !== 'REJECTED' && status !== 'WITHDRAWN')
     : [];
   return (
     <div className="space-y-2 px-4 py-3">
-      <h3 className="font-semibold">{attentionTitle(code)}</h3>
+      <h3 className="font-semibold">{title}</h3>
       <p>{explanation}</p>
       {facts.length > 0 && (
         <p className="text-xs text-muted">

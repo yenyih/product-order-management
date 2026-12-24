@@ -50,7 +50,7 @@ const COLUMNS: Column<RefundRow>[] = [
 
 /** Starts with what the person can do something about. */
 export function RefundList() {
-  const { get, set, hrefWith } = useFilters();
+  const { get, set, hrefWith, go } = useFilters();
   const showsAll = get('view') === 'all';
   const orderNumber = get('orderNumber') ?? '';
   const refunds = useApi<Page<RefundRow>>(
@@ -71,10 +71,14 @@ export function RefundList() {
           aria-label="Which refunds"
           className="flex rounded-md border border-slate-300 bg-white p-0.5"
         >
-          <Tab href={hrefWith({ view: undefined, cursor: undefined })} isHere={!showsAll}>
+          <Tab
+            href={hrefWith({ view: undefined, cursor: undefined })}
+            isHere={!showsAll}
+            onGo={go}
+          >
             Needs me
           </Tab>
-          <Tab href={allHref} isHere={showsAll}>
+          <Tab href={allHref} isHere={showsAll} onGo={go}>
             All
           </Tab>
         </nav>
@@ -124,10 +128,25 @@ export function RefundList() {
   );
 }
 
-function Tab({ href, isHere, children }: { href: string; isHere: boolean; children: string }) {
+/** A link, which goes through `useFilters` when it is followed in this tab. */
+function Tab({
+  href,
+  isHere,
+  onGo,
+  children,
+}: {
+  href: string;
+  isHere: boolean;
+  onGo: (href: string) => void;
+  children: string;
+}) {
   return (
     <Link
       href={href}
+      onNavigate={(event) => {
+        event.preventDefault();
+        onGo(href);
+      }}
       aria-current={isHere ? 'page' : undefined}
       className={`rounded px-3 py-1 font-medium hover:no-underline ${
         isHere ? 'bg-accent text-white' : 'text-slate-700 hover:bg-slate-100'

@@ -1,0 +1,641 @@
+import { type Decimal, money, toText } from '@esim/domain';
+import { Injectable, Logger } from '@nestjs/common';
+import { z } from 'zod';
+import { isLikelyTime } from '../clock.js';
+import { lazadaConfig, marketplaceConfig } from '../config.js';
+import type { NormalisedOrder } from '../orders/order-intake.service.js';
+import type { PaymentState } from '../orders/order-status.js';
+import { digestOf } from '../webhooks/digest.js';
+import {
+  type ChannelAdapter,
+  MalformedPushError,
+  MarketplaceError,
+  NotFoundError,
+  type NormalisedRefund,
+  type PublishInput,
+  type SettlementInput,
+  WrongCurrencyError,
+} from './channel-adapter.js';
+import { type MarketplaceReply, plainCode, sendToMarketplace } from './marketplace-http.js';
+import {
+  MarketplaceTokens,
+  type NewTokens,
+  RefreshTokenRefusedError,
+  type TokenSource,
+} from './marketplace-tokens.js';
+import { isLazadaPush, signLazada } from './signing.js';
+import {
+  amount,
+  chunksOf,
+  idNumber,
+  idText,
+  inOrder,
+  plainId,
+  read,
+  realEmail,
+  shownName,
+} from './wire.js';
+
+// Facts below come from Lazada's own documentation, read in December 2026:
+// - guides: https://open.lazada.com/apps/doc/doc?docId=<id>
+// - calls: https://open.lazada.com/apps/doc/api?path=<path>
+// UNCONFIRMED marks what it leaves open.
+
+const CANCELLED = 'canceled';
+const UNPAID = 'unpaid';
+/**
+ * The other statuses that the error list of /orders/get names, with `shipping` from its `status`
+ * parameter. All come after the payment.
+ */
+const AFTER_PAYMENT = new Set([
+  'pending',
+  'topack',
+  'packed',
+  'repacked',
+  'ready_to_ship',
+  'toship',
+  'shipping',
+  'shipped',
+  'delivered',
+  'failed',
+  'failed_delivery',
+  'lost',
+  'lost_by_3pl',
+  'damaged_by_3pl',
+  'returned',
+  'shipped_back',
+  'shipped_back_success',
+  'shipped_back_failed',
+  'package_scrapped',
+]);
+
+/** The flow chart of docId=121371, and CANCEL_SUCCESS from /order/reverse/return/detail/list. */
+const REFUND_STATES: Record<string, NormalisedRefund['status']> = {
+  REQUEST_INITIATE: 'REQUESTED',
+  SELLER_AGREE_RETURN: 'REQUESTED',
+  SELLER_REJECT_RETURN: 'REQUESTED',
+  BUYER_RETURN_ITEM: 'REQUESTED',
+  SELLER_AGREE_REFUND: 'REQUESTED',
+  SELLER_REJECT_REFUND: 'REQUESTED',
+  REFUND_PENDING: 'REQUESTED',
+  REFUND_SUCCESS: 'REFUNDED',
+  CANCEL_SUCCESS: 'REFUNDED',
+  REFUND_REJECT: 'REJECTED',
+  RETURN_REJECT: 'REJECTED',
+  REQUEST_REJECT: 'REJECTED',
+  REQUEST_CANCEL: 'WITHDRAWN',
+};
+/** Lines can differ. The first of these that any line has counts for the whole. */
+const REFUND_ORDER = ['REQUESTED', 'REFUNDED', 'REJECTED', 'WITHDRAWN'] as const;
+
+/** docId=120196 and docId=120232. */
+const ORDER_PUSH = 0;
+const REVERSE_PUSH = 10;
+
+/** The most of /orders/get. */
+const ORDER_PAGE = 100;
+/** The default of /reverse/getreverseordersforseller, which names no maximum. */
+const REVERSE_PAGE = 10;
+/** The most of /finance/transaction/details/get. */
+const FINANCE_PAGE = 500;
+/** It allows less than 180 days at once. */
+const FINANCE_DAYS = 179;
+/** /product/price_quantity/update: "maximum ... 50, but 20 is recommended". */
+const PRICE_BATCH = 20;
+const DAY_MS = 24 * 60 * 60_000;
+const MALAYSIA_MS = 8 * 60 * 60_000;
+
+/**
+ * UNCONFIRMED: Lazada requires these of every product (docId=120949), and the values depend on the
+ * seller: the category for eSIMs, with its own attributes, and a brand. Replace them before the
+ * first real listing.
+ */
+const PRODUCT_DETAILS = { category: '0', brandId: '0' };
+const PARCEL = {
+  package_height: '1',
+  package_length: '1',
+  package_width: '1',
+  package_weight: '0.01',
+};
+/** eSIMs don't run out. */
+const STOCK = '9999';
+
+const toMalaysianTime = (date: Date) =>
+  `${new Date(date.getTime() + MALAYSIA_MS).toISOString().slice(0, 19)}+08:00`;
+const toMalaysianDay = (date: Date) => toMalaysianTime(date).slice(0, 10);
+
+/** Both "2018-02-09T22:44:30+08:00" and "2014-10-15 18:36:05 +0800" occur. */
+const lazadaTime = z
+  .string()
+  .regex(/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d ?[+-]\d\d:?\d\d$/)
+  .transform((text) => new Date(text.replace(/^(\S{10})[T ](\S{8}) ?(...):?(..)$/, '$1T$2$3:$4')))
+  .refine(isLikelyTime);
+/** "17 May 2016". The day is Malaysia's. */
+const lazadaDay = z
+  .string()
+  .transform((text) => new Date(`${text} 00:00:00 GMT+0800`))
+  .refine(isLikelyTime);
+/** Milliseconds. UNCONFIRMED: "local time", which is taken to mean only how it is shown. */
+const paymentTime = z
+  .union([z.string(), z.number()])
+  .nullish()
+  .transform((value) => {
+    const time = new Date(Number(value || NaN));
+    return isLikelyTime(time) ? time : null;
+  });
+/** Sent as 1, "1", true or "true". */
+const flag = z
+  .union([z.string(), z.number(), z.boolean()])
+  .nullish()
+  .transform((value) => ['1', 'true'].includes(String(value).toLowerCase()));
+
+const pushSchema = z.object({ message_type: z.int(), seller_id: idText.optional(), data: z.unknown() });
+const orderPushSchema = z.object({ trade_order_id: plainId });
+const reversePushSchema = z.object({ reverse_order_id: plainId });
+
+const orderSchema = z.object({
+  data: z.object({
+    created_at: lazadaTime,
+    customer_first_name: z.string().nullish(),
+    customer_last_name: z.string().nullish(),
+    payment_method: z.string().nullish(),
+  }),
+});
+const itemSchema = z.object({
+  order_item_id: plainId,
+  sku: z.string(),
+  name: z.string(),
+  variation: z.string().nullish(),
+  status: z.string(),
+  currency: z.string(),
+  item_price: amount,
+  voucher_seller: amount.nullish(),
+  voucher_seller_lpi: amount.nullish(),
+  stage_pay_status: z.string().nullish(),
+  need_cancel_confirm: flag,
+  is_cancel_pending: flag,
+  is_digital: flag,
+  digital_delivery_info: z.string().nullish(),
+  payment_time: paymentTime,
+});
+type Item = z.infer<typeof itemSchema>;
+const itemsSchema = z.object({ data: z.array(itemSchema).min(1) });
+const orderPageSchema = z.object({
+  data: z.object({ orders: z.array(z.object({ order_id: plainId, updated_at: lazadaTime })) }),
+});
+const reversePageSchema = z.object({
+  result: z.object({
+    total: z.coerce.number().int().nonnegative(),
+    items: z.array(z.object({ reverse_order_id: plainId })).nullish(),
+  }),
+});
+const reverseSchema = z.object({
+  data: z.object({
+    trade_order_id: plainId,
+    reverseOrderLineDTOList: z
+      .array(
+        z.object({
+          trade_order_line_id: plainId,
+          reverse_status: z.string(),
+          /** "currency in cent". */
+          refund_amount: amount,
+        }),
+      )
+      .min(1),
+  }),
+});
+const tokensSchema = z.object({
+  access_token: z.string().min(1),
+  refresh_token: z.string().min(1),
+  expires_in: z.coerce.number().int().positive(),
+});
+const productSchema = z.object({
+  data: z.object({
+    item_id: idText,
+    sku_list: z.array(z.object({ seller_sku: z.string(), sku_id: idText })),
+  }),
+});
+const deliveredSchema = z.object({
+  result: z.object({
+    success: flag,
+    errorCode: z.string().nullish(),
+    data: z
+      .object({
+        orders: z.array(
+          z.object({ order_item_list: z.array(z.object({ item_err_code: idText })) }),
+        ),
+      })
+      .nullish(),
+  }),
+});
+const transactionsSchema = z.object({
+  data: z.array(
+    z.object({
+      transaction_number: idText,
+      orderItem_no: z.union([z.literal(''), plainId]).nullish(),
+      fee_name: z.string(),
+      amount,
+      transaction_date: lazadaDay,
+      paid_status: z.string().nullish(),
+    }),
+  ),
+});
+type Transaction = z.infer<typeof transactionsSchema>['data'][number];
+
+type Params = Record<string, string>;
+
+@Injectable()
+export class LazadaAdapter implements ChannelAdapter {
+  private readonly logger = new Logger(LazadaAdapter.name);
+  private readonly config = lazadaConfig();
+  private readonly timeoutMs = marketplaceConfig().timeoutMs;
+  private readonly tokenSource: TokenSource = {
+    marketplace: 'LAZADA',
+    firstRefreshToken: this.config.refreshToken,
+    renew: (refreshToken) => this.renewTokens(refreshToken),
+  };
+
+  constructor(private readonly tokens: MarketplaceTokens) {}
+
+  verifyPush(rawBody: Buffer, headers: Record<string, string>): boolean {
+    const { appKey, appSecret } = this.config;
+    return isLazadaPush(appKey, appSecret, rawBody, headers.authorization);
+  }
+
+  parsePush(body: unknown): ReturnType<ChannelAdapter['parsePush']> {
+    const push = pushSchema.safeParse(body).data;
+    if (!push) throw new MalformedPushError();
+    // Repeats differ in their timestamp, which is therefore left out.
+    const dedupeKey = digestOf([push.message_type, push.seller_id, push.data]);
+    if (push.message_type === ORDER_PUSH) {
+      const order = orderPushSchema.safeParse(push.data).data;
+      if (!order) throw new MalformedPushError();
+      return { dedupeKey, kind: 'ORDER', externalId: order.trade_order_id };
+    }
+    if (push.message_type === REVERSE_PUSH) {
+      const reverse = reversePushSchema.safeParse(push.data).data;
+      if (!reverse) throw new MalformedPushError();
+      return { dedupeKey, kind: 'REFUND', externalId: reverse.reverse_order_id };
+    }
+    return { dedupeKey, kind: 'IGNORED', externalId: '' };
+  }
+
+  async fetchOrder(externalOrderId: string): Promise<NormalisedOrder> {
+    const [{ data: order }, items] = await Promise.all([
+      this.order(externalOrderId),
+      this.items(externalOrderId),
+    ]);
+    const open = items.filter(({ status }) => status !== CANCELLED);
+    const paymentState = paymentStateOf(open, order.payment_method === 'COD');
+    const paidTimes = open.flatMap(({ payment_time }) => payment_time?.getTime() ?? []);
+    const name = [order.customer_first_name, order.customer_last_name].filter(Boolean).join(' ');
+    return {
+      channel: 'LAZADA',
+      externalOrderId,
+      paymentState,
+      buyerName: shownName(name),
+      // UNCONFIRMED: described only as "Digital delivery information". No other field has an address.
+      buyerEmail: items.map((item) => realEmail(item.digital_delivery_info)).find(Boolean) ?? null,
+      orderedAt: order.created_at,
+      paidAt:
+        paymentState === 'PAID' && paidTimes.length > 0 ? new Date(Math.max(...paidTimes)) : null,
+      // A cancelled order keeps its items, so that staff see what it was.
+      items: (open.length > 0 ? open : items).map((item) => ({
+        externalLineId: item.order_item_id,
+        sku: item.sku,
+        title: [item.name, item.variation].filter(Boolean).join(', '),
+        unitPriceMyr: unitPriceOf(item),
+        // Every unit is an item of its own (docId=121327).
+        quantity: 1,
+      })),
+    };
+  }
+
+  /**
+   * Goes on from the last order's time instead of by offset: an order that changes meanwhile leaves
+   * its place, and the ones behind it would move up and be missed. Only within one second does it
+   * count on.
+   */
+  async listOrdersSince(from: Date, to: Date): Promise<string[]> {
+    const name = '/orders/get';
+    const ids = new Set<string>();
+    const next = async (after: Date, offset: number): Promise<void> => {
+      const reply = await this.get(name, {
+        update_after: toMalaysianTime(after),
+        update_before: toMalaysianTime(new Date(Math.ceil(to.getTime() / 1000) * 1000)),
+        sort_by: 'updated_at',
+        sort_direction: 'ASC',
+        limit: String(ORDER_PAGE),
+        offset: String(offset),
+      });
+      const { orders } = read(name, orderPageSchema, reply).data;
+      orders.forEach((order) => ids.add(order.order_id));
+      if (orders.length < ORDER_PAGE) return;
+      const last = orders.at(-1)!.updated_at;
+      if (last < after) throw new MarketplaceError(name, 'the orders are not sorted');
+      await next(last, last.getTime() === after.getTime() ? offset + ORDER_PAGE : 0);
+    };
+    await next(new Date(Math.floor(from.getTime() / 1000) * 1000), 0);
+    return [...ids];
+  }
+
+  async fetchRefund(externalRefundId: string): Promise<NormalisedRefund> {
+    const name = '/order/reverse/return/detail/list';
+    const reply = await this.get(name, { reverse_order_id: externalRefundId });
+    const { trade_order_id, reverseOrderLineDTOList } = read(name, reverseSchema, reply).data;
+    const lines = reverseOrderLineDTOList.map((line) => {
+      const status = REFUND_STATES[line.reverse_status];
+      if (!status) {
+        throw new MarketplaceError(name, `unknown status ${plainCode(line.reverse_status)}`);
+      }
+      return { ...line, status };
+    });
+    const status = REFUND_ORDER.find((each) => lines.some((line) => line.status === each))!;
+    return {
+      externalRefundId,
+      externalOrderId: trade_order_id,
+      status,
+      lines: lines
+        .filter((line) => line.status === status)
+        .map((line) => ({
+          externalLineId: line.trade_order_line_id,
+          quantity: 1,
+          amountMyr: money(toText(line.refund_amount.dividedBy(100))),
+        })),
+    };
+  }
+
+  async listRefundsSince(from: Date, to: Date): Promise<string[]> {
+    const name = '/reverse/getreverseordersforseller';
+    const ids = new Set<string>();
+    const next = async (page: number, seen: number, expected?: number): Promise<void> => {
+      const reply = await this.get(name, {
+        ReverseOrderLineModifiedTimeRangeStart: String(from.getTime()),
+        ReverseOrderLineModifiedTimeRangeEnd: String(to.getTime()),
+        page_no: String(page),
+        page_size: String(REVERSE_PAGE),
+      });
+      const { total, items } = read(name, reversePageSchema, reply).result;
+      // Something may have moved to a page that was read already. The next poll starts again.
+      if (expected !== undefined && total !== expected) {
+        throw new MarketplaceError(name, 'the list changed between pages');
+      }
+      items?.forEach((item) => ids.add(item.reverse_order_id));
+      const count = seen + (items?.length ?? 0);
+      if (count >= total) return;
+      if (!items?.length) throw new MarketplaceError(name, `got ${count} of ${total} refunds`);
+      await next(page + 1, count, total);
+    };
+    await next(1, 0);
+    return [...ids];
+  }
+
+  async publishListing(listing: PublishInput): ReturnType<ChannelAdapter['publishListing']> {
+    const { title, description, tier1Name, tier2Name, variations } = listing;
+    const name = '/product/create';
+    const payload = {
+      Request: {
+        Product: {
+          PrimaryCategory: PRODUCT_DETAILS.category,
+          Attributes: { name: title, description, brand_id: PRODUCT_DETAILS.brandId },
+          Skus: {
+            Sku: variations.map(({ sku, option1, option2, priceMyr }) => ({
+              SellerSku: sku,
+              saleProp: { [tier1Name]: option1, [tier2Name]: option2 },
+              quantity: STOCK,
+              price: toText(money(priceMyr)),
+              ...PARCEL,
+            })),
+          },
+        },
+      },
+    };
+    const reply = await this.post(name, { payload: JSON.stringify(payload) });
+    const { item_id, sku_list } = read(name, productSchema, reply).data;
+    return {
+      externalItemId: item_id,
+      skus: Object.fromEntries(sku_list.map(({ seller_sku, sku_id }) => [seller_sku, sku_id])),
+    };
+  }
+
+  /**
+   * UNCONFIRMED: the documented reply names no SKUs. So a batch is taken or refused as a whole, and
+   * one bad price is reported for all in its batch.
+   */
+  async updatePrices(
+    externalItemId: string,
+    prices: { externalSkuId: string; priceMyr: string }[],
+  ): ReturnType<ChannelAdapter['updatePrices']> {
+    const results = await inOrder(chunksOf(prices, PRICE_BATCH), async (batch) => {
+      const skus = batch.map(
+        ({ externalSkuId, priceMyr }) =>
+          `<Sku><ItemId>${xmlText(externalItemId)}</ItemId><SkuId>${xmlText(externalSkuId)}</SkuId>` +
+          `<Price>${toText(money(priceMyr))}</Price></Sku>`,
+      );
+      const payload = `<Request><Product><Skus>${skus.join('')}</Skus></Product></Request>`;
+      const error = await this.post('/product/price_quantity/update', { payload }).then(
+        () => null,
+        (failure: unknown) => {
+          if (failure instanceof MarketplaceError) return failure.message;
+          throw failure;
+        },
+      );
+      return batch.map(({ externalSkuId }) => ({ externalSkuId, error }));
+    });
+    return results.flat();
+  }
+
+  /**
+   * /order/digital/delivered, "to mark a digital order item as being delivered". UNCONFIRMED: from
+   * which statuses it works, and what it answers for an item that is delivered already. Those are
+   * left out here.
+   */
+  async confirmFulfilment(externalOrderId: string): Promise<void> {
+    const items = await this.items(externalOrderId);
+    const open = items.filter(
+      ({ status, is_digital }) => is_digital && status !== CANCELLED && status !== 'delivered',
+    );
+    if (open.length === 0) return;
+    const name = '/order/digital/delivered';
+    const request = {
+      orders: [
+        {
+          order_id: idNumber(externalOrderId),
+          order_item_list: open.map((item) => idNumber(item.order_item_id)),
+        },
+      ],
+    };
+    const reply = await this.post(name, { digitalDeliveryReq: JSON.stringify(request) });
+    const { success, errorCode, data } = read(name, deliveredSchema, reply).result;
+    // Success means only that the request was read. Each item has a code of its own.
+    if (!success || !data) throw new MarketplaceError(name, plainCode(errorCode));
+    const codes = data.orders.flatMap(({ order_item_list }) =>
+      order_item_list.map(({ item_err_code }) => item_err_code),
+    );
+    const refused = codes.find((code) => code !== '0');
+    if (refused) throw new MarketplaceError(name, `item error ${plainCode(refused)}`);
+  }
+
+  async fetchSettlement(externalOrderId: string): ReturnType<ChannelAdapter['fetchSettlement']> {
+    const { created_at } = (await this.order(externalOrderId)).data;
+    const transactions = await this.transactions(externalOrderId, created_at, 0);
+    return {
+      // UNCONFIRMED: described as "Yes / No", and "Not paid" in the example.
+      final:
+        transactions.length > 0 &&
+        transactions.every(({ paid_status }) => /^(yes|paid)$/i.test(paid_status ?? '')),
+      entries: transactions.map(
+        (transaction): SettlementInput => ({
+          externalId: transaction.transaction_number,
+          externalLineId: transaction.orderItem_no || null,
+          type: transaction.fee_name,
+          amountMyr: money(toText(transaction.amount)),
+          occurredAt: transaction.transaction_date,
+        }),
+      ),
+    };
+  }
+
+  private async transactions(orderId: string, since: Date, offset: number): Promise<Transaction[]> {
+    const name = '/finance/transaction/details/get';
+    const until = Math.min(since.getTime() + FINANCE_DAYS * DAY_MS, Date.now());
+    const reply = await this.get(name, {
+      trade_order_id: orderId,
+      start_time: toMalaysianDay(since),
+      end_time: toMalaysianDay(new Date(until)),
+      limit: String(FINANCE_PAGE),
+      offset: String(offset),
+    });
+    const { data } = read(name, transactionsSchema, reply);
+    if (data.length < FINANCE_PAGE) return data;
+    return [...data, ...(await this.transactions(orderId, since, offset + FINANCE_PAGE))];
+  }
+
+  private async order(orderId: string): Promise<z.infer<typeof orderSchema>> {
+    return read('/order/get', orderSchema, await this.get('/order/get', { order_id: orderId }));
+  }
+
+  private async items(orderId: string): Promise<Item[]> {
+    const name = '/order/items/get';
+    const { data } = read(name, itemsSchema, await this.get(name, { order_id: orderId }));
+    if (data.some(({ currency }) => currency !== 'MYR')) {
+      throw new WrongCurrencyError(name, 'the currency is not MYR');
+    }
+    return data;
+  }
+
+  private get(name: string, params: Params): Promise<Record<string, unknown>> {
+    return this.call(name, params, 'GET');
+  }
+
+  private post(name: string, params: Params): Promise<Record<string, unknown>> {
+    return this.call(name, params, 'POST');
+  }
+
+  /** Sends with a token, and once more with a new one if Lazada refuses it. */
+  private async call(
+    name: string,
+    params: Params,
+    method: 'GET' | 'POST',
+  ): Promise<Record<string, unknown>> {
+    const { baseUrl } = this.config;
+    const token = await this.tokens.accessToken(this.tokenSource);
+    let reply = await this.send(baseUrl, name, params, method, token);
+    if (reply.code === ACCESS_TOKEN_REFUSED) {
+      const newToken = await this.tokens.accessToken(this.tokenSource, token);
+      reply = await this.send(baseUrl, name, params, method, newToken);
+    }
+    if (reply.code === ORDER_UNKNOWN) throw new NotFoundError(name, reply.code);
+    if (reply.code) throw new MarketplaceError(name, reply.code);
+    return reply.body;
+  }
+
+  /**
+   * A call's own parameters go into the body of a POST. The signature covers them either way.
+   * UNCONFIRMED: the documented request samples show a GET only.
+   */
+  private send(
+    baseUrl: string,
+    name: string,
+    params: Params,
+    method: 'GET' | 'POST',
+    accessToken?: string,
+  ): Promise<MarketplaceReply> {
+    const { appKey, appSecret } = this.config;
+    const common: Params = {
+      app_key: appKey,
+      timestamp: String(Date.now()),
+      sign_method: 'sha256',
+      ...(accessToken && { access_token: accessToken }),
+    };
+    const sign = signLazada(appSecret, name, { ...common, ...params });
+    const isPost = method === 'POST';
+    const query = new URLSearchParams({ ...common, ...(!isPost && params), sign });
+    const init = isPost ? { method, body: new URLSearchParams(params) } : { method };
+    // "0" is success, and errors come with HTTP 200 too.
+    const codeOf = ({ code }: Record<string, unknown>) =>
+      code === '0' || code === 0 ? '' : code && String(code);
+    const url = `${baseUrl}${name}?${query}`;
+    return sendToMarketplace(this.logger, name, url, init, this.timeoutMs, codeOf);
+  }
+
+  /** UNCONFIRMED: whether the refresh token works only once. It is treated as if it did. */
+  private async renewTokens(refreshToken: string): Promise<NewTokens> {
+    const name = '/auth/token/refresh';
+    const reply = await this.send(
+      this.config.authUrl,
+      name,
+      { refresh_token: refreshToken },
+      'POST',
+    );
+    if (reply.code === REFRESH_TOKEN_REFUSED) throw new RefreshTokenRefusedError(name, reply.code);
+    if (reply.code) throw new MarketplaceError(name, reply.code);
+    const tokens = read(name, tokensSchema, reply.body);
+    return {
+      accessToken: tokens.access_token,
+      refreshToken: tokens.refresh_token,
+      expiresInSeconds: tokens.expires_in,
+    };
+  }
+}
+
+/** From the error list of /auth/token/refresh. */
+const REFRESH_TOKEN_REFUSED = 'IllegalRefreshToken';
+/** UNCONFIRMED: named after the one above, as no list of common errors is published. */
+const ACCESS_TOKEN_REFUSED = 'IllegalAccessToken';
+/** From the error lists of /order/get and /order/items/get. */
+const ORDER_UNKNOWN = '16';
+
+/**
+ * Lazada's status is one of each item, not of the order. An item also waits while its presale
+ * balance is open, while a cancellation is being decided, or until cash on delivery is paid: all
+ * count as unpaid, so that nothing is bought yet. That never undoes a paid order.
+ */
+function paymentStateOf(open: Item[], isCashOnDelivery: boolean): PaymentState {
+  const unknown = open.find(({ status }) => status !== UNPAID && !AFTER_PAYMENT.has(status));
+  if (unknown) {
+    throw new MarketplaceError('/order/items/get', `unknown status ${plainCode(unknown.status)}`);
+  }
+  if (open.length === 0) return 'CANCELLED';
+  const isWaiting = (item: Item) =>
+    item.status === UNPAID ||
+    /^unpaid/i.test(item.stage_pay_status ?? '') ||
+    item.need_cancel_confirm ||
+    item.is_cancel_pending ||
+    (isCashOnDelivery && !item.payment_time);
+  return open.some(isWaiting) ? 'UNPAID' : 'PAID';
+}
+
+/**
+ * `item_price` less what the seller gives: `voucher_seller` and `voucher_seller_lpi`. Lazada's own
+ * vouchers don't lower what we earn. `paid_price` leaves those out as well, so it isn't used.
+ * UNCONFIRMED: `item_price` is only called "Product price". It is taken to be the special price
+ * where there is one.
+ */
+function unitPriceOf({ item_price, voucher_seller, voucher_seller_lpi }: Item): Decimal {
+  const price = item_price.minus(voucher_seller ?? 0).minus(voucher_seller_lpi ?? 0);
+  return price.isNegative() ? money('0') : price;
+}
+
+const xmlText = (text: string) =>
+  text.replace(/[&<>"']/g, (character) => `&#${character.charCodeAt(0)};`);

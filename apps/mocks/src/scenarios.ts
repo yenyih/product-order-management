@@ -25,7 +25,8 @@ const FAIL = /^fail:\d{4}$/;
 const ISSUE_FAIL = /^issue_fail:(?!0000)\d{4}$/;
 
 /** A marketplace's calls, and what each can do. `fail` is an HTTP 500, as in an outage. */
-const MARKETPLACE_TARGET = /^shopee\.(token|orders|refunds|products|finance|push)$/;
+const MARKETPLACE_TARGET = 
+  /^(shopee|lazada)\.(token|orders|refunds|products|finance|fulfil|push)$/;
 const MARKETPLACE_BEHAVIOURS = [
   'success',
   'fail',

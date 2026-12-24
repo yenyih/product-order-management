@@ -23,6 +23,11 @@ x-api: &api
     SHOPEE_SHOP_ID: ${SHOPEE_SHOP_ID:-100001}
     SHOPEE_REFRESH_TOKEN: ${SHOPEE_REFRESH_TOKEN:-local-only-shopee-refresh-token}
     SHOPEE_PUSH_URL: http://api:3000/webhooks/shopee
+    LAZADA_BASE_URL: http://mocks:4000/lazada/rest
+    LAZADA_AUTH_URL: http://mocks:4000/lazada/rest
+    LAZADA_APP_KEY: ${LAZADA_APP_KEY:-300001}
+    LAZADA_APP_SECRET: ${LAZADA_APP_SECRET:-local-only-lazada-app-secret}
+    LAZADA_REFRESH_TOKEN: ${LAZADA_REFRESH_TOKEN:-local-only-lazada-refresh-token}
   depends_on:
     postgres:
       condition: service_healthy
@@ -99,6 +104,10 @@ services:
       SHOPEE_SHOP_ID: ${SHOPEE_SHOP_ID:-100001}
       SHOPEE_REFRESH_TOKEN: ${SHOPEE_REFRESH_TOKEN:-local-only-shopee-refresh-token}
       SHOPEE_PUSH_URL: http://api:3000/webhooks/shopee
+      LAZADA_APP_KEY: ${LAZADA_APP_KEY:-300001}
+      LAZADA_APP_SECRET: ${LAZADA_APP_SECRET:-local-only-lazada-app-secret}
+      LAZADA_REFRESH_TOKEN: ${LAZADA_REFRESH_TOKEN:-local-only-lazada-refresh-token}
+      LAZADA_PUSH_URL: http://api:3000/webhooks/lazada
       MOCK_WEBHOOK_DELAY_MS: ${MOCK_WEBHOOK_DELAY_MS:-500}
     ports:
       - 127.0.0.1:${MOCKS_HOST_PORT:-4000}:4000

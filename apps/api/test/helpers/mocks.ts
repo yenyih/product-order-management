@@ -1,5 +1,7 @@
 import { type MockOptions, type Mocks, startMocks } from '../../../mocks/src/main.js';
 
+export type MarketplaceName = 'shopee' | 'lazada';
+
 /** What the mock of a marketplace holds (apps/mocks/src/marketplace.ts). */
 export interface MarketplaceState {
   orders: { id: string; state: string; items: { sku: string; price: string; lines: { id: string }[] }[] }[];
@@ -13,8 +15,8 @@ export interface MarketplaceState {
 
 export interface TestProviderMock extends Mocks {
   /** `create`, `change`, `refund` or `push`: returns the new order's or refund's id. */
-  marketplace: (name: 'shopee', action: string, body: object) => Promise<string>;
-  marketplaceState: (name: 'shopee') => Promise<MarketplaceState>;
+  marketplace: (name: MarketplaceName, action: string, body: object) => Promise<string>;
+  marketplaceState: (name: MarketplaceName) => Promise<MarketplaceState>;
   /** Applies `behaviour` to the next `count` calls of `target`, as `POST /_scenario` does. */
   scenario: (target: string, behaviour: string, count?: number) => Promise<void>;
   /** Drops the scenarios that are left, and keeps everything else. */
@@ -40,7 +42,7 @@ export interface TestProviderMock extends Mocks {
 }
 
 /**
- * Starts the mocks on a random port and points the client and the mailer at them: create those, or
+ * Starts the mocks on a random port and points the clients and the mailer at them: create those, or
  * the worker, after this. It sends no webhooks unless `webhookUrl` is given.
  */
 export async function startTestProvider(
@@ -59,13 +61,25 @@ export async function startTestProvider(
       pushRetryDelaysMs: [],
       ...options.shopee,
     },
+    lazada: {
+      appKey: process.env.LAZADA_APP_KEY!,
+      appSecret: process.env.LAZADA_APP_SECRET!,
+      refreshToken: process.env.LAZADA_REFRESH_TOKEN!,
+      pushRetryDelaysMs: [],
+      ...options.lazada,
+    },
   });
-  const before = process.env.PROVIDER_BASE_URL;
-  process.env.PROVIDER_BASE_URL = `${mocks.url}/openapi`;
-  const mailBefore = process.env.MAIL_URL;
-  process.env.MAIL_URL = `${mocks.url}/mail`;
-  const shopeeBefore = process.env.SHOPEE_BASE_URL;
-  process.env.SHOPEE_BASE_URL = `${mocks.url}/shopee`;
+  const addresses = {
+    PROVIDER_BASE_URL: `${mocks.url}/openapi`,
+    MAIL_URL: `${mocks.url}/mail`,
+    SHOPEE_BASE_URL: `${mocks.url}/shopee`,
+    LAZADA_BASE_URL: `${mocks.url}/lazada/rest`,
+    LAZADA_AUTH_URL: `${mocks.url}/lazada/rest`,
+  };
+  const before = Object.fromEntries(
+    Object.keys(addresses).map((name) => [name, process.env[name]]),
+  );
+  Object.assign(process.env, addresses);
 
   const control = async (path: string, body?: object) => {
     const response = await fetch(`${mocks.url}/${path}`, {
@@ -99,9 +113,7 @@ export async function startTestProvider(
     },
     close: async () => {
       await mocks.close();
-      process.env.PROVIDER_BASE_URL = before;
-      process.env.MAIL_URL = mailBefore;
-      process.env.SHOPEE_BASE_URL = shopeeBefore;
+      Object.assign(process.env, before);
     },
   };
 }

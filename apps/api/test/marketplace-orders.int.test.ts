@@ -6,6 +6,7 @@ import { UnrecoverableError } from 'bullmq';
 import { Redis } from 'ioredis';
 import request from 'supertest';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Marketplace } from '../src/channels/channel-adapter.js';
 import { ChannelAdapters } from '../src/channels/channels.module.js';
 import { MarketplacePoller } from '../src/channels/poller.js';
 import { Clock } from '../src/clock.js';
@@ -18,7 +19,7 @@ import { seed } from '../src/seed.js';
 import { startTestApp, type TestApp } from './helpers/containers.js';
 import { countQueries } from './helpers/count-queries.js';
 import { freeHostPort } from './helpers/host-port.js';
-import { startTestProvider, type TestProviderMock } from './helpers/mocks.js';
+import { type MarketplaceName, startTestProvider, type TestProviderMock } from './helpers/mocks.js';
 import { startTestWorker, type TestWorker } from './helpers/worker.js';
 
 const PRODUCT_CODE = 'A-0047-ES-AU-MQ-T-K7-3D/60D-5GB';
@@ -31,8 +32,8 @@ const catalogue: unknown = JSON.parse(
 );
 
 interface Kit {
-  channel: 'SHOPEE';
-  name: 'shopee';
+  channel: Marketplace;
+  name: MarketplaceName;
   sku: string;
   sign: (body: string) => string;
   /** The push of an order, as the marketplace writes it. */
@@ -57,6 +58,26 @@ const KITS: Kit[] = [
     }),
     unknownPush: { code: 5, data: { actions: [] }, timestamp: 1 },
     malformedPush: { code: 3, data: { ordersn: { $ne: '' } }, shop_id: 14701711, timestamp: 1 },
+  },
+  {
+    channel: 'LAZADA',
+    name: 'lazada',
+    sku: `LZD-${PRODUCT_CODE}`,
+    sign: (body) => hmac(process.env.LAZADA_APP_SECRET!, process.env.LAZADA_APP_KEY! + body),
+    orderPush: (id) => ({
+      seller_id: '1001',
+      message_type: 0,
+      data: {
+        order_status: 'pending',
+        trade_order_id: id,
+        trade_order_line_id: '260422900298363',
+        status_update_time: 1603698638,
+      },
+      timestamp: 1603766859530,
+      site: 'lazada_my',
+    }),
+    unknownPush: { seller_id: '1001', message_type: 3, data: {}, timestamp: 1, site: 'lazada_my' },
+    malformedPush: { seller_id: '1001', message_type: 0, data: { trade_order_id: null } },
   },
 ];
 
@@ -89,6 +110,7 @@ beforeAll(async () => {
     webhookUrl: `${baseUrl}/webhooks/provider`,
     webhookDelayMs: 1,
     shopee: { pushUrl: process.env.SHOPEE_PUSH_URL },
+    lazada: { pushUrl: `${baseUrl}/webhooks/lazada` },
   });
 });
 
@@ -363,7 +385,7 @@ describe.each(KITS)('$channel', (kit) => {
       const id = await create({ state: 'unpaid' });
       const run = await fetchJob(id);
       await run();
-      // Shopee never tells: staff fill it in.
+      // Shopee never tells it, so staff fill it in.
       await db.order.updateMany({ data: { buyerEmail: BUYER } });
       await change(id, { state: 'paid' });
       await run();
@@ -737,5 +759,95 @@ describe('Shopee orders', () => {
     const push = KITS[0]!.orderPush('ORDER1');
     expect(adapter.parsePush(push)).toMatchObject({ kind: 'ORDER', externalId: 'ORDER1' });
     expect(adapter.parsePush({ ...push, shop_id: 5 })).toMatchObject({ kind: 'IGNORED' });
+  });
+});
+
+describe('Lazada orders', () => {
+  const { sku } = KITS[1]!;
+  const create = (body: object = {}) =>
+    mocks.marketplace('lazada', 'create', { items: [{ sku }], ...body });
+  const change = (id: string, body: object) => mocks.marketplace('lazada', 'change', { id, ...body });
+  const fetchOrder = (id: string) => worker.app.get(ChannelAdapters).of('LAZADA').fetchOrder(id);
+  const linesOf = async (id: string) => {
+    const { orders } = await mocks.marketplaceState('lazada');
+    return orders.find((order) => order.id === id)!.items.flatMap((item) => item.lines);
+  };
+
+  it.each([
+    ['unpaid', 'UNPAID'],
+    ['pending', 'PAID'],
+    ['topack', 'PAID'],
+    ['packed', 'PAID'],
+    ['repacked', 'PAID'],
+    ['ready_to_ship', 'PAID'],
+    ['toship', 'PAID'],
+    ['shipping', 'PAID'],
+    ['shipped', 'PAID'],
+    ['delivered', 'PAID'],
+    ['returned', 'PAID'],
+    ['canceled', 'CANCELLED'],
+  ])('reads status %s as %s', async (state, expected) => {
+    expect((await fetchOrder(await create({ state }))).paymentState).toBe(expected);
+  });
+
+  it('makes two units of one SKU two items of quantity 1', async () => {
+    const id = await create({ items: [{ sku, quantity: 2 }] });
+    const { items } = await fetchOrder(id);
+    const lines = (await linesOf(id)).map((line) => line.id);
+    expect(items.map(({ externalLineId, quantity }) => [externalLineId, quantity])).toEqual([
+      [lines[0], 1],
+      [lines[1], 1],
+    ]);
+  });
+
+  it('leaves out a cancelled item, and buys only the other', async () => {
+    const id = await create({ items: [{ sku, quantity: 2 }], state: 'unpaid' });
+    const [first, second] = await linesOf(id);
+    await change(id, { state: 'paid' });
+    await change(id, { lineId: first!.id, state: 'cancelled' });
+    const order = await fetchOrder(id);
+    expect(order.paymentState).toBe('PAID');
+    expect(order.items.map((item) => item.externalLineId)).toEqual([second!.id]);
+    await worker.app.get(OrderIntakeService).upsert(order);
+    expect(await db.esimPurchase.count()).toBe(1);
+  });
+
+  it('waits while any item is unpaid', async () => {
+    const id = await create({ items: [{ sku, quantity: 2 }] });
+    const [first] = await linesOf(id);
+    await change(id, { lineId: first!.id, state: 'unpaid' });
+    expect((await fetchOrder(id)).paymentState).toBe('UNPAID');
+  });
+
+  it.each([
+    ['a presale balance is open', { items: [{ sku, extra: { stage_pay_status: 'unpaid final payment' } }] }],
+    ['the seller agreed to cancel', { items: [{ sku, extra: { is_cancel_pending: 'true' } }] }],
+    [
+      'cash is paid on delivery',
+      { items: [{ sku, extra: { payment_time: null } }], extra: { payment_method: 'COD' } },
+    ],
+  ])('waits while %s', async (_, body) => {
+    expect((await fetchOrder(await create(body))).paymentState).toBe('UNPAID');
+  });
+
+  it('takes the price after what the seller gives, but not what Lazada gives', async () => {
+    const extra = { voucher_seller: '1.50', voucher_seller_lpi: 0.5, voucher_platform: '3.00' };
+    const id = await create({ items: [{ sku, price: '17.28', extra }] });
+    expect((await fetchOrder(id)).items[0]!.unitPriceMyr.toFixed(2)).toBe('15.28');
+  });
+
+  it('finds every order of a page that changes in one second', async () => {
+    await mocks.scenario('lazada.push', 'no_webhook', 250);
+    const ids = await Promise.all(Array.from({ length: 230 }, () => create()));
+    const updatedAt = Math.floor(Date.now() / 1000);
+    await Promise.all(ids.slice(0, 20).map((id) => change(id, { updatedAt: updatedAt - 9 })));
+    await mocks.scenario('lazada.push', 'no_webhook', 250);
+    await Promise.all(ids.slice(20).map((id) => change(id, { updatedAt })));
+    const adapter = worker.app.get(ChannelAdapters).of('LAZADA');
+    const found = await adapter.listOrdersSince(
+      new Date((updatedAt - 9) * 1000),
+      new Date(updatedAt * 1000),
+    );
+    expect(found.sort()).toEqual(ids.sort());
   });
 });

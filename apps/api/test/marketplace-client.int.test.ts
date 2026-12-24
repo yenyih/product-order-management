@@ -5,14 +5,15 @@ import type { AddressInfo } from 'node:net';
 import { money, toText } from '@esim/domain';
 import { Logger } from '@nestjs/common';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ChannelAdapter } from '../src/channels/channel-adapter.js';
+import type { ChannelAdapter, Marketplace } from '../src/channels/channel-adapter.js';
+import { LazadaAdapter } from '../src/channels/lazada.adapter.js';
 import { MarketplaceTokens } from '../src/channels/marketplace-tokens.js';
 import { ShopeeAdapter } from '../src/channels/shopee.adapter.js';
 import { Clock } from '../src/clock.js';
 import type { PrismaService } from '../src/db/prisma.service.js';
 import { seed } from '../src/seed.js';
 import { startTestApp, type TestApp } from './helpers/containers.js';
-import { startTestProvider, type TestProviderMock } from './helpers/mocks.js';
+import { type MarketplaceName, startTestProvider, type TestProviderMock } from './helpers/mocks.js';
 
 const PRODUCT_CODE = 'A-0047-ES-AU-MQ-T-K7-3D/60D-5GB';
 const catalogue: unknown = JSON.parse(
@@ -20,8 +21,8 @@ const catalogue: unknown = JSON.parse(
 );
 
 interface Kit {
-  channel: 'SHOPEE';
-  name: 'shopee';
+  channel: Marketplace;
+  name: MarketplaceName;
   /** What the marketplace's update call takes at most. */
   priceBatch: number;
   priceCall: string;
@@ -38,6 +39,15 @@ const KITS: Kit[] = [
     refreshCall: '/api/v2/auth/access_token/get',
     baseUrlVariable: 'SHOPEE_BASE_URL',
     newAdapter: (tokens) => new ShopeeAdapter(tokens),
+  },
+  {
+    channel: 'LAZADA',
+    name: 'lazada',
+    priceBatch: 20,
+    priceCall: '/rest/product/price_quantity/update',
+    refreshCall: '/rest/auth/token/refresh',
+    baseUrlVariable: 'LAZADA_BASE_URL',
+    newAdapter: (tokens) => new LazadaAdapter(tokens),
   },
 ];
 
@@ -238,18 +248,19 @@ describe.each(KITS)('$channel client', (kit) => {
   });
 
   describe('updatePrices', () => {
-    /** Enough SKUs of one item for two calls, with made-up ones at the end. */
+    /** SKUs of one item. The last of several is made up, and so are more if it has too few. */
     const prices = async (count: number) => {
       const { listings } = await mocks.marketplaceState(name);
       const { itemId } = listings.find((listing) => listing.sku === sku())!;
       const known = listings.filter((listing) => listing.itemId === itemId);
       const unknown = Array.from({ length: count }, (_, index) => `UNKNOWN-${index}`);
-      const ids = [...known.map(({ skuId }) => skuId), ...unknown].slice(0, count);
-      return { itemId, known: known.length, list: ids.map((id) => ({ externalSkuId: id, priceMyr: '19.90' })) };
+      const real = known.map(({ skuId }) => skuId).slice(0, Math.max(1, count - 1));
+      const ids = [...real, ...unknown].slice(0, count);
+      return { itemId, list: ids.map((id) => ({ externalSkuId: id, priceMyr: '19.90' })) };
     };
 
     it('keeps to the batch size, and has one result per SKU', async () => {
-      const { itemId, known, list } = await prices(kit.priceBatch + 1);
+      const { itemId, list } = await prices(kit.priceBatch + 1);
       const results = await newAdapter().updatePrices(itemId, list);
       expect(results.map(({ externalSkuId }) => externalSkuId)).toEqual(
         list.map(({ externalSkuId }) => externalSkuId),
@@ -257,7 +268,6 @@ describe.each(KITS)('$channel client', (kit) => {
       expect(await calls(kit.priceCall)).toBe(2);
       // The last batch holds only an unknown SKU.
       expect(results.at(-1)!.error).toEqual(expect.any(String));
-      expect(known).toBeGreaterThan(0);
     });
 
     it('sends the exact price', async () => {
@@ -368,5 +378,57 @@ describe('Shopee client', () => {
     expect(toText(before.entries[0]!.amountMyr)).toBe('31.10');
     await mocks.marketplace('shopee', 'change', { id, state: 'completed' });
     expect((await adapter().fetchSettlement(id)).final).toBe(true);
+  });
+});
+
+describe('Lazada client', () => {
+  const adapter = () => new LazadaAdapter(new MarketplaceTokens(db, new Clock()));
+  const items = [{ sku: `LZD-${PRODUCT_CODE}`, quantity: 2, price: '17.28' }];
+  const create = () => mocks.marketplace('lazada', 'create', { items });
+  const linesOf = async () =>
+    (await mocks.marketplaceState('lazada')).orders[0]!.items[0]!.lines.map((line) => line.id);
+
+  it('reads the settlement line by line, which is final once all of it is paid out', async () => {
+    const id = await create();
+    const before = await adapter().fetchSettlement(id);
+    expect(before.final).toBe(false);
+    const [line] = await linesOf();
+    expect(before.entries).toHaveLength(4);
+    expect(before.entries[1]).toMatchObject({
+      externalId: `${line}-2`,
+      externalLineId: line,
+      type: 'Commission',
+      occurredAt: expect.any(Date),
+    });
+    expect(before.entries.map(({ amountMyr }) => toText(amountMyr))).toEqual([
+      '17.28',
+      '-1.73',
+      '17.28',
+      '-1.73',
+    ]);
+    await mocks.marketplace('lazada', 'change', { id, state: 'completed' });
+    expect((await adapter().fetchSettlement(id)).final).toBe(true);
+  });
+
+  it('confirms every open digital item, once', async () => {
+    const id = await create();
+    const [first, second] = await linesOf();
+    await mocks.marketplace('lazada', 'change', { id, lineId: first, state: 'cancelled' });
+    await adapter().confirmFulfilment(id);
+    await adapter().confirmFulfilment(id);
+    expect((await mocks.marketplaceState('lazada')).confirmed).toEqual([second]);
+  });
+
+  it('refunds the units of several lines separately', async () => {
+    const orderId = await create();
+    const id = await mocks.marketplace('lazada', 'refund', {
+      orderId,
+      state: 'refunded',
+      quantity: 2,
+      amount: '34.56',
+    });
+    const { lines } = await adapter().fetchRefund(id);
+    expect(lines.map((line) => line.externalLineId)).toEqual(await linesOf());
+    expect(lines.map(({ amountMyr }) => toText(amountMyr))).toEqual(['17.28', '17.28']);
   });
 });

@@ -235,6 +235,10 @@ export class ShopeeAdapter implements ChannelAdapter {
     };
   }
 
+  /**
+   * UNCONFIRMED: whether an order that changes while the pages are read can make the cursor skip
+   * another. It takes more than 100 changes in one window, and the next poll reads most of it again.
+   */
   async listOrdersSince(from: Date, to: Date): Promise<string[]> {
     const range = {
       time_range_field: 'update_time',

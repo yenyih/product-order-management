@@ -2,6 +2,7 @@ import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { LazadaMock, type LazadaOptions } from './lazada.js';
 import { type MarketplaceMock, type MarketplaceOptions, parseObject } from './marketplace.js';
 import { type CatalogueRow, ProviderMock, type ProviderOptions } from './provider.js';
 import { type Scenario, Scenarios } from './scenarios.js';
@@ -14,10 +15,11 @@ export interface MockOptions extends ProviderOptions {
   port: number;
   host: string;
   shopee: Partial<ShopeeOptions>;
+  lazada: Partial<LazadaOptions>;
 }
 
 export interface Mocks {
-  /** The APIs are under `/openapi` and `/shopee`, the controls at the top. */
+  /** The APIs are under `/openapi`, `/shopee` and `/lazada/rest`, the controls at the top. */
   url: string;
   close: () => Promise<void>;
 }
@@ -78,6 +80,18 @@ export async function startMocks(
     shopee: new ShopeeMock(
       products,
       { ...marketplaceDefaults, partnerId: '1', partnerKey: 'mock', shopId: '1', ...options.shopee },
+      scenarios,
+    ),
+    lazada: new LazadaMock(
+      products,
+      {
+        ...marketplaceDefaults,
+        pushRetryDelaysMs: Array<number>(12).fill(1_800_000),
+        accessTokenTtlSeconds: 10 * 24 * 3600,
+        appKey: '1',
+        appSecret: 'mock',
+        ...options.lazada,
+      },
       scenarios,
     ),
   };
@@ -182,6 +196,12 @@ if (import.meta.main) {
       shopId: env('SHOPEE_SHOP_ID'),
       refreshToken: env('SHOPEE_REFRESH_TOKEN'),
       pushUrl: process.env.SHOPEE_PUSH_URL,
+    },
+    lazada: {
+      appKey: env('LAZADA_APP_KEY'),
+      appSecret: env('LAZADA_APP_SECRET'),
+      refreshToken: env('LAZADA_REFRESH_TOKEN'),
+      pushUrl: process.env.LAZADA_PUSH_URL,
     },
     webhookDelayMs: Number(process.env.MOCK_WEBHOOK_DELAY_MS ?? '500'),
     // Not PORT: under `pnpm dev` the root .env sets that for the API.

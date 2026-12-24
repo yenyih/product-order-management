@@ -2,8 +2,7 @@ import type { Channel, Decimal } from '@esim/domain';
 import type { NormalisedOrder } from '../orders/order-intake.service.js';
 
 export type Marketplace = Exclude<Channel, 'WEBSITE'>;
-/** Those with an adapter. */
-export const MARKETPLACES: Marketplace[] = ['SHOPEE'];
+export const MARKETPLACES: Marketplace[] = ['SHOPEE', 'LAZADA'];
 
 /**
  * Everything that knows how one marketplace works. Nothing outside sees its payloads. Make no

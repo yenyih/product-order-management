@@ -39,6 +39,13 @@ beforeEach(async () => {
       pushUrl: pushUrl(),
       pushRetryDelaysMs: [10, 10],
     },
+    lazada: {
+      appKey: '88',
+      appSecret: 'secret',
+      refreshToken: REFRESH_TOKEN,
+      pushUrl: pushUrl(),
+      pushRetryDelaysMs: [10, 10],
+    },
   });
 });
 
@@ -135,5 +142,53 @@ describe('Shopee mock', () => {
     expect((await control('_scenario', { ...bad, target: 'shopee.nothing' })).error).toContain('target');
     expect((await control('_shopee/create', { items: [{ sku: 'unknown' }] })).error).toBeTruthy();
     expect((await control('_shopee/change', { id: 'unknown' })).error).toBe('unknown order');
+  });
+});
+
+describe('Lazada mock', () => {
+  async function lazada(
+    name: string,
+    params: Record<string, string>,
+    { secret = 'secret', at = Date.now() } = {},
+  ): Promise<any> {
+    const all: Record<string, string> = {
+      ...params,
+      app_key: '88',
+      sign_method: 'sha256',
+      timestamp: String(at),
+    };
+    const base = name + Object.keys(all).sort().map((key) => key + all[key]).join('');
+    const query = new URLSearchParams({ ...all, sign: sha(secret, base).toUpperCase() });
+    return (await fetch(`${mocks.url}/lazada/rest${name}?${query}`)).json();
+  }
+  const refreshLazada = (refresh_token: string) => lazada('/auth/token/refresh', { refresh_token });
+  const create = async (quantity = 1) =>
+    (await control('_lazada/create', { items: [{ sku: SKU.replace('SHP', 'LZD'), quantity }] }))
+      .id as string;
+
+  it('checks the signature, its age and the token', async () => {
+    const order_id = await create(2);
+    const { access_token } = await refreshLazada(REFRESH_TOKEN);
+    const params = { order_id, access_token };
+    expect((await lazada('/order/items/get', params)).data).toHaveLength(2);
+    expect((await lazada('/order/get', params, { secret: 'x' })).code).toBe('IncompleteSignature');
+    expect((await lazada('/order/get', params, { at: 1 })).code).toBe('IllegalTimestamp');
+    expect((await lazada('/order/get', { order_id, access_token: 'x' })).code).toBe(
+      'IllegalAccessToken',
+    );
+  });
+
+  it('takes each refresh token once', async () => {
+    expect((await refreshLazada(REFRESH_TOKEN)).code).toBe('0');
+    expect((await refreshLazada(REFRESH_TOKEN)).code).toBe('IllegalRefreshToken');
+  });
+
+  it('signs its pushes, and repeats one until it is taken', async () => {
+    refusals = [500];
+    const id = await create();
+    await vi.waitFor(() => expect(received).toHaveLength(2));
+    const [push] = received;
+    expect(JSON.parse(push!.body)).toMatchObject({ message_type: 0, data: { trade_order_id: id } });
+    expect(push!.authorization).toBe(sha('secret', `88${push!.body}`));
   });
 });

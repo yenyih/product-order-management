@@ -7,8 +7,10 @@ import { OutboxModule } from '../outbox/outbox.module.js';
 import { InboundService } from './inbound.service.js';
 
 /**
- * Takes the marketplaces' pushes. It only stores them: Shopee waits 3 seconds for the reply, and
- * wants it empty (https://open.shopee.com/developer-guide/18, https://open.shopee.com/push-mechanism/1).
+ * Takes the marketplaces' pushes. It only stores them, as neither waits long for the reply: Lazada
+ * 500 ms (https://open.lazada.com/apps/doc/doc?nodeId=29524&docId=120168), Shopee 3 seconds
+ * (https://open.shopee.com/push-mechanism/1). Shopee also wants the reply to be empty
+ * (https://open.shopee.com/developer-guide/18).
  */
 @Controller('webhooks')
 export class MarketplaceWebhookController {
@@ -21,6 +23,12 @@ export class MarketplaceWebhookController {
   @HttpCode(HttpStatus.OK)
   shopee(@Body() body: unknown, @Headers() headers: Record<string, string>): Promise<void> {
     return this.receive('SHOPEE', body, headers);
+  }
+
+  @Post('lazada')
+  @HttpCode(HttpStatus.OK)
+  lazada(@Body() body: unknown, @Headers() headers: Record<string, string>): Promise<void> {
+    return this.receive('LAZADA', body, headers);
   }
 
   /** `body` is a Buffer (see limitBodies), or nothing usable if none was sent. */

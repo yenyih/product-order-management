@@ -41,3 +41,18 @@ export const isShopeePush = (
   rawBody: Buffer,
   signature: string | undefined,
 ) => isSigned(signature, partnerKey, `${pushUrl}|`, rawBody);
+
+/** https://open.lazada.com/apps/doc/doc?nodeId=10400&docId=108068. `path` is the call's name. */
+export function signLazada(appSecret: string, path: string, params: Record<string, string>): string {
+  // The default sort compares UTF-16 code units, which is ASCII order.
+  const pairs = Object.keys(params).sort().map((name) => name + params[name]);
+  return hmac(appSecret, path + pairs.join('')).toString('hex').toUpperCase();
+}
+
+/** https://open.lazada.com/apps/doc/doc?nodeId=29524&docId=120168 (Authorization). */
+export const isLazadaPush = (
+  appKey: string,
+  appSecret: string,
+  rawBody: Buffer,
+  signature: string | undefined,
+) => isSigned(signature, appSecret, appKey, rawBody);

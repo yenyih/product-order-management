@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { isShopeePush, signShopee } from './signing.js';
+import { isLazadaPush, isShopeePush, signLazada, signShopee } from './signing.js';
 
 const KEY = 'partner-key';
 const hmac = (base: string) => createHmac('sha256', KEY).update(base).digest('hex');
@@ -53,5 +53,40 @@ describe('isShopeePush', () => {
   it('refuses everything without a key', () => {
     const unkeyed = createHmac('sha256', '').update(`${url}|${body}`).digest('hex');
     expect(isShopeePush('', url, body, unkeyed)).toBe(false);
+  });
+});
+
+describe('signLazada', () => {
+  it('gives the signature of the documented example', () => {
+    // https://open.lazada.com/apps/doc/doc?nodeId=10451&docId=108069
+    const params = {
+      app_key: '123456',
+      access_token: 'test',
+      timestamp: '1517820392000',
+      sign_method: 'sha256',
+      order_id: '1234',
+    };
+    expect(signLazada('helloworld', '/order/get', params)).toBe(
+      '4190D32361CFB9581350222F345CB77F3B19F0E31D162316848A2C1FFD5FAB4A',
+    );
+  });
+
+  it('sorts names as ASCII, capitals first', () => {
+    const base = '/xB1a2b3';
+    const expected = createHmac('sha256', KEY).update(base).digest('hex').toUpperCase();
+    expect(signLazada(KEY, '/x', { b: '3', a: '2', B: '1' })).toBe(expected);
+  });
+});
+
+describe('isLazadaPush', () => {
+  const body = Buffer.from('{"seller_id":"1234567", "message_type":0}');
+  const signature = hmac(`123456${body}`);
+
+  it('takes the signature over the app key and the exact body', () => {
+    expect(isLazadaPush('123456', KEY, body, signature)).toBe(true);
+    expect(isLazadaPush('654321', KEY, body, signature)).toBe(false);
+    expect(isLazadaPush('123456', 'other', body, signature)).toBe(false);
+    expect(isLazadaPush('123456', KEY, Buffer.from('{}'), signature)).toBe(false);
+    expect(isLazadaPush('123456', KEY, body, undefined)).toBe(false);
   });
 });

@@ -110,6 +110,18 @@ export function shopeeConfig() {
   };
 }
 
+export function lazadaConfig() {
+  return {
+    baseUrl: required('LAZADA_BASE_URL').replace(/\/+$/, ''),
+    /** Tokens are renewed at an address of their own. */
+    authUrl: required('LAZADA_AUTH_URL').replace(/\/+$/, ''),
+    appKey: required('LAZADA_APP_KEY'),
+    appSecret: required('LAZADA_APP_SECRET'),
+    /** From the seller's authorisation. Used once, when no tokens are stored yet. */
+    refreshToken: required('LAZADA_REFRESH_TOKEN'),
+  };
+}
+
 /** What the provider client needs. Only processes that use it have to set these. */
 export function providerConfig() {
   return {

@@ -96,7 +96,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  vi.useRealTimers();
+  vi.restoreAllMocks();
   await mocks.close();
   receiver.closeAllConnections();
   receiver.close();
@@ -211,10 +211,13 @@ describe('webhooks', () => {
     expect(received).toHaveLength(1);
   });
 
-  /** Moves the clock on after each event, so two pushes can't share a timestamp. */
-  const tickOnEvent = () => {
-    vi.useFakeTimers({ toFake: ['Date'] });
-    onEvent = () => vi.setSystemTime(Date.now() + 2000);
+  /**
+   * Moves the clock on at every look at it, so two pushes can't share a timestamp. Moving it as
+   * events arrive is not enough: a retry can be signed while the repeat is still on its way.
+   */
+  const tickOnRead = () => {
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => (now += 2000));
   };
   const expectFreshlySigned = (events: Event[]) => {
     expect(new Set(events.map((event) => event.timestamp)).size).toBe(events.length);
@@ -224,7 +227,7 @@ describe('webhooks', () => {
   };
 
   it('stamps and signs every retry and repeat anew', async () => {
-    tickOnEvent();
+    tickOnRead();
     replies = ['no'];
     await control('_scenario', { target: 'create', behaviour: 'duplicate_webhook' });
     const { orderNo } = await issued('a');

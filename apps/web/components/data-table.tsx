@@ -1,11 +1,11 @@
 'use client';
 
-import Link from 'next/link';
 import type { ReactNode } from 'react';
 import type { Page } from '@/lib/api';
 import type { ApiData } from '@/lib/use-api';
 import { useFilters } from '@/lib/use-filters';
 import { ErrorNote } from './error-note';
+import { FilterLink } from './filter-link';
 
 export interface Column<T> {
   head: string;
@@ -31,7 +31,7 @@ export function DataTable<T extends { id: string }>({
   /** Parts of an error that a filter above shows. */
   atFields?: readonly string[];
 }) {
-  const { get, hrefWith } = useFilters();
+  const { get } = useFilters();
   const rows = data?.items;
   const nextCursor = data?.nextCursor;
   return (
@@ -77,11 +77,11 @@ export function DataTable<T extends { id: string }>({
       {(get('cursor') || nextCursor) && (
         <nav aria-label="Pages" className="flex justify-between">
           {get('cursor') ? (
-            <Link href={hrefWith({ cursor: undefined })}>First page</Link>
+            <FilterLink changes={{ cursor: undefined }}>First page</FilterLink>
           ) : (
             <span />
           )}
-          {nextCursor && <Link href={hrefWith({ cursor: nextCursor })}>Next page</Link>}
+          {nextCursor && <FilterLink changes={{ cursor: nextCursor }}>Next page</FilterLink>}
         </nav>
       )}
     </div>

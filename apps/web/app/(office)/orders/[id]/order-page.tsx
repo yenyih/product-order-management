@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { ActionArea } from '@/components/actions';
+import { OpenCodes } from '@/components/error-note';
 import { Loaded } from '@/components/loaded';
 import { LookAgain } from '@/components/look-again';
 import { Facts, PageHead, Panel } from '@/components/panel';
@@ -9,6 +10,7 @@ import { Money, StatusBadge, Time } from '@/components/values';
 import { attentionTitle, channelName, ORDER_STATUS, REFUND_STATUS } from '@/lib/codes';
 import { type Order, orderPath } from '@/lib/endpoints/orders';
 import { isOnItsWay } from '@/lib/on-its-way';
+import { codesOf } from '@/lib/purchase-note';
 import { useApi } from '@/lib/use-api';
 import { AttentionPanel } from './attention-panel';
 import { ItemPanel } from './item-panel';
@@ -18,13 +20,15 @@ import { ProfitPanel } from './profit-panel';
 export function OrderPage({ id }: { id: string }) {
   const order = useApi<Order>(orderPath(id));
   return (
-    <ActionArea reload={order.reload}>
-      <p className="mb-2">
-        <Link href="/orders">All orders</Link>
-      </p>
-      <Loaded request={order}>{(data) => <OrderView order={data} />}</Loaded>
-      <LookAgain isWaiting={!!order.data && isOnItsWay(order.data)} />
-    </ActionArea>
+    <OpenCodes value={order.data ? codesOf(order.data) : []}>
+      <ActionArea reload={order.reload}>
+        <p className="mb-2">
+          <Link href="/orders">All orders</Link>
+        </p>
+        <Loaded request={order}>{(data) => <OrderView order={data} />}</Loaded>
+        <LookAgain isWaiting={!!order.data && isOnItsWay(order.data)} />
+      </ActionArea>
+    </OpenCodes>
   );
 }
 
@@ -100,13 +104,13 @@ function RefundsPanel({ order: { refunds } }: { order: Order }) {
 }
 
 /** What needed attention before, and who has seen it. */
-function SeenPanel({ order: { acknowledged } }: { order: Order }) {
+function SeenPanel({ order }: { order: Order }) {
   return (
     <Panel title="Settled before">
       <ul className="space-y-2">
-        {acknowledged.map(({ code, by, at }, index) => (
+        {order.acknowledged.map(({ code, by, at }, index) => (
           <li key={index}>
-            {attentionTitle(code)}
+            {attentionTitle(code, codesOf(order))}
             <span className="block text-xs text-muted">
               {by?.name ?? 'Someone'}, <Time value={at} />
             </span>

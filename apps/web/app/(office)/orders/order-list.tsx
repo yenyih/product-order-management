@@ -37,7 +37,7 @@ const COLUMNS: Column<OrderRow>[] = [
     cell: ({ attention }) => (
       <ul className="min-w-56 space-y-0.5">
         {attention.map((code) => (
-          <li key={code}>{attentionTitle(code)}</li>
+          <li key={code}>{attentionTitle(code, attention)}</li>
         ))}
       </ul>
     ),

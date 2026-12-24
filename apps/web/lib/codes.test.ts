@@ -165,6 +165,26 @@ describe('errorText', () => {
     expect(lines).toEqual([codes.ATTENTION.PURCHASE_FAILED]);
   });
 
+  it.each(['CODE_NEEDS_WORK', 'CHANGED_SINCE'])(
+    'asks for the provider first in %s while it contradicts itself',
+    (code) => {
+      const linesWith = (details: string[], open: string[] = []) =>
+        codes.errorText(new ApiError(409, code, 'No', details), [], open).lines;
+      const askFirst = 'Ask the provider first: a purchase failed';
+      // The API names only what it was asked about, so the rest comes from the page.
+      expect(linesWith(['PURCHASE_FAILED'], ['PURCHASE_FAILED', 'ESIM_CONFLICT'])).toEqual([
+        askFirst,
+      ]);
+      expect(linesWith(['PURCHASE_FAILED', 'ESIM_CONFLICT'])).toEqual([
+        askFirst,
+        codes.ATTENTION.ESIM_CONFLICT,
+      ]);
+      expect(linesWith(['PURCHASE_FAILED'], ['PURCHASE_FAILED'])).toEqual([
+        codes.ATTENTION.PURCHASE_FAILED,
+      ]);
+    },
+  );
+
   it('says what is wrong with the input', () => {
     const details = [{ path: 'lines.0.buyerRefundMyr', message: 'Use text' }, null];
     const error = new ApiError(400, 'INVALID_INPUT', 'The request is not valid', details);

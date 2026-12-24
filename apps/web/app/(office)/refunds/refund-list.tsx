@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { type Column, DataTable } from '@/components/data-table';
 import { SelectField } from '@/components/field';
 import { FilterBar } from '@/components/filter-bar';
+import { FilterLink } from '@/components/filter-link';
 import { PageHead } from '@/components/panel';
 import { Money, StatusBadge, Time } from '@/components/values';
 import type { Page } from '@/lib/api';
@@ -50,7 +51,7 @@ const COLUMNS: Column<RefundRow>[] = [
 
 /** Starts with what the person can do something about. */
 export function RefundList() {
-  const { get, set, hrefWith, go } = useFilters();
+  const { get, set } = useFilters();
   const showsAll = get('view') === 'all';
   const orderNumber = get('orderNumber') ?? '';
   const refunds = useApi<Page<RefundRow>>(
@@ -62,7 +63,6 @@ export function RefundList() {
       cursor: get('cursor'),
     }),
   );
-  const allHref = hrefWith({ view: 'all', cursor: undefined });
   const isNarrowed = !!(orderNumber || get('status') || get('channel'));
   return (
     <>
@@ -71,14 +71,10 @@ export function RefundList() {
           aria-label="Which refunds"
           className="flex rounded-md border border-slate-300 bg-white p-0.5"
         >
-          <Tab
-            href={hrefWith({ view: undefined, cursor: undefined })}
-            isHere={!showsAll}
-            onGo={go}
-          >
+          <Tab view={undefined} isHere={!showsAll}>
             Needs me
           </Tab>
-          <Tab href={allHref} isHere={showsAll} onGo={go}>
+          <Tab view="all" isHere={showsAll}>
             All
           </Tab>
         </nav>
@@ -119,7 +115,7 @@ export function RefundList() {
           ) : (
             <>
               {isNarrowed ? 'None of these refunds needs you.' : 'No refund needs you right now.'}{' '}
-              <Link href={allHref}>See all refunds</Link>
+              <FilterLink changes={{ view: 'all', cursor: undefined }}>See all refunds</FilterLink>
             </>
           )
         }
@@ -128,31 +124,24 @@ export function RefundList() {
   );
 }
 
-/** A link, which goes through `useFilters` when it is followed in this tab. */
 function Tab({
-  href,
+  view,
   isHere,
-  onGo,
   children,
 }: {
-  href: string;
+  view: string | undefined;
   isHere: boolean;
-  onGo: (href: string) => void;
   children: string;
 }) {
   return (
-    <Link
-      href={href}
-      onNavigate={(event) => {
-        event.preventDefault();
-        onGo(href);
-      }}
-      aria-current={isHere ? 'page' : undefined}
+    <FilterLink
+      changes={{ view, cursor: undefined }}
+      isHere={isHere}
       className={`rounded px-3 py-1 font-medium hover:no-underline ${
         isHere ? 'bg-accent text-white' : 'text-slate-700 hover:bg-slate-100'
       }`}
     >
       {children}
-    </Link>
+    </FilterLink>
   );
 }

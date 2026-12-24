@@ -297,6 +297,46 @@ test('a tab pressed before the address has caught up is kept', async ({ page }) 
   await expect(all).toHaveAttribute('aria-current', 'page');
 });
 
+test('a filter changed while another page loads is kept, and so is the page', async ({ page }) => {
+  await logIn(page, 'admin');
+  // A list that always goes on, without 50 orders.
+  const cursors: (string | null)[] = [];
+  await page.route(/\/admin\/orders(\?|$)/, async (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    cursors.push(query.get('cursor'));
+    query.delete('cursor');
+    const response = await route.fetch({
+      url: `${new URL(route.request().url()).origin}/admin/orders?${query}`,
+    });
+    const answer = (await response.json()) as object;
+    await route.fulfill({ response, json: { ...answer, nextCursor: 'on' } });
+  });
+  await page.goto('/orders');
+  const next = page.getByRole('link', { name: 'Next page' });
+  // Still a link, for opening it elsewhere.
+  await expect(next).toHaveAttribute('href', '/orders?cursor=on');
+  let release = await holdNavigations(page);
+  await next.press('Enter');
+  // The list goes on before the address does.
+  await expect.poll(() => cursors).toContain('on');
+  await release();
+  await expect.poll(() => inAddress(page)).toEqual({ cursor: 'on' });
+
+  await page.goto('/orders');
+  release = await holdNavigations(page);
+  await next.click();
+  await page.getByLabel('Channel').selectOption('SHOPEE');
+  await next.click();
+  await page.getByLabel('Status').selectOption('PROCESSING');
+  await release();
+  // A cursor fits only the filters that it came with.
+  await expect.poll(() => inAddress(page)).toEqual({ channel: 'SHOPEE', status: 'PROCESSING' });
+  await next.click();
+  await expect
+    .poll(() => inAddress(page))
+    .toEqual({ channel: 'SHOPEE', status: 'PROCESSING', cursor: 'on' });
+});
+
 test('"back" wins over a change that has not arrived', async ({ page }) => {
   await logIn(page, 'admin');
   await page.getByLabel('Channel').selectOption('SHOPEE');

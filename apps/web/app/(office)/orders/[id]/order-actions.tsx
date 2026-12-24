@@ -21,6 +21,7 @@ import {
   type Unit,
 } from '@/lib/endpoints/orders';
 import { count } from '@/lib/format';
+import { attentionText } from '@/lib/purchase-note';
 import { useAction } from '@/lib/use-action';
 import { useReload } from '@/lib/use-api';
 
@@ -84,22 +85,23 @@ const factIdsOf = (shown: Attention[]) => shown.flatMap(({ facts }) => facts.map
 
 function AcknowledgeDialog({ order, attention }: { order: Order; attention: Attention }) {
   const { close } = useActions();
-  const [shown, setShown] = useState(attention);
-  const { code, explanation } = shown;
+  const [{ of, shown }, setShown] = useState({ of: order, shown: attention });
+  const { code } = shown;
+  const { title, explanation } = attentionText(of, shown);
   const reload = useReload<Order>(orderPath(order.id));
   return (
     <ActionDialog
-      title={attentionTitle(code)}
+      title={title}
       submit="Mark as settled"
       onSubmit={async () => {
         await orderCalls(order.id).acknowledge([{ code, factIds: factIdsOf([shown]) }]);
-        return `Settled: “${attentionTitle(code)}”.`;
+        return `Settled: “${title}”.`;
       }}
       latest={{
         reload,
         use: (now) => {
           const still = now.attention.find((each) => each.code === code);
-          if (still) setShown(still);
+          if (still) setShown({ of: now, shown: still });
           else close();
         },
       }}

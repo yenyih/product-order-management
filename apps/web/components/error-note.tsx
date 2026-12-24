@@ -1,9 +1,12 @@
 'use client';
 
-import { useState } from 'react';
+import { createContext, useContext, useState } from 'react';
 import { ApiError } from '@/lib/api';
 import { errorText } from '@/lib/codes';
 import { Button } from './button';
+
+/** What is open on the order that the page is about, for errors that name some of it. */
+export const OpenCodes = createContext<readonly string[]>([]);
 
 /**
  * What went wrong. If the page may be out of date, it offers to read it again, which leaves
@@ -22,7 +25,7 @@ export function ErrorNote({
 }) {
   const [busy, setBusy] = useState(false);
   const [hasFailed, setHasFailed] = useState(false);
-  const { text, lines } = errorText(error, atFields);
+  const { text, lines } = errorText(error, atFields, useContext(OpenCodes));
   const status = error instanceof ApiError ? error.status : null;
   const mayBeOld =
     status !== null && (status === 0 || status === 404 || status === 409 || status >= 500);

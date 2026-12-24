@@ -39,7 +39,7 @@ export function useFilters() {
   return {
     get: (name: string) => params.get(name) ?? undefined,
     hrefWith,
-    /** For a link to `hrefWith`: its `onNavigate` has to come here, so that later changes count it. */
+    /** For links to `hrefWith`: see FilterLink. */
     go,
     /** A cursor only fits the filters it came with, so the list starts again. */
     set: (changes: Record<string, string | undefined>) =>

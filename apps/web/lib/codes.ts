@@ -198,7 +198,16 @@ export const labelOf = (labels: Record<string, Label>, code: string): Label =>
   Object.hasOwn(labels, code) ? labels[code]! : [`Unknown (${code})`, 'neutral'];
 
 export const channelName = (channel: string) => lookUp(CHANNELS, channel);
-export const attentionTitle = (code: string) => lookUp(ATTENTION, code);
+
+/**
+ * `open`: every code that is open on the same order. While the provider contradicts itself, the eSIM
+ * it has reported may be the one of a failed purchase, so nothing may say to buy again.
+ */
+export const attentionTitle = (code: string, open: readonly string[] = []) =>
+  code === 'PURCHASE_FAILED' && open.includes('ESIM_CONFLICT')
+    ? 'Ask the provider first: a purchase failed'
+    : lookUp(ATTENTION, code);
+
 export const terminationText = (result: string) => lookUp(TERMINATION, result);
 export const profileText = (state: string) => lookUp(PROFILE_STATE, state);
 
@@ -327,11 +336,13 @@ function problemsOf(error: unknown): { path: string; message: string }[] {
 
 /**
  * An error of the API for staff. `lines` say more, such as what is wrong with the input, leaving out
- * what is shown `atFields`.
+ * what is shown `atFields`. `open`: the codes that are open on the order it is about, as the API
+ * names only those it was asked about.
  */
 export function errorText(
   error: unknown,
   atFields: readonly string[] = [],
+  open: readonly string[] = [],
 ): { text: string; lines: string[] } {
   if (!(error instanceof ApiError)) {
     return { text: 'Something went wrong on this page. Reload it, then try again.', lines: [] };
@@ -341,11 +352,11 @@ export function errorText(
   switch (code) {
     // Its own message names the codes.
     case 'CODE_NEEDS_WORK':
-      return { text: 'Something still has to be done first:', lines: attentionIn(parts) };
+      return { text: 'Something still has to be done first:', lines: attentionIn(parts, open) };
     case 'CHANGED_SINCE':
       return {
         text: 'This has changed since you opened it. Reload, and look again.',
-        lines: attentionIn(parts),
+        lines: attentionIn(parts, open),
       };
     case 'INVALID_INPUT':
       return {
@@ -359,4 +370,7 @@ export function errorText(
   }
 }
 
-const attentionIn = (codes: unknown[]) => codes.map((code) => attentionTitle(String(code)));
+function attentionIn(details: unknown[], open: readonly string[]): string[] {
+  const codes = details.map(String);
+  return codes.map((code) => attentionTitle(code, [...codes, ...open]));
+}

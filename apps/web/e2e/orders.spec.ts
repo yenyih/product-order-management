@@ -136,3 +136,39 @@ test('Operations confirms which eSIM Shopee refunds', async ({ page }) => {
   await expect(page.getByText('Confirmed: this refund is about eSIM 2.')).toBeVisible();
   await expect(page.getByText('The marketplace decides about this refund')).toBeVisible();
 });
+
+test('while the provider contradicts itself, nothing says to buy again', async ({ page }) => {
+  await mock('_scenario', { target: 'create', behaviour: 'issue_fail:4010' });
+  const order = await placeOrder({ status: 'NEEDS_ATTENTION' });
+  await logIn(page, 'admin');
+  // The real answers, with a conflict added: the mock provider never contradicts itself.
+  const conflict = { code: 'ESIM_CONFLICT', explanation: 'Two eSIMs.', facts: [], actions: [] };
+  await page.route(/\/admin\/orders\?/, async (route) => {
+    const response = await route.fetch();
+    const { items, ...rest } = (await response.json()) as { items: { attention: string[] }[] };
+    for (const { attention } of items) attention.push('ESIM_CONFLICT');
+    await route.fulfill({ response, json: { ...rest, items } });
+  });
+  await page.route(`**/admin/orders/${order.id}`, async (route) => {
+    const response = await route.fetch();
+    const { attention, ...rest } = (await response.json()) as { attention: object[] };
+    await route.fulfill({ response, json: { ...rest, attention: [...attention, conflict] } });
+  });
+  await page.route(`**/admin/orders/${order.id}/acknowledge`, (route) =>
+    route.fulfill({
+      status: 409,
+      json: { code: 'CHANGED_SINCE', message: 'Look again', details: ['PURCHASE_FAILED'] },
+    }),
+  );
+  const askFirst = 'Ask the provider first: a purchase failed';
+  await page.goto(`/orders?search=${order.orderNumber}`);
+  await expect(page.getByRole('row').filter({ hasText: order.orderNumber })).toContainText(askFirst);
+  await expect(page.getByRole('table')).not.toContainText('Buy again');
+
+  await page.goto(`/orders/${order.id}`);
+  await page.getByRole('button', { name: 'Mark as settled' }).click();
+  const dialog = page.getByRole('dialog', { name: askFirst });
+  await dialog.getByRole('button', { name: 'Mark as settled' }).click();
+  await expect(dialog.getByRole('alert')).toContainText(askFirst);
+  await expect(dialog).not.toContainText(/buy again|try again/i);
+});

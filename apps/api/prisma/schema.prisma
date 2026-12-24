@@ -153,6 +153,8 @@ model Listing {
   /// When it was last asked to create the item. Saved before the call: from then on there may be one,
   /// also if nobody told us. Only a definite refusal of that call clears it.
   createSentAt            DateTime?     @db.Timestamptz(3)
+  /// The marketplace refused to create the item because it exists, and no lookup has shown it since.
+  isSaidToExist           Boolean       @default(false)
   /// One job at a time tells the marketplace something, so that nothing old arrives after the new.
   pushLeasedUntil         DateTime?     @db.Timestamptz(3)
   /// Since when the marketplace gives no answer to prices. The 24 hours until they are given up

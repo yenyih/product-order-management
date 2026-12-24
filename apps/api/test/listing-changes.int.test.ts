@@ -440,11 +440,10 @@ describe('archiving', () => {
   it('that fails for 24 hours is shown, and staff can start it again', async () => {
     const id = await live();
     await archive(id, 2);
-    // For the lookup, and then for the call itself.
+    // For the call that takes it off sale, which comes first.
     await mocks.scenario('shopee.products', 'fail');
     expect(await failure(id)).toBeInstanceOf(RetryLater);
     later(25 * HOUR);
-    await mocks.scenario('shopee.products', 'success', 2);
     await mocks.scenario('shopee.products', 'refused');
     expect(await failure(id)).toBeInstanceOf(UnrecoverableError);
     expect((await itemOf(id))!.onSale).toBe(true);

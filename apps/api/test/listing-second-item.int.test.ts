@@ -2,7 +2,7 @@
 import { Logger } from '@nestjs/common';
 import { UnrecoverableError } from 'bullmq';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Marketplace } from '../src/channels/channel-adapter.js';
+import { type Marketplace, MarketplaceError } from '../src/channels/channel-adapter.js';
 import { ChannelAdapters } from '../src/channels/channels.module.js';
 import { ListingLeases } from '../src/channels/listing-leases.js';
 import { Clock } from '../src/clock.js';
@@ -404,6 +404,66 @@ describe('a create that is refused because the SKUs exist', () => {
     await worker.runAllJobs();
     expect((await row(id)).status).toBe('LIVE');
   });
+
+  /** Lazada says so eleven minutes after it made the item, and goes on hiding it. */
+  const saidToExist = async () => {
+    const id = await lostAnswer('LAZADA');
+    at(11 * MINUTE);
+    expect(await run(id)).toBeInstanceOf(RetryLater);
+    return id;
+  };
+
+  it('is remembered when a new cost breaks a limit', async () => {
+    const id = await saidToExist();
+    await db.listing.update({ where: { id }, data: { limitBreach: true } });
+    at(22 * MINUTE);
+    expect(await run(id)).toBeInstanceOf(RetryLater);
+    expect((await row(id)).status).toBe('PUBLISHING');
+    at(25 * HOUR);
+    expect(await run(id)).toBeInstanceOf(UnrecoverableError);
+    expect(await row(id)).toMatchObject({
+      status: 'PUBLISHING',
+      marketplaceStatus: 'FAILED',
+      marketplaceError: expect.stringMatching(/check at the marketplace/i),
+      isSaidToExist: true,
+    });
+    // Without the breach, publishing again makes none either.
+    await db.listing.update({ where: { id }, data: { limitBreach: false } });
+    await act(id, 'publish');
+    at(26 * HOUR);
+    expect(await run(id)).toBeInstanceOf(RetryLater);
+    expect(await creates('LAZADA')).toBe(2);
+    await expectSafe(id);
+
+    await isLate('LAZADA', false);
+    at(27 * HOUR);
+    await worker.runAllJobs();
+    expect(await row(id)).toMatchObject({ status: 'LIVE', isSaidToExist: false });
+  });
+
+  it('is remembered when the listing is archived', async () => {
+    const id = await saidToExist();
+    await db.listing.update({ where: { id }, data: { pushLeasedUntil: null } });
+    await act(id, 'archive');
+    at(13 * MINUTE);
+    expect(await run(id)).toBeInstanceOf(RetryLater);
+    at(24 * MINUTE);
+    expect(await run(id)).toBeInstanceOf(RetryLater);
+    expect((await row(id)).marketplaceStatus).toBe('PENDING');
+    at(26 * HOUR);
+    expect(await run(id)).toBeInstanceOf(UnrecoverableError);
+    expect(await row(id)).toMatchObject({
+      marketplaceStatus: 'FAILED',
+      marketplaceError: expect.stringMatching(/check at the marketplace/i),
+    });
+    await act(id, 'sync');
+    expect((await row(id)).isSaidToExist).toBe(true);
+    await isLate('LAZADA', false);
+    at(27 * HOUR);
+    await worker.runAllJobs();
+    expect((await items('LAZADA')).map(([, { onSale }]) => onSale)).toEqual([false]);
+    expect(await row(id)).toMatchObject({ marketplaceStatus: 'SYNCED', isSaidToExist: false });
+  });
 });
 
 describe.each(MARKETPLACES)('two items for one listing, on %s', (channel) => {
@@ -439,7 +499,7 @@ describe.each(MARKETPLACES)('two items for one listing, on %s', (channel) => {
     const id = await live();
     await change(channel, (await row(id)).externalItemId!, { copy: true });
     await act(id, 'archive');
-    await answers(channel, ...Array<string>(channel === 'SHOPEE' ? 4 : 1).fill('success'), 'fail');
+    await answers(channel, 'fail');
     expect(await run(id)).toBeInstanceOf(RetryLater);
     expect(await onSale()).toHaveLength(1);
     const { calls } = await mocks.marketplaceState(nameOf(channel));
@@ -451,7 +511,7 @@ describe.each(MARKETPLACES)('two items for one listing, on %s', (channel) => {
     const id = await live();
     await change(channel, (await row(id)).externalItemId!, { copy: true });
     await act(id, 'archive');
-    // The lookup and the first of them, and then the second.
+    // The first of them and the lookup, and then the second.
     await answers(channel, ...Array<string>(channel === 'SHOPEE' ? 5 : 2).fill('success'), 'fail');
     const logged = warnings();
     expect(await run(id)).toBeInstanceOf(RetryLater);
@@ -463,6 +523,37 @@ describe.each(MARKETPLACES)('two items for one listing, on %s', (channel) => {
     await worker.runAllJobs();
     expect(await onSale()).toEqual([]);
     expect(count + loggedAgain()).toBe(1);
+  });
+
+  it('do not keep the known one on sale while the search for others fails', async () => {
+    const id = await live();
+    const { externalItemId } = await row(id);
+    const copyId = await change(channel, externalItemId!, { copy: true });
+    await act(id, 'archive');
+    vi.spyOn(adapterOf(channel), 'findListing').mockRejectedValueOnce(
+      new MarketplaceError('search', 'HTTP 500'),
+    );
+    expect(await run(id)).toBeInstanceOf(RetryLater);
+    expect(await onSale()).toEqual([copyId]);
+    expect((await row(id)).marketplaceStatus).toBe('PENDING');
+    at(61_000);
+    await worker.runAllJobs();
+    expect(await onSale()).toEqual([]);
+    expect((await row(id)).marketplaceStatus).toBe('SYNCED');
+  });
+
+  it('are left as they are while our own is not on sale', async () => {
+    const id = await live();
+    const { externalItemId, version } = await row(id);
+    const copyId = await change(channel, externalItemId!, { copy: true });
+    await change(channel, externalItemId!, { status: channel === 'SHOPEE' ? 'BANNED' : 'Suspended' });
+    await listings.put(id, version, grid({ channel, title: 'New' }));
+    await worker.runAllJobs();
+    expect(await onSale()).toEqual([copyId]);
+    const { marketplaceError } = await row(id);
+    expect(marketplaceError).toContain('2 items');
+    expect(marketplaceError).toContain(`${externalItemId} is blocked`);
+    expect(marketplaceError).not.toContain('Only');
   });
 
   it('leave the most complete one on sale when it goes live', async () => {

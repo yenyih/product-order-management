@@ -37,8 +37,8 @@ export interface ChannelAdapter {
    * the marketplace's own id for each of our SKUs. Waits for `betweenCalls` with the item's id
    * before each call after the one that created it, and stops if that throws. Throws
    * ListingRefusedError if the marketplace won't take the listing, however often it is sent.
-   * Nothing is on sale then. After any other error, there may be an item: also if it refuses to
-   * create one because our SKUs exist. An item that is found on sale keeps its title.
+   * Nothing is on sale then. After any other error, there may be an item. After an
+   * ItemExistsError, there is one. An item that is found on sale keeps its title.
    */
   publishListing(
     listing: PublishInput,
@@ -200,6 +200,11 @@ export class MessageRefusedError extends MarketplaceError {
 /** The marketplace won't take a listing or a change to it. Sending it again doesn't help. */
 export class ListingRefusedError extends MarketplaceError {
   override name = 'ListingRefusedError';
+}
+
+/** It won't create an item because our SKUs exist: there is one, whether a lookup shows it or not. */
+export class ItemExistsError extends MarketplaceError {
+  override name = 'ItemExistsError';
 }
 
 /** An order that must not be bought for. Asking again gives the same answer. */

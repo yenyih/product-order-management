@@ -5,6 +5,7 @@ import { AuditModule } from '../audit/audit.module.js';
 import { AuditService } from '../audit/audit.service.js';
 import {
   type ChannelAdapter,
+  ItemExistsError,
   ListingRefusedError,
   type ListingRef,
   type Marketplace,
@@ -137,11 +138,11 @@ export class PublishHandler implements OnModuleInit {
   /**
    * An item may exist from the moment that a create is sent, whatever we hear of it. Until ten
    * minutes later, when a lookup would show it, nothing is created and the listing keeps its
-   * products.
+   * products. The same goes for as long as the marketplace says that there is one.
    */
   private async publish(lease: Lease, job: Job): Promise<Failure> {
     const input = await this.inputOf(job);
-    const { limitBreach } = job.listing;
+    const { limitBreach, isSaidToExist } = job.listing;
     lease.hasSent = true;
     let found: MarketplaceItem | null;
     let item: PublishedItem;
@@ -149,12 +150,13 @@ export class PublishHandler implements OnModuleInit {
     let isMade = false;
     try {
       // First of all: an earlier try may have made it without telling us.
-      found = await this.lookUp(job);
+      found = await this.lookUp(lease, job);
       isMade = found !== null;
       if (found) {
         const problem = limitBreach ? BREACH_WITH_ITEM : misfitOf(input, found);
         if (problem) return await this.hold(lease, job, found.externalItemId, problem);
       } else {
+        if (isSaidToExist) return await this.postpone(lease, job, saidToExist());
         if (wasJustCreated(lease, job)) {
           const reason = 'an earlier try may have made the item, which is not found yet';
           return await this.postpone(lease, job, new MarketplaceError('lookup', reason));
@@ -166,7 +168,10 @@ export class PublishHandler implements OnModuleInit {
       }
       await this.leases.renew(lease);
       // The first call then creates the item.
-      if (!found) await this.saveCreateSent(lease);
+      if (!found) {
+        // Saved before the call: whatever happens afterwards, it is known that it was sent.
+        await this.saveNow(lease, { createSentAt: this.leases.now(lease) });
+      }
       item = await this.adapterOf(job).publishListing(input, found, (id) => {
         isMade = true;
         job.ref.externalItemId = id;
@@ -174,9 +179,10 @@ export class PublishHandler implements OnModuleInit {
       });
     } catch (error) {
       if (!(error instanceof MarketplaceError)) throw error;
-      if (error instanceof ListingRefusedError && !(await this.mayExist(job, isMade))) {
+      if (error instanceof ListingRefusedError && !(await this.mayExist(lease, job, isMade))) {
         return this.refuse(lease, job, reasonFor(error), { isCreateRefused: !isMade });
       }
+      if (error instanceof ItemExistsError) await this.saveNow(lease, { isSaidToExist: true });
       return this.postpone(lease, job, error);
     }
     return this.saveLive(lease, job, input, item, found !== null);
@@ -187,8 +193,13 @@ export class PublishHandler implements OnModuleInit {
   }
 
   /** There should be one item at most. If not, that is logged once, and shown to staff. */
-  private async lookUp(job: Job): Promise<MarketplaceItem | null> {
+  private async lookUp(lease: Lease, job: Job): Promise<MarketplaceItem | null> {
     const found = await this.adapterOf(job).findListing(job.ref);
+    if (found && job.listing.isSaidToExist) {
+      // With its id, so that it is found from now on.
+      const { externalItemId } = found;
+      await this.saveNow(lease, { isSaidToExist: false, externalItemId });
+    }
     if (!found || found.duplicates.length === 0) return found;
     const { id, marketplaceError } = job.listing;
     const ids = allOf(found).map(({ externalItemId }) => externalItemId).sort();
@@ -201,11 +212,17 @@ export class PublishHandler implements OnModuleInit {
     return found;
   }
 
-  /** On its own, and before the call: whatever happens afterwards, it is known that it was sent. */
-  private async saveCreateSent(lease: Lease): Promise<void> {
+  /** In a statement of its own, so that it lasts whatever becomes of the job. */
+  private async saveNow(
+    lease: Lease,
+    data: Pick<
+      Prisma.ListingUpdateManyMutationInput,
+      'createSentAt' | 'externalItemId' | 'isSaidToExist'
+    >,
+  ): Promise<void> {
     const { count } = await this.db.listing.updateMany({
       where: { id: lease.listingId, pushLeasedUntil: lease.until },
-      data: { createSentAt: this.leases.now(lease) },
+      data,
     });
     if (count === 0) throw new LeaseLostError();
   }
@@ -262,9 +279,9 @@ export class PublishHandler implements OnModuleInit {
    * item without variations isn't: it was made by us, and stays off sale until it is completed. If
    * the lookup fails, nobody knows.
    */
-  private async mayExist(job: Job, isMade: boolean): Promise<boolean> {
+  private async mayExist(lease: Lease, job: Job, isMade: boolean): Promise<boolean> {
     try {
-      const found = await this.lookUp(job);
+      const found = await this.lookUp(lease, job);
       if (!found) return false;
       return !isMade || found.state !== 'OFF_SALE' || Object.keys(found.skus).length > 0;
     } catch (error) {
@@ -321,22 +338,25 @@ export class PublishHandler implements OnModuleInit {
 
   // ---------------------------------------------------------------- Changes
 
-  /** Sends the title, and takes any further item of the listing off sale. */
+  /** Sends the title. If our item is on sale, any further one is taken off sale. */
   private async update(lease: Lease, job: Job): Promise<Failure> {
     const { id, title } = job.listing;
     const externalItemId = job.listing.externalItemId!;
     lease.hasSent = true;
     let refusal: ListingRefusedError | null;
+    let state: MarketplaceItem['state'] | undefined;
     try {
       refusal = await this.adapterOf(job)
         .changeTitle(externalItemId, title)
         .then(() => null, refusalOnly);
       await this.leases.renew(lease);
-      const found = await this.lookUp(job);
-      const isOurs = (item: { externalItemId: string }) => item.externalItemId === externalItemId;
-      // If ours is gone, another one is not a further one.
-      const others = allOf(found).some(isOurs) ? allOf(found).filter((each) => !isOurs(each)) : [];
-      await this.takeAllOffSale(lease, job, onSale(others));
+      const all = allOf(await this.lookUp(lease, job));
+      state = all.find((item) => item.externalItemId === externalItemId)?.state;
+      if (state === 'ON_SALE') {
+        const others = all.filter((item) => item.externalItemId !== externalItemId);
+        const failure = await this.takeAllOffSale(lease, job, onSale(others));
+        if (failure) return await this.postpone(lease, job, failure);
+      }
     } catch (error) {
       if (!(error instanceof MarketplaceError)) throw error;
       return this.postpone(lease, job, error);
@@ -348,31 +368,41 @@ export class PublishHandler implements OnModuleInit {
         await this.record(tx, id, 'listing.refused', reason);
         return null;
       }
-      const marketplaceError = job.duplicates && textOf(job, `Only ${externalItemId} is on sale`);
+      const marketplaceError = job.duplicates && textOf(job, standingOf(externalItemId, state));
       await tx.listing.update({ where: { id }, data: { ...SYNCED, marketplaceError } });
       return null;
     });
   }
 
   /**
-   * No error is final here, not even a refusal: the item is still on sale. Nobody may have told us
-   * its id, so it is looked up.
+   * No error is final here, not even a refusal: the item is still on sale. The one that we know
+   * comes first, so that it doesn't wait for a search. Nobody may have told us of it, or of others,
+   * so they are looked up.
    */
   private async takeOffSale(lease: Lease, job: Job): Promise<Failure> {
-    const { id, externalItemId: knownId } = job.listing;
+    const { id, externalItemId: knownId, isSaidToExist } = job.listing;
+    const isKnown = (item: { externalItemId: string }) => item.externalItemId === knownId;
     lease.hasSent = true;
     let found: MarketplaceItem | null;
+    let failure: MarketplaceError | null = null;
     try {
-      found = await this.lookUp(job);
-      const isFound = allOf(found).some(({ externalItemId }) => externalItemId === knownId);
-      // Also one that isn't found: the marketplace has to say that it is gone.
-      const open = [...onSale(allOf(found)), ...(knownId && !isFound ? [knownId] : [])];
-      await this.takeAllOffSale(lease, job, open);
+      failure = await this.takeAllOffSale(lease, job, knownId ? [knownId] : []);
+      await this.leases.renew(lease);
+      found = await this.lookUp(lease, job);
+      const all = allOf(found);
+      // It was off sale already, which some calls may refuse to do again.
+      if (all.find(isKnown)?.state === 'OFF_SALE') failure = null;
+      const others = onSale(all.filter((item) => !isKnown(item)));
+      failure = (await this.takeAllOffSale(lease, job, others)) ?? failure;
     } catch (error) {
       if (!(error instanceof MarketplaceError)) throw error;
-      return this.postpone(lease, job, error);
+      return this.postpone(lease, job, failure ?? error);
     }
-    if (!found && (!knownId || wasJustCreated(lease, job))) return this.lookAgain(lease, job);
+    if (failure) return this.postpone(lease, job, failure);
+    if (!found) {
+      if (isSaidToExist) return this.postpone(lease, job, saidToExist());
+      if (!knownId || wasJustCreated(lease, job)) return this.lookAgain(lease, job);
+    }
     return this.save(lease, job, async (tx) => {
       const externalItemId = found?.externalItemId ?? knownId;
       const marketplaceError = job.duplicates && textOf(job, 'None of them is on sale any more');
@@ -384,16 +414,19 @@ export class PublishHandler implements OnModuleInit {
     });
   }
 
-  /** Tries all of them, also if one fails. */
-  private async takeAllOffSale(lease: Lease, job: Job, itemIds: string[]): Promise<void> {
+  /** Tries all of them, also if one fails. Returns the first error. */
+  private async takeAllOffSale(
+    lease: Lease,
+    job: Job,
+    itemIds: string[],
+  ): Promise<MarketplaceError | null> {
     const errors = await inOrder(itemIds, async (itemId) => {
       await this.leases.renew(lease);
       return this.adapterOf(job)
         .takeOffSale(itemId)
         .then(() => null, marketplaceErrorOnly);
     });
-    const failed = errors.find((error) => error !== null);
-    if (failed) throw failed;
+    return errors.find((error) => error !== null) ?? null;
   }
 
   /** An item that was just made may not be found yet. So it has to be missing twice. */
@@ -475,7 +508,10 @@ export class PublishHandler implements OnModuleInit {
       const reason = reasonFor(error);
       if (failure instanceof UnrecoverableError) {
         const last = `Given up after 24 hours: ${reason}`;
-        await tx.listing.update({ where: { id }, data: { ...failedWith(textOf(job, last)), pushLeasedUntil } });
+        await tx.listing.update({
+          where: { id },
+          data: { ...failedWith(textOf(job, last)), pushLeasedUntil },
+        });
         await this.record(tx, id, 'listing.given_up', last);
         return failure;
       }
@@ -558,6 +594,21 @@ const reasonFor = ({ message, detail }: MarketplaceError) =>
 /** Whether an item may exist that a lookup made in this job doesn't show yet. */
 const wasJustCreated = ({ startedAt }: Lease, { listing: { createSentAt } }: Job) =>
   createSentAt !== null && startedAt.getTime() - createSentAt.getTime() < LOOK_AGAIN_MS;
+
+const saidToExist = () =>
+  new MarketplaceError(
+    'lookup',
+    'the marketplace says that an item with these SKUs exists, but does not show it. Check at the ' +
+      'marketplace whether it is on sale',
+  );
+
+/** How our own item of several stands, and so what became of the others. */
+function standingOf(itemId: string, state: MarketplaceItem['state'] | undefined): string {
+  if (state === 'ON_SALE') return `Only ${itemId} is on sale`;
+  const words = { BLOCKED: 'is blocked by the marketplace', OFF_SALE: 'is off sale' };
+  const standing = state ? words[state] : 'was not found';
+  return `Our item ${itemId} ${standing}, so the others were left as they are`;
+}
 
 /** Why the item can't be this listing's, if so. One without any SKUs can still be completed. */
 function misfitOf({ variations }: PublishInput, { skus }: MarketplaceItem): string | null {

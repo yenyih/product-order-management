@@ -11,6 +11,7 @@ import {
   byCompleteness,
   type ChannelAdapter,
   firstOf,
+  ItemExistsError,
   hasAllSkus,
   ListingRefusedError,
   type ListingRef,
@@ -421,8 +422,9 @@ export class ShopeeAdapter implements ChannelAdapter {
       original_price: priceNumber(variations[0]!.priceMyr),
       seller_stock: [{ stock: STOCK }],
     }).catch((error: unknown) => {
-      // That is an item of ours which we don't know yet, and no refusal.
-      if (error instanceof MarketplaceError && saysSkuExists(error)) throw error;
+      if (error instanceof MarketplaceError && saysSkuExists(error)) {
+        throw new ItemExistsError(error.call, error.reason, error.code, error.detail);
+      }
       return refuseListing(error);
     });
     return read(name, z.object({ item_id: idText }), item).item_id;
@@ -752,8 +754,8 @@ const PASSING_ERRORS = new Set([
 
 /**
  * UNCONFIRMED: which errors of v2.product.update_price are not about the prices. Besides those that
- * pass, internal errors among them, that is our access to the shop, until someone restores it, and a code that we can't read. Any
- * other counts as a refusal.
+ * pass, internal errors among them, that is our access to the shop, until someone restores it, and a
+ * code that we can't read. Any other counts as a refusal.
  */
 const NOT_ABOUT_PRICES = new Set([
   ...PASSING_ERRORS,

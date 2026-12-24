@@ -12,6 +12,7 @@ import {
   byCompleteness,
   type ChannelAdapter,
   firstOf,
+  ItemExistsError,
   ListingRefusedError,
   type ListingRef,
   MalformedPushError,
@@ -478,8 +479,9 @@ export class LazadaAdapter implements ChannelAdapter {
     };
     const reply = await this.post(name, { payload: JSON.stringify(payload) }).catch(
       (error: unknown) => {
-        // That is an item of ours which we don't know yet, and no refusal.
-        if (error instanceof MarketplaceError && error.code === SKU_EXISTS) throw error;
+        if (error instanceof MarketplaceError && error.code === SKU_EXISTS) {
+          throw new ItemExistsError(error.call, error.reason, error.code, error.detail);
+        }
         return refuseListing(error);
       },
     );
@@ -492,8 +494,9 @@ export class LazadaAdapter implements ChannelAdapter {
   /**
    * /products/get with `sku_seller_list`, and /product/item/get for a known id that this doesn't
    * show; by its description, the latter no longer takes a seller SKU. UNCONFIRMED: how soon a new
-   * product is found, and whether the latter gives a SkuId for each SKU. The description of the calls for products was read in a public SDK
-   * (github.com/xKeNcHii/lazada-sdk, docs/api/product-api.md), as Lazada's own pages need a browser.
+   * product is found, and whether the latter gives a SkuId for each SKU. The description of the
+   * calls for products was read in a public SDK (github.com/xKeNcHii/lazada-sdk,
+   * docs/api/product-api.md), as Lazada's own pages need a browser.
    */
   async findListing({ skus, externalItemId }: ListingRef): Promise<MarketplaceItem | null> {
     const products = await this.productsWith(skus);

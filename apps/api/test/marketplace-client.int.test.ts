@@ -526,7 +526,7 @@ describe.each(KITS)('$channel client', (kit) => {
       );
       const error = await adapter.publishListing(listing).catch((failure: unknown) => failure);
       fetched.mockRestore();
-      expect(error).toMatchObject({ name: 'MarketplaceError' });
+      expect(error).toMatchObject({ name: 'ItemExistsError' });
     });
 
     it('creates nothing for one that is complete', async () => {

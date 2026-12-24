@@ -412,6 +412,9 @@ model EsimPurchase {
   /// When we learnt that the provider sold this eSIM although the purchase is marked as FAILED. Only
   /// while another attempt that was sent keeps it from being reopened. Nothing may be bought then.
   boughtLateAt         DateTime?      @db.Timestamptz(3)
+  /// When the provider itself said that it couldn't issue the order. Null if only we gave up on it,
+  /// so what the provider said before this can't bring the purchase back.
+  failureReportedAt    DateTime?      @db.Timestamptz(3)
   resolvedAt           DateTime?      @db.Timestamptz(3)
   createdAt            DateTime       @default(now()) @db.Timestamptz(3)
   updatedAt            DateTime       @default(now()) @updatedAt @db.Timestamptz(3)

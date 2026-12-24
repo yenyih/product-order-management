@@ -12,8 +12,8 @@ import { refreshOrder } from './purchase-attention.js';
 export interface Sale {
   id: string;
   orderNo: string;
-  /** The purchase's order number as it was before the provider was asked. */
-  knownOrderNo: string | null;
+  /** From the purchase, as it was before the provider was asked. */
+  known: Pick<EsimPurchase, 'providerOrderNo' | 'failureReportedAt'>;
 }
 
 /** One unit whose order, row and purchases are locked. */
@@ -62,15 +62,19 @@ export class LatePurchaseService {
     const saved = await this.inLockedUnit(unitId, async (locked) => {
       const { tx, orderId, attempts, now } = locked;
       const news = sales.filter((sale) => {
-        const { status, boughtLateAt, providerOrderNo } = attempts.find(({ id }) => id === sale.id)!;
-        // Otherwise it is resolved, or someone else has saved the same proof. A new order number
-        // means that a webhook has reported the order as failed since the provider was asked.
-        return status === 'FAILED' && !boughtLateAt && providerOrderNo === sale.knownOrderNo;
+        const purchase = attempts.find(({ id }) => id === sale.id)!;
+        // Otherwise it is resolved, or someone else has saved the same proof.
+        if (purchase.status !== 'FAILED' || purchase.boughtLateAt) return false;
+        // Otherwise the provider has reported the order as failed since it was asked.
+        return (
+          purchase.providerOrderNo === sale.known.providerOrderNo &&
+          purchase.failureReportedAt?.getTime() === sale.known.failureReportedAt?.getTime()
+        );
       });
       if (news.length === 0) return null;
       await tx.$executeRaw`
         UPDATE "EsimPurchase" p SET "providerOrderNo" = sale.order_no,
-          "boughtLateAt" = ${now}::timestamptz, "updatedAt" = now()
+          "boughtLateAt" = ${now}::timestamptz, "failureReportedAt" = NULL, "updatedAt" = now()
         FROM unnest(
           ${news.map((sale) => sale.id)}::uuid[], ${news.map((sale) => sale.orderNo)}::text[]
         ) AS sale(id, order_no)
@@ -126,7 +130,13 @@ export class LatePurchaseService {
     await cancelUnsent(locked, purchaseId);
     await tx.esimPurchase.update({
       where: { id: purchaseId },
-      data: { status: 'SUCCEEDED', failureCode: null, boughtLateAt: null, resolvedAt: now },
+      data: {
+        status: 'SUCCEEDED',
+        failureCode: null,
+        failureReportedAt: null,
+        boughtLateAt: null,
+        resolvedAt: now,
+      },
     });
     const { count: surplus } = await tx.esimPurchase.updateMany({
       where: { unitId, boughtLateAt: { not: null } },

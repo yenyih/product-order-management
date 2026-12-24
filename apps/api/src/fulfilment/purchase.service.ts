@@ -69,8 +69,9 @@ interface Attempt {
   id: string;
   unitId: string;
   channelOrderNo: string;
-  /** Null, as only a purchase without one has work left. */
+  /** Both null, as otherwise it has no work left. */
   providerOrderNo: null;
+  failureReportedAt: null;
   idempotencyKey: string;
   productCode: string;
   /** Tells whether another run has sent it since. */
@@ -84,7 +85,10 @@ interface Attempt {
   deadline: number;
 }
 
-type PurchaseRef = Pick<EsimPurchase, 'id' | 'unitId' | 'channelOrderNo' | 'providerOrderNo'>;
+type PurchaseRef = Pick<
+  EsimPurchase,
+  'id' | 'unitId' | 'channelOrderNo' | 'providerOrderNo' | 'failureReportedAt'
+>;
 
 /**
  * Buys one eSIM per unit. Buying twice is the worst outcome, so a purchase keeps its idempotency
@@ -223,7 +227,13 @@ export class PurchaseService {
       if (!isNew && !isUnknown) return null;
 
       const { productCode } = unit.orderItem.product!;
-      const unsent = { ...purchase, providerOrderNo: null, productCode, deadline };
+      const unsent = {
+        ...purchase,
+        providerOrderNo: null,
+        failureReportedAt: null,
+        productCode,
+        deadline,
+      };
       // Not cancelled here: that can reopen another purchase, which needs the order's lock first.
       if (isNew && isCovered(purchase, attempts)) return { ...unsent, next: 'CANCEL' };
       const isClaimable = unit.status === (isNew ? 'PENDING' : 'PURCHASING') && !unit.deliveryHold;
@@ -306,9 +316,9 @@ export class PurchaseService {
   private async saveAccepted(purchase: PurchaseRef, providerOrderNo: string): Promise<void> {
     const { id } = purchase;
     if (await this.saveOrderNo(id, providerOrderNo)) return;
-    const { status, providerOrderNo: known } = await this.db.esimPurchase.findUniqueOrThrow({
+    const { status, ...known } = await this.db.esimPurchase.findUniqueOrThrow({
       where: { id },
-      select: { status: true, providerOrderNo: true },
+      select: { status: true, providerOrderNo: true, failureReportedAt: true },
     });
     if (status !== 'FAILED') return;
     // Either we gave up too early, or the webhook has already reported that the accepted order
@@ -317,9 +327,9 @@ export class PurchaseService {
       if (error instanceof ProviderError) return null;
       throw error;
     });
-    if (order) return this.saveFound({ ...purchase, providerOrderNo: known }, order);
-    // Without an answer the reply is proof enough, unless a webhook has brought the number.
-    if (known !== null) return;
+    if (order) return this.saveFound({ ...purchase, ...known }, order);
+    // Without an answer the reply is proof enough, unless a webhook has reported the failure since
+    // the send: `purchase` is from before it, so that is noticed.
     await this.late.saveLatePurchases(purchase.unitId, [saleOf(purchase, providerOrderNo)]);
   }
 
@@ -341,7 +351,7 @@ export class PurchaseService {
     await this.late.inLockedUnit(unitId, async ({ tx, orderId, now }) => {
       const { count } = await tx.esimPurchase.updateMany({
         where: { id, status: 'FAILED' },
-        data: { providerOrderNo, boughtLateAt: null },
+        data: { providerOrderNo, boughtLateAt: null, failureReportedAt: now },
       });
       if (count > 0) await refreshOrder(tx, orderId, now);
     });
@@ -398,11 +408,7 @@ export class PurchaseService {
 const isCovered = ({ id }: { id: string }, attempts: EsimPurchase[]) =>
   attempts.some((each) => each.id !== id && (each.boughtLateAt !== null || isSentAndLive(each)));
 
-const saleOf = ({ id, providerOrderNo }: PurchaseRef, orderNo: string): Sale => ({
-  id,
-  orderNo,
-  knownOrderNo: providerOrderNo,
-});
+const saleOf = ({ id, ...known }: PurchaseRef, orderNo: string): Sale => ({ id, orderNo, known });
 
 /**
  * What comes after the unit's failed attempts. Throws RetryRefusedError if nothing may. `toLookUp`
@@ -433,11 +439,16 @@ async function nextAttempt(tx: Tx, unitId: string) {
   if (channelOrderNo.length > MAX_CHANNEL_ORDER_NO) {
     throw new RetryRefusedError('ORDER_NUMBER_TOO_LONG');
   }
-  // A failed one with an order number, but without late proof, is one that the provider reported as
-  // failed itself. The latest is asked about even so: its order decides whether we buy again.
+  // The provider has said itself that it couldn't issue one with `failureReportedAt`, or with an
+  // order number but no late proof. The latest is asked about even so: its order decides whether we
+  // buy again.
   const toLookUp = unit.purchases
     .filter((each) => each.status === 'FAILED')
-    .filter((each) => each.id === latest.id || each.providerOrderNo === null)
+    .filter(
+      (each) =>
+        each.id === latest.id ||
+        (each.providerOrderNo === null && each.failureReportedAt === null),
+    )
     .reverse();
   return { toLookUp, attemptNo, channelOrderNo, costUsd: unit.orderItem.product!.netPriceUsd };
 }

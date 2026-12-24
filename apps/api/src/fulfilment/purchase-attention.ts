@@ -19,6 +19,13 @@ const delayedOrders = (now: Date) => {
            AND u.status = 'PENDING' AND NOT u."deliveryHold")`;
 };
 
+/** Whether a purchase of this order waits too long. */
+export async function hasDelay(tx: Tx, orderId: string, now: Date): Promise<boolean> {
+  const [row] = await tx.$queryRaw<[{ delayed: boolean }]>`
+    SELECT ${orderId}::uuid IN (${delayedOrders(now)}) AS delayed`;
+  return row.delayed;
+}
+
 /** Up to `limit` orders that wait too long and aren't flagged, out of `among` if given. */
 export async function findUnflaggedDelays(
   tx: Tx,
@@ -44,9 +51,7 @@ export async function refreshOrder(
   now: Date,
   add: AttentionReason[] = [],
 ): Promise<void> {
-  const [holds] = await tx.$queryRaw<
-    [{ failed: boolean; late: boolean; surplus: boolean; delayed: boolean }]
-  >`
+  const [holds] = await tx.$queryRaw<[{ failed: boolean; late: boolean; surplus: boolean }]>`
     WITH unit AS (
       SELECT u.id, u.status FROM "EsimUnit" u JOIN "OrderItem" i ON i.id = u."orderItemId"
       WHERE i."orderId" = ${orderId}::uuid
@@ -55,12 +60,11 @@ export async function refreshOrder(
     )
     SELECT EXISTS (SELECT 1 FROM unit WHERE status = 'FAILED') AS failed,
       EXISTS (SELECT 1 FROM purchase WHERE "boughtLateAt" IS NOT NULL) AS late,
-      EXISTS (SELECT 1 FROM purchase WHERE status = 'SURPLUS' AND "boughtLateAt" IS NULL) AS surplus,
-      ${orderId}::uuid IN (${delayedOrders(now)}) AS delayed`;
+      EXISTS (SELECT 1 FROM purchase WHERE status = 'SURPLUS' AND "boughtLateAt" IS NULL) AS surplus`;
   const remove: AttentionReason[] = [];
   if (!holds.failed) remove.push('PURCHASE_FAILED');
   if (!holds.late) remove.push('LATE_PURCHASE');
   if (!holds.surplus) remove.push('SURPLUS_ESIM');
-  if (!holds.delayed) remove.push('PURCHASE_DELAYED');
+  if (!(await hasDelay(tx, orderId, now))) remove.push('PURCHASE_DELAYED');
   await refreshOrderStatus(tx, orderId, { add, remove });
 }

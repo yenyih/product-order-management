@@ -19,6 +19,8 @@ export type AttentionReason =
   | 'LATE_PURCHASE'
   /** The provider sold us two eSIMs for one unit. Staff claim a credit for the spare one. */
   | 'SURPLUS_ESIM'
+  /** The provider reports an eSIM that is another purchase's, or not the one it issued before. */
+  | 'ESIM_CONFLICT'
   /** A paid unit has waited 30 minutes for the outcome of its purchase. */
   | 'PURCHASE_DELAYED';
 

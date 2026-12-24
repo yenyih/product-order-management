@@ -28,6 +28,14 @@ export interface PurchaseResult {
 
 export type ResultOutcome = 'ISSUED' | 'FAILED' | 'SURPLUS' | 'IGNORED';
 
+/** Why a result could not be used. */
+export type ResultError = 'UNKNOWN_PURCHASE' | 'ESIM_CONFLICT';
+
+interface Applied {
+  outcome: ResultOutcome;
+  error?: ResultError;
+}
+
 /** Applies the provider's results, from webhooks and lookups alike, each at most once. */
 @Injectable()
 export class IssueService {
@@ -46,26 +54,36 @@ export class IssueService {
    */
   async applyResult(
     result: PurchaseResult,
-    { unchangedSince }: { unchangedSince?: Date } = {},
+    options: { unchangedSince?: Date } = {},
   ): Promise<ResultOutcome> {
+    return (await this.apply(result, options)).outcome;
+  }
+
+  /** As `applyResult`, and says why if the result could not be used. */
+  async apply(
+    result: PurchaseResult,
+    { unchangedSince }: { unchangedSince?: Date } = {},
+  ): Promise<Applied> {
     const found = await this.db.esimPurchase.findUnique({
       where: { idempotencyKey: result.idempotencyKey },
       select: { id: true, unitId: true },
     });
-    if (!found) return 'IGNORED';
+    if (!found) return { outcome: 'IGNORED', error: 'UNKNOWN_PURCHASE' };
 
     const { id, unitId } = found;
-    const { outcome, problem } = await this.late.inLockedUnit(unitId, async (locked) => {
+    const applied = await this.late.inLockedUnit(unitId, async (locked) => {
       const purchase = locked.attempts.find((attempt) => attempt.id === id)!;
       if (unchangedSince && purchase.updatedAt.getTime() !== unchangedSince.getTime()) return IGNORED;
       if (result.code !== SUCCESS) return this.applyFailure(locked, purchase, result);
       return result.esim ? this.applySuccess(locked, purchase, result.esim) : IGNORED;
     });
-    if (problem) this.logger.error(`Purchase ${id}: ${problem}`);
+    const { outcome, error } = applied;
+    // Names no order number or ICCID.
+    if (error) this.logger.error(`Purchase ${id} was reported with another eSIM or order: ${error}`);
     if (outcome === 'ISSUED') this.logger.log(`Purchase ${id} has its eSIM`);
     if (outcome === 'SURPLUS') this.logger.warn(`Purchase ${id} got an eSIM beside another attempt`);
     if (outcome === 'FAILED') this.logger.warn(`Purchase ${id} failed: ${result.code}`);
-    return outcome;
+    return applied;
   }
 
   private async applySuccess(
@@ -76,13 +94,12 @@ export class IssueService {
     const { tx, orderId, attempts, now } = locked;
     const { id, status } = purchase;
     if (purchase.iccid !== null) {
-      if (purchase.iccid === esim.iccid) return IGNORED;
-      return { ...IGNORED, problem: 'the provider reports another eSIM than the one it issued' };
+      return purchase.iccid === esim.iccid ? IGNORED : this.refuseConflict(locked);
     }
     const isTaken = await tx.esimPurchase.count({
       where: { id: { not: id }, OR: [{ iccid: esim.iccid }, { providerOrderNo: esim.orderNo }] },
     });
-    if (isTaken) return { ...IGNORED, problem: "the provider reports another purchase's eSIM" };
+    if (isTaken) return this.refuseConflict(locked);
 
     const saveEsim = (state: Partial<EsimPurchase>) =>
       tx.esimPurchase.update({
@@ -94,6 +111,7 @@ export class IssueService {
           imsi: esim.imsi,
           latestActivationTime: parseTime(esim.latestActivationTime),
           failureCode: null,
+          failureReportedAt: null,
           resolvedAt: now,
           ...state,
         },
@@ -135,12 +153,12 @@ export class IssueService {
       status === 'FAILED' &&
       purchase.failureCode === code &&
       purchase.providerOrderNo === providerOrderNo &&
-      purchase.boughtLateAt === null;
+      purchase.failureReportedAt !== null;
     if (isRepeat) return IGNORED;
     const isTaken =
       providerOrderNo !== null &&
       (await tx.esimPurchase.count({ where: { id: { not: id }, providerOrderNo } })) > 0;
-    if (isTaken) return { ...IGNORED, problem: "the provider reports another purchase's order" };
+    if (isTaken) return this.refuseConflict(locked);
 
     await tx.esimPurchase.update({
       where: { id },
@@ -148,6 +166,7 @@ export class IssueService {
         status: 'FAILED',
         failureCode: code,
         providerOrderNo,
+        failureReportedAt: now,
         boughtLateAt: null,
         resolvedAt: now,
       },
@@ -155,12 +174,12 @@ export class IssueService {
     await this.late.followFailure(locked);
     return { outcome: 'FAILED' };
   }
-}
 
-/** `problem` is for the log, so it names no order number, ICCID or QR code. */
-interface Applied {
-  outcome: ResultOutcome;
-  problem?: string;
+  /** The provider contradicts itself. The purchase stays as it is, and staff have to ask. */
+  private async refuseConflict({ tx, orderId, now }: LockedUnit): Promise<Applied> {
+    await refreshOrder(tx, orderId, now, ['ESIM_CONFLICT']);
+    return { outcome: 'IGNORED', error: 'ESIM_CONFLICT' };
+  }
 }
 
 const IGNORED: Applied = { outcome: 'IGNORED' };

@@ -33,10 +33,17 @@ export class ReconcileService implements OnModuleInit {
     this.handlers.registerHandler('purchase.check', (id) => this.check(id));
   }
 
-  /** Returns how many checks it queued. Any number of workers can run it at once. */
+  /**
+   * Returns how many checks it queued. Any number of workers can run it at once. If one part fails,
+   * the other still runs, and then it throws.
+   */
   async runOnce(): Promise<number> {
-    await this.flagDelays();
-    return this.queueChecks();
+    const [flagging, checks] = await Promise.allSettled([this.flagDelays(), this.queueChecks()]);
+    if (flagging.status === 'fulfilled' && checks.status === 'fulfilled') return checks.value;
+    const failures = [flagging, checks].flatMap((result) =>
+      result.status === 'rejected' ? [String(result.reason?.message)] : [],
+    );
+    throw new Error(`Reconciliation failed: ${failures.join('; ')}`);
   }
 
   /** Shows staff the orders that have waited too long, each once. */

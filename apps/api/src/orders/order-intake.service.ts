@@ -1,9 +1,11 @@
 import { type Channel, type Decimal, money, toText } from '@esim/domain';
 import { Injectable } from '@nestjs/common';
 import { CHANNEL_PREFIX, MAX_CHANNEL_ORDER_NO } from '../channel-prefix.js';
+import { Clock } from '../clock.js';
 import { lockOrderPurchases, lockOrderUnits } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
+import { hasDelay } from '../fulfilment/purchase-attention.js';
 import type { Order, UnitStatus } from '../generated/prisma/client.js';
 import type { OutboxEventInput } from '../outbox/events.js';
 import { OutboxService } from '../outbox/outbox.service.js';
@@ -40,6 +42,7 @@ export class OrderIntakeService {
   constructor(
     private readonly db: PrismaService,
     private readonly outbox: OutboxService,
+    private readonly clock: Clock,
   ) {}
 
   /**
@@ -58,6 +61,7 @@ export class OrderIntakeService {
       if (!created && isStale(stored, order)) return { orderId, created };
 
       const reasons: AttentionReason[] = [];
+      const settled: AttentionReason[] = [];
       let replaced = false;
       let differs = false;
       // A cancelled version only cancels, whatever else it says.
@@ -78,8 +82,6 @@ export class OrderIntakeService {
 
       let purchaseIds: string[] = [];
       let moved = false;
-      /** Nothing was sent, so nothing waits any more. */
-      let cancelledAll = false;
       if (order.paymentState === 'PAID' && stored.cancelledAt) {
         reasons.push('PAID_AFTER_CANCEL');
       } else if (order.paymentState === 'PAID' && !stored.paidAt) {
@@ -96,7 +98,8 @@ export class OrderIntakeService {
         await tx.order.update({ where: { id: orderId }, data: { cancelledAt: new Date() } });
         const { wasSent } = await cancelUnits(tx, orderId);
         if (wasSent) reasons.push('CANCELLED_AFTER_PURCHASE');
-        cancelledAll = !wasSent;
+        const now = await this.clock.now(tx);
+        if (!(await hasDelay(tx, orderId, now))) settled.push('PURCHASE_DELAYED');
       }
 
       const changed = created || replaced || moved;
@@ -110,8 +113,7 @@ export class OrderIntakeService {
       }
       if (changed || reasons.length > 0) {
         // The new contents decide again whether a SKU is unknown.
-        const settled: AttentionReason[] = replaced ? ['UNKNOWN_SKU'] : [];
-        if (cancelledAll) settled.push('PURCHASE_DELAYED');
+        if (replaced) settled.push('UNKNOWN_SKU');
         await refreshOrderStatus(tx, orderId, { remove: settled, add: reasons });
       }
       return { orderId, created };

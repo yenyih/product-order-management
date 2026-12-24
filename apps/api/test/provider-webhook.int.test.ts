@@ -6,7 +6,8 @@ import { Logger } from '@nestjs/common';
 import { Redis } from 'ioredis';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Clock } from '../src/clock.js';
-import type { PrismaService } from '../src/db/prisma.service.js';
+import { PrismaService } from '../src/db/prisma.service.js';
+import { EsimStatusService } from '../src/fulfilment/esim-status.service.js';
 import { IssueService } from '../src/fulfilment/issue.service.js';
 import { PurchaseService, RetryRefusedError } from '../src/fulfilment/purchase.service.js';
 import { ReconcileService } from '../src/fulfilment/reconcile.service.js';
@@ -16,6 +17,7 @@ import { RetryLater } from '../src/outbox/handlers.js';
 import { OutboxService } from '../src/outbox/outbox.service.js';
 import { Sweeper } from '../src/outbox/sweeper.js';
 import { ProviderClient } from '../src/provider/provider.client.js';
+import { ProviderError } from '../src/provider/provider.types.js';
 import { startTestApp, type TestApp } from './helpers/containers.js';
 import { countQueries } from './helpers/count-queries.js';
 import { createListing, createOrder, createProduct, createPurchase } from './helpers/factories.js';
@@ -220,6 +222,8 @@ async function handle(event: Event) {
   await push(event);
   await runJobs();
 }
+const eventErrors = async () =>
+  (await db.inboundEvent.findMany({ orderBy: { id: 'asc' } })).map(({ error }) => error);
 const inboundCount = (count: number) =>
   vi.waitFor(async () => expect(await db.inboundEvent.count()).toBe(count), { timeout: 5000 });
 
@@ -469,7 +473,14 @@ describe('a success', () => {
     await handle(issued(purchase));
     const before = await state(purchase.id);
     await handle(issued(purchase, { iccid: 'ICCID-OTHER', qrCode: 'LPA:1$other$OTHER' }));
-    expect(await state(purchase.id)).toEqual(before);
+    const after = await state(purchase.id);
+    expect(after.purchase).toEqual(before.purchase);
+    expect(after.unit.status).toBe('ISSUED');
+    expect(after.order).toMatchObject({
+      status: 'NEEDS_ATTENTION',
+      attentionReason: 'ESIM_CONFLICT',
+    });
+    expect(await eventErrors()).toEqual([null, 'ESIM_CONFLICT']);
     expect(delivered).toEqual([unitId]);
     expect(logs.error).toHaveBeenCalledTimes(1);
     expect(String(logs.error.mock.calls[0])).toContain(purchase.id);
@@ -481,8 +492,11 @@ describe('a success', () => {
     await handle(issued(first));
     await submitWithoutWebhook(second);
     await handle(issued(second, { [field]: esimOf(first)[field] }));
-    expect((await state(second.id)).purchase).toMatchObject({ status: 'SUBMITTED', iccid: null });
+    const after = await state(second.id);
+    expect(after.purchase).toMatchObject({ status: 'SUBMITTED', iccid: null });
+    expect(after.order.attentionReason).toBe('ESIM_CONFLICT');
     expect(logs.error).toHaveBeenCalledTimes(1);
+    expect(await eventErrors()).toEqual([null, 'ESIM_CONFLICT']);
     expect(await db.inboundEvent.count({ where: { processedAt: null } })).toBe(0);
   });
 
@@ -840,32 +854,71 @@ describe('a success for a purchase marked as failed', () => {
     expect(delivered).toEqual([]);
   });
 
-  it.each(['the lookup of an unknown outcome', 'the lookup after a late reply'])(
-    'is not taken from %s that is older than the failure webhook',
-    async (lookup) => {
-      const { purchase } = await sell();
-      const findOrder = vi.spyOn(client, 'findOrder').mockImplementationOnce(async (channelOrderNo) => {
-        await handle(failed(purchase));
-        return { orderNo: esimOf(purchase).orderNo, channelOrderNo, orderStatus: 'NOTACTIVE' };
+  it.each([
+    ['the lookup of an unknown outcome', 'with'],
+    ['the lookup of an unknown outcome', 'without'],
+    ['the lookup after a late reply', 'with'],
+    ['the lookup after a late reply', 'without'],
+    ['a late reply that no lookup confirms', 'with'],
+    ['a late reply that no lookup confirms', 'without'],
+  ])('is not taken from %s, if a failure webhook %s an order number came since', async (source, number) => {
+    const { purchase } = await sell();
+    const { idempotencyKey, channelOrderNo } = purchase;
+    const { orderNo } = esimOf(purchase);
+    const failure =
+      number === 'with'
+        ? failed(purchase)
+        : { code: '5044', data: { eventType: 1, idempotencyKey, orderInfo: { channelOrderNo } } };
+    const findOrder = vi.spyOn(client, 'findOrder').mockImplementationOnce(async () => {
+      await handle(failure);
+      if (source.startsWith('a late reply')) throw new ProviderError('order/orders', 'test');
+      return { orderNo, channelOrderNo, orderStatus: 'NOTACTIVE' };
+    });
+    if (source === 'the lookup of an unknown outcome') {
+      await provider.scenario('create', 'fail:2000');
+      await expect(purchases.submit(purchase.id)).rejects.toBeInstanceOf(RetryLater);
+      await db.esimPurchase.update({ where: { id: purchase.id }, data: { failureCode: '4010' } });
+    } else {
+      vi.spyOn(client, 'createOrder').mockImplementationOnce(async () => {
+        // Another worker has given up on it.
+        const data = { status: 'FAILED', failureCode: '5044' } as const;
+        await db.esimPurchase.update({ where: { id: purchase.id }, data });
+        return { kind: 'ACCEPTED', providerOrderNo: orderNo };
       });
-      if (lookup === 'the lookup of an unknown outcome') {
-        await provider.scenario('create', 'fail:2000');
-        await expect(purchases.submit(purchase.id)).rejects.toBeInstanceOf(RetryLater);
-        await db.esimPurchase.update({ where: { id: purchase.id }, data: { failureCode: '4010' } });
-        await purchases.submit(purchase.id);
-      } else {
-        vi.spyOn(client, 'createOrder').mockImplementationOnce(async () => {
-          await db.esimPurchase.update({ where: { id: purchase.id }, data: { status: 'FAILED' } });
-          return { kind: 'ACCEPTED', providerOrderNo: esimOf(purchase).orderNo };
-        });
-        await purchases.submit(purchase.id);
-      }
-      expect(findOrder).toHaveBeenCalledTimes(1);
-      const after = await state(purchase.id);
-      expect(after.purchase).toMatchObject({ status: 'FAILED', failureCode: '5044', boughtLateAt: null });
-      expect(after.unit.status).toBe('FAILED');
-    },
-  );
+    }
+    await purchases.submit(purchase.id);
+    expect(findOrder).toHaveBeenCalledTimes(1);
+    const after = await state(purchase.id);
+    expect(after.purchase).toMatchObject({
+      status: 'FAILED',
+      failureCode: '5044',
+      providerOrderNo: number === 'with' ? orderNo : null,
+      failureReportedAt: new Date(now),
+      boughtLateAt: null,
+    });
+    expect(after.unit.status).toBe('FAILED');
+
+    // A success is newer news, and leaves no trace of the failure.
+    await handle(issued(purchase));
+    expect((await state(purchase.id)).purchase).toMatchObject({
+      status: 'SUCCEEDED',
+      failureReportedAt: null,
+    });
+  });
+
+  it('is not taken from a late reply after a failure webhook without an order number', async () => {
+    const { purchase } = await sell();
+    const { idempotencyKey } = purchase;
+    vi.spyOn(client, 'createOrder').mockImplementationOnce(async () => {
+      await handle({ code: '5044', data: { eventType: 1, idempotencyKey } });
+      return { kind: 'ACCEPTED', providerOrderNo: esimOf(purchase).orderNo };
+    });
+    await provider.scenario('orders', 'fail:2000');
+    await purchases.submit(purchase.id);
+    const after = await state(purchase.id);
+    expect(after.purchase).toMatchObject({ status: 'FAILED', failureCode: '5044' });
+    expect(after.unit.status).toBe('FAILED');
+  });
 });
 
 describe('status events', () => {
@@ -925,7 +978,6 @@ describe('status events', () => {
     const [row] = await issuedUnits(1);
     await handle(profile([row!], 'Enabled', T2));
     await handle(profile([row!], 'Installed', T1));
-    await handle(orderStatus([row!], 'INUSE', T1));
     await handle(orderStatus([row!], 'USED', T3));
     await handle(orderStatus([row!], 'NOTACTIVE', T2));
     // As old as the stored one.
@@ -935,7 +987,101 @@ describe('status events', () => {
       profileStateAt: new Date(T2),
       orderStatus: 'USED',
       orderStatusAt: new Date(T3),
+      activatedAt: null,
+    });
+  });
+
+  it('give the earliest time of activation, in whatever order they come', async () => {
+    const [row] = await issuedUnits(1);
+    const activatedAt = async () => (await state(row!.id)).purchase.activatedAt;
+    await handle(orderStatus([row!], 'USED', T3));
+    await handle(orderStatus([row!], 'INUSE', T2));
+    expect(await activatedAt()).toEqual(new Date(T2));
+    await handle(orderStatus([row!], 'INUSE', T1));
+    expect(await activatedAt()).toEqual(new Date(T1));
+    await handle(orderStatus([row!], 'INUSE', '2026-02-05T00:00:00Z'));
+    expect((await state(row!.id)).purchase).toMatchObject({
+      orderStatus: 'INUSE',
+      orderStatusAt: new Date('2026-02-05T00:00:00Z'),
       activatedAt: new Date(T1),
+    });
+  });
+
+  it.each([
+    ['profile', { state: null }],
+    ['profile', { updateTime: 'yesterday' }],
+    ['order', { orderStatus: '' }],
+    ['order', { iccid: 7 }],
+    ['order', null],
+  ] as const)('of type %s with one entry broken by %o still apply the others', async (type, broken) => {
+    const rows = await issuedUnits(3);
+    const event = type === 'profile' ? profile(rows, 'Enabled', T1) : orderStatus(rows, 'INUSE', T1);
+    const { data } = event.data as { data: unknown[] };
+    data[1] = broken && { ...(data[1] as object), ...broken };
+    await handle(event);
+    const applied = { where: { [type === 'profile' ? 'profileState' : 'orderStatus']: { not: null } } };
+    expect((await db.esimPurchase.findMany(applied)).map(({ id }) => id).sort()).toEqual(
+      [rows[0]!.id, rows[2]!.id].sort(),
+    );
+    expect(await eventErrors()).toEqual(['MALFORMED_ENTRIES:1']);
+    expect(await db.inboundEvent.count({ where: { processedAt: null } })).toBe(0);
+  });
+
+  describe('for an order whose eSIM has not come yet', () => {
+    const sweep = async () => {
+      await db.inboundEvent.updateMany({ data: { createdAt: new Date(Date.now() - 3 * MINUTE) } });
+      return (await worker.app.get(Sweeper).runOnce())['inbound-events'];
+    };
+    /** One eSIM is here, the other one's order was accepted. */
+    const sellBoth = async () => {
+      const [here] = await issuedUnits(1);
+      const { purchase } = await sell();
+      await submitWithoutWebhook(purchase);
+      const { orderNo: providerOrderNo, iccid } = esimOf(purchase);
+      await db.esimPurchase.update({ where: { id: purchase.id }, data: { providerOrderNo } });
+      return { here: here!, purchase, coming: { providerOrderNo, iccid } };
+    };
+
+    it.each(['profile', 'order'])('of type %s wait for it, and apply the rest at once', async (type) => {
+      const { here, purchase, coming } = await sellBoth();
+      const make = type === 'profile' ? profile : orderStatus;
+      const saved = type === 'profile' ? { profileState: 'NEW' } : { orderStatus: 'NEW' };
+      await handle(make([here, coming], 'NEW', T1));
+      expect((await state(here.id)).purchase).toMatchObject(saved);
+      expect(await db.inboundEvent.findMany()).toMatchObject([{ processedAt: null, error: null }]);
+
+      await handle(issued(purchase));
+      expect(await sweep()).toBe(1);
+      await runJobs();
+      expect((await state(purchase.id)).purchase).toMatchObject(saved);
+      expect(await db.inboundEvent.count({ where: { processedAt: null } })).toBe(0);
+      expect(await eventErrors()).toEqual([null, null]);
+    });
+
+    it('are recognised by our own order number too', async () => {
+      const { purchase } = await sell();
+      const { orderNo, iccid } = esimOf(purchase);
+      const event = orderStatus([{ iccid, providerOrderNo: orderNo }], 'INUSE', T1);
+      const { data } = event.data as { data: object[] };
+      Object.assign(data[0]!, { channelOrderNo: purchase.channelOrderNo });
+      await handle(event);
+      expect(await db.inboundEvent.count({ where: { processedAt: null } })).toBe(1);
+    });
+
+    it('end with an error after an hour', async () => {
+      const { here, coming } = await sellBoth();
+      const event = orderStatus([here, coming, here], 'INUSE', T1);
+      (event.data as { data: unknown[] }).data[2] = {};
+      await handle(event);
+      later(59 * MINUTE);
+      const { id } = await db.inboundEvent.findFirstOrThrow();
+      await worker.handlers.handle('inbound.received', id, UNKNOWN_ID);
+      expect(await db.inboundEvent.count({ where: { processedAt: null } })).toBe(1);
+      later(2 * MINUTE);
+      await worker.handlers.handle('inbound.received', id, UNKNOWN_ID);
+      expect(await db.inboundEvent.findMany()).toMatchObject([
+        { processedAt: new Date(now), error: 'MALFORMED_ENTRIES:1,UNKNOWN_ESIM' },
+      ]);
     });
   });
 
@@ -995,6 +1141,23 @@ describe('status events', () => {
     );
     expect(await db.esimPurchase.count({ where: { orderStatus: 'S5' } })).toBe(30);
   });
+});
+
+it('an event that can never be handled ends after 24 hours', async () => {
+  await push({ code: '0000', data: { eventType: 5, data: [] } });
+  const { id } = await db.inboundEvent.findFirstOrThrow();
+  const statuses = worker.app.get(EsimStatusService);
+  vi.spyOn(statuses, 'applyOrderStatuses').mockRejectedValue(new Error('broken'));
+  const run = () => worker.handlers.handle('inbound.received', id, UNKNOWN_ID);
+  later(23 * 60 * MINUTE);
+  await expect(run()).rejects.toThrow('broken');
+  expect(await db.inboundEvent.findMany()).toMatchObject([{ processedAt: null, error: null }]);
+  later(61 * MINUTE);
+  await run();
+  expect(await db.inboundEvent.findMany()).toMatchObject([
+    { processedAt: new Date(now), error: 'GAVE_UP' },
+  ]);
+  expect(logs.error).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(id));
 });
 
 describe('reconciliation', () => {
@@ -1176,6 +1339,34 @@ describe('reconciliation', () => {
     expect(await Promise.all(many.map(({ purchase }) => reason(purchase.id)))).toEqual(
       Array(10).fill('PURCHASE_DELAYED'),
     );
+  });
+
+  it('drops the flag on a cancelled order once none of its purchases waits too long', async () => {
+    const waiting = new Date(now - 31 * MINUTE);
+    const flagged = async (sentAt: Date) => {
+      const sold = await sell(2);
+      const [first, second] = sold.purchases as [PurchaseRow, PurchaseRow];
+      await submitWithoutWebhook(first);
+      await db.esimPurchase.update({ where: { id: first.id }, data: { submittedAt: sentAt } });
+      await db.esimPurchase.update({ where: { id: second.id }, data: { createdAt: waiting } });
+      await reconcile();
+      expect(await reason(first.id)).toBe('PURCHASE_DELAYED');
+      await sold.cancel();
+      return reason(first.id);
+    };
+    // Only the unsent one waited too long, and it is cancelled.
+    expect(await flagged(new Date(now))).toBe('CANCELLED_AFTER_PURCHASE');
+    expect(await flagged(waiting)).toBe('PURCHASE_DELAYED,CANCELLED_AFTER_PURCHASE');
+  });
+
+  it('queues its checks although flagging the delays fails, and reports that', async () => {
+    const { purchase } = await sell();
+    await submitWithoutWebhook(purchase);
+    later(10 * MINUTE);
+    const workerDb = worker.app.get(PrismaService);
+    vi.spyOn(workerDb, 'runInTransaction').mockRejectedValueOnce(new Error('flagging broke'));
+    await expect(reconcile()).rejects.toThrow('flagging broke');
+    expect(await checks()).toEqual([purchase.id]);
   });
 
   it('resolves a purchase reopened after its webhook had come', async () => {

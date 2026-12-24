@@ -5,7 +5,12 @@ import type { AddressInfo } from 'node:net';
 import { money, toText } from '@esim/domain';
 import { Logger } from '@nestjs/common';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { type ChannelAdapter, type Marketplace, NotFoundError } from '../src/channels/channel-adapter.js';
+import {
+  type ChannelAdapter,
+  type Marketplace,
+  MarketplaceError,
+  NotFoundError,
+} from '../src/channels/channel-adapter.js';
 import { LazadaAdapter } from '../src/channels/lazada.adapter.js';
 import { MarketplaceTokens } from '../src/channels/marketplace-tokens.js';
 import { ShopeeAdapter } from '../src/channels/shopee.adapter.js';
@@ -401,6 +406,7 @@ describe.each(KITS)('$channel client', (kit) => {
   });
 
   describe('looking a listing up', () => {
+    const isShopee = name === 'shopee';
     const listing = {
       listingId: 'LISTING-2',
       title: 'Japan',
@@ -426,11 +432,86 @@ describe.each(KITS)('$channel client', (kit) => {
       const adapter = newAdapter();
       expect(await adapter.findListing(ref)).toBeNull();
       const { externalItemId, skus } = await adapter.publishListing(listing);
-      const item = { externalItemId, skus, state: 'ON_SALE' };
+      const item = { externalItemId, skus, state: 'ON_SALE', duplicates: [] };
       expect(await adapter.findListing(ref)).toEqual(item);
       expect(await adapter.findListing({ ...ref, externalItemId })).toEqual(item);
       // One that is gone doesn't hide the one that is there.
       expect(await adapter.findListing({ ...ref, externalItemId: '1' })).toEqual(item);
+    });
+
+    it('finds one by its known id that a search does not show yet', async () => {
+      const adapter = newAdapter();
+      await mocks.marketplace(name, 'late_lookup', { late: true });
+      const { externalItemId, skus } = await adapter.publishListing(listing);
+      expect(await adapter.findListing(ref)).toBeNull();
+      expect(await adapter.findListing({ ...ref, externalItemId })).toMatchObject({ externalItemId, skus });
+    });
+
+    it('returns the most complete of several, with all SKUs that it has', async () => {
+      const adapter = newAdapter();
+      const { externalItemId } = await adapter.publishListing(listing);
+      const other = await mocks.marketplace(name, 'item', { id: externalItemId, copy: true });
+      await mocks.marketplace(name, 'item', { id: externalItemId, skus: [ref.skus[0], 'OTHER'] });
+      const found = await adapter.findListing({ ...ref, externalItemId });
+      expect(found).toMatchObject({
+        externalItemId: other,
+        duplicates: [{ externalItemId, state: 'ON_SALE' }],
+      });
+      await mocks.marketplace(name, 'item', { id: other, remove: true });
+      const left = await adapter.findListing(ref);
+      expect(Object.keys(left!.skus).sort()).toEqual([ref.skus[0], 'OTHER'].sort());
+    });
+
+    it.each(
+      isShopee
+        ? [['NORMAL', 'ON_SALE'], ['UNLIST', 'OFF_SALE'], ['BANNED', 'BLOCKED']]
+        : [
+            ['Active', 'ON_SALE'],
+            ['InActive', 'OFF_SALE'],
+            ['Pending QC', 'BLOCKED'],
+            ['Suspended', 'BLOCKED'],
+            ['Rejected', 'BLOCKED'],
+          ],
+    )('reads the status %s as %s', async (status, state) => {
+      const adapter = newAdapter();
+      const { externalItemId } = await adapter.publishListing(listing);
+      await mocks.marketplace(name, 'item', { id: externalItemId, status });
+      expect(await adapter.findListing(ref)).toMatchObject({ state });
+    });
+
+    it('takes one that is gone for off sale, but only if a lookup agrees', async () => {
+      const adapter = newAdapter();
+      const { externalItemId } = await adapter.publishListing(listing);
+      // The marketplace says that there is no such item, although there is.
+      const send = globalThis.fetch;
+      const wrong = isShopee
+        ? { error: 'error_item_not_found', message: 'Item_id is not found.' }
+        : { code: 'E0002', message: 'Product not exists' };
+      const fetched = vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) =>
+        /unlist_item|deactivate/.test(String(url))
+          ? Promise.resolve(Response.json(wrong))
+          : send(url, init),
+      );
+      await expect(adapter.takeOffSale(externalItemId)).rejects.toThrow(MarketplaceError);
+      fetched.mockRestore();
+      await mocks.marketplace(name, 'item', { id: externalItemId, remove: true });
+      await adapter.takeOffSale(externalItemId);
+    });
+
+    it('does not take "the SKU exists" for a refusal', async () => {
+      const adapter = newAdapter();
+      const send = globalThis.fetch;
+      const exists = isShopee
+        ? { error: 'error_param', message: 'Duplicated item sku.' }
+        : { code: '4105', message: 'BIZ_CHECK_SELLER_SKU_DUPLICATE' };
+      const fetched = vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) =>
+        /add_item|product.create/.test(String(url))
+          ? Promise.resolve(Response.json(exists))
+          : send(url, init),
+      );
+      const error = await adapter.publishListing(listing).catch((failure: unknown) => failure);
+      fetched.mockRestore();
+      expect(error).toMatchObject({ name: 'MarketplaceError' });
     });
 
     it('creates nothing for one that is complete', async () => {

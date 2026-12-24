@@ -150,6 +150,9 @@ model Listing {
   marketplaceError        String?
   /// Since when it gives no answer to that. The 24 hours until it is given up count from here.
   marketplaceFailingSince DateTime?     @db.Timestamptz(3)
+  /// When it was last asked to create the item. Saved before the call: from then on there may be one,
+  /// also if nobody told us. Only a definite refusal of that call clears it.
+  createSentAt            DateTime?     @db.Timestamptz(3)
   /// One job at a time tells the marketplace something, so that nothing old arrives after the new.
   pushLeasedUntil         DateTime?     @db.Timestamptz(3)
   /// Since when the marketplace gives no answer to prices. The 24 hours until they are given up

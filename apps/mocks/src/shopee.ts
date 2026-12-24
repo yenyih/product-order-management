@@ -305,6 +305,7 @@ export class ShopeeMock extends MarketplaceMock {
       description: String(description),
       itemSku: String(item_sku),
       onSale: item_status === 'NORMAL',
+      isHidden: this.isLookupLate,
       isPublished: true,
       skus: [],
     });
@@ -338,7 +339,7 @@ export class ShopeeMock extends MarketplaceMock {
 
   private searchItem({ page_size, item_sku }: Params): ApiReply {
     if (!(Number(page_size) >= 1) || !item_sku) return failed('error_param', 'parameter invalid');
-    const found = [...this.listedItems().values()].filter(({ itemSku }) => itemSku === item_sku);
+    const found = this.shownItems().filter(({ itemSku }) => itemSku === item_sku);
     return ok({
       item_id_list: found.map(({ id }) => idNumber(id)),
       total_count: found.length,
@@ -351,11 +352,11 @@ export class ShopeeMock extends MarketplaceMock {
       .split(',')
       .flatMap((id) => this.listedItems().get(id) ?? []);
     return ok({
-      item_list: items.map(({ id, title, itemSku, onSale, skus }) => ({
+      item_list: items.map(({ id, title, itemSku, onSale, status, skus }) => ({
         item_id: idNumber(id),
         item_name: title,
         item_sku: itemSku,
-        item_status: onSale ? 'NORMAL' : 'UNLIST',
+        item_status: status ?? (onSale ? 'NORMAL' : 'UNLIST'),
         has_model: skus.length > 0,
       })),
     });
@@ -381,7 +382,9 @@ export class ShopeeMock extends MarketplaceMock {
     const isKnown = ({ item_id }: { item_id: unknown }) => this.listedItems().has(String(item_id));
     const good = list.filter(isKnown);
     for (const { item_id, unlist } of good) {
-      this.listedItems().get(String(item_id))!.onSale = !unlist;
+      const item = this.listedItems().get(String(item_id))!;
+      item.onSale = !unlist;
+      delete item.status;
     }
     return ok({
       success_list: good,

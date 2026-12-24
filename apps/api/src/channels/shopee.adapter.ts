@@ -8,7 +8,9 @@ import { digestOf } from '../webhooks/digest.js';
 import {
   type BetweenPages,
   type BuyerMessage,
+  byCompleteness,
   type ChannelAdapter,
+  firstOf,
   hasAllSkus,
   ListingRefusedError,
   type ListingRef,
@@ -418,7 +420,11 @@ export class ShopeeAdapter implements ChannelAdapter {
       description,
       original_price: priceNumber(variations[0]!.priceMyr),
       seller_stock: [{ stock: STOCK }],
-    }).catch(refuseListing);
+    }).catch((error: unknown) => {
+      // That is an item of ours which we don't know yet, and no refusal.
+      if (error instanceof MarketplaceError && saysSkuExists(error)) throw error;
+      return refuseListing(error);
+    });
     return read(name, z.object({ item_id: idText }), item).item_id;
   }
 
@@ -447,24 +453,30 @@ export class ShopeeAdapter implements ChannelAdapter {
   /**
    * v2.product.search_item takes an `item_sku`. UNCONFIRMED: how soon it finds a new item, whether it
    * finds an unlisted one without `item_status`, and whether it answers with an error if it finds
-   * none. Known ids are therefore looked up first.
+   * none. A known id is therefore looked up as well.
    */
-  async findListing({ listingId, externalItemId }: ListingRef): Promise<MarketplaceItem | null> {
-    const known = externalItemId ? await this.itemInfo([externalItemId]) : [];
-    const items = known.length > 0 ? known : await this.itemInfo(await this.itemsWithSku(listingId));
-    const own = known.length > 0 ? known : items.filter(({ item_sku }) => item_sku === listingId);
-    // There should be one. If not, the most complete.
-    const [item] = own.sort((a, b) => Number(b.has_model ?? false) - Number(a.has_model ?? false));
-    if (!item) return null;
+  async findListing({ listingId, externalItemId, skus }: ListingRef): Promise<MarketplaceItem | null> {
+    const ids = await this.itemsWithSku(listingId);
+    const found = await this.itemInfo(ids);
+    // On its own, as Shopee may refuse the whole call for an item that is gone.
+    const isMissing = externalItemId !== null && !ids.includes(externalItemId);
+    const known = isMissing ? await this.itemInfo([externalItemId]) : [];
+    const own = [
+      ...known,
+      ...found.filter(
+        ({ item_id, item_sku }) => item_id === externalItemId || item_sku === listingId,
+      ),
+    ];
     const name = 'product/get_model_list';
-    const models = item.has_model
-      ? await this.get(name, { item_id: item.item_id })
-      : { model: [] };
-    return {
-      externalItemId: item.item_id,
-      skus: skusOf(read(name, modelsSchema, models)),
-      state: ITEM_STATES[item.item_status] ?? 'BLOCKED',
-    };
+    const items = await inOrder(own, async ({ item_id, item_status, has_model }) => {
+      const models = has_model ? await this.get(name, { item_id }) : { model: [] };
+      return {
+        externalItemId: item_id,
+        skus: skusOf(read(name, modelsSchema, models)),
+        state: ITEM_STATES[item_status] ?? ('BLOCKED' as const),
+      };
+    });
+    return firstOf(items.sort(byCompleteness(skus, externalItemId)));
   }
 
   async changeTitle(externalItemId: string, title: string): Promise<void> {
@@ -479,10 +491,18 @@ export class ShopeeAdapter implements ChannelAdapter {
     const name = 'product/unlist_item';
     const reply = await this.post(name, {
       item_list: [{ item_id: idNumber(externalItemId), unlist: true }],
+    }).catch(async (error: unknown) => {
+      const isUnknown = error instanceof MarketplaceError && error.code === ITEM_UNKNOWN;
+      if (isUnknown && (await this.itemInfo([externalItemId])).length === 0) return null;
+      throw error;
     });
+    if (!reply) return;
     const { success_list, failure_list } = read(name, unlistSchema, reply);
     if (success_list?.some(({ item_id }) => item_id === externalItemId)) return;
     const reason = plainText(failure_list?.[0]?.failed_reason);
+    // UNCONFIRMED: how Shopee words it.
+    const isUnknown = /not (be )?(found|exist)/i.test(reason ?? '');
+    if (isUnknown && (await this.itemInfo([externalItemId])).length === 0) return;
     throw new MarketplaceError(name, 'the item is still on sale', undefined, reason);
   }
 
@@ -763,9 +783,15 @@ function refuseListing(error: unknown): never {
   throw error;
 }
 
+/** UNCONFIRMED: whether Shopee ever refuses an `item_sku` that is in use, and in which words. */
+const saysSkuExists = ({ code, detail }: MarketplaceError) =>
+  [code, detail].some((text) => /sku.*(duplicat|exist)|duplicat.*sku/i.test(text ?? ''));
+
+const ITEM_UNKNOWN = 'error_item_not_found';
+
 /** For lookups: an item that Shopee doesn't know is no item. */
 function noneIfUnknown(error: unknown): Record<string, unknown> {
-  if (error instanceof MarketplaceError && error.code === 'error_item_not_found') return {};
+  if (error instanceof MarketplaceError && error.code === ITEM_UNKNOWN) return {};
   throw error;
 }
 

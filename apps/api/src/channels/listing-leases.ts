@@ -78,6 +78,11 @@ export class ListingLeases {
     return this.fromNow(lease, NO_ANSWER_HOLD_MS);
   }
 
+  /** The database's time, without a statement. */
+  now(lease: Lease): Date {
+    return this.fromNow(lease, 0);
+  }
+
   /** The database's time in `ms` from now, without a statement. */
   private fromNow({ startedAt, startedMs }: Lease, ms: number): Date {
     return new Date(Math.round(startedAt.getTime() + this.clock.monotonic() - startedMs + ms));

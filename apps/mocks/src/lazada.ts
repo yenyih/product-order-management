@@ -86,6 +86,7 @@ export class LazadaMock extends MarketplaceMock {
     'GET /reverse/getreverseordersforseller': ['refunds', (params) => this.listReverse(params)],
     'GET /order/reverse/return/detail/list': ['refunds', (params) => this.reverseDetail(params)],
     'POST /product/create': ['products', (params) => this.createProduct(params)],
+    'GET /product/item/get': ['products', (params) => this.getProduct(params)],
     'GET /products/get': ['products', (params) => this.getProducts(params)],
     'POST /product/update': ['products', (params) => this.updateProduct(params)],
     'POST /product/deactivate': ['products', (params) => this.deactivate(params)],
@@ -375,6 +376,7 @@ export class LazadaMock extends MarketplaceMock {
       description: String(description),
       itemSku: '',
       onSale: true,
+      isHidden: this.isLookupLate,
       isPublished: true,
       skus: skus.map(({ SellerSku, saleProp, price }) => ({
         itemId: id,
@@ -404,25 +406,16 @@ export class LazadaMock extends MarketplaceMock {
     if (filter !== 'all') return failed('36', 'Invalid status filter');
     if (!(Number(limit) >= 1 && Number(limit) <= 50)) return failed('19', 'Invalid Limit');
     if (!Array.isArray(list) || list.length > 100) return failed('70');
-    const found = [...this.listedItems().values()].filter(({ skus }) =>
+    const found = this.shownItems().filter(({ skus }) =>
       skus.some(({ sku }) => list.includes(sku)),
     );
     if (found.length === 0) return ok({ data: {} });
-    return ok({
-      data: {
-        total_products: found.length,
-        products: found.map(({ id, title, onSale, skus }) => ({
-          item_id: idNumber(id),
-          status: onSale ? 'Active' : 'InActive',
-          attributes: { name: title },
-          skus: skus.map(({ sku, skuId }) => ({
-            SellerSku: sku,
-            SkuId: idNumber(skuId),
-            Status: onSale ? 'active' : 'inactive',
-          })),
-        })),
-      },
-    });
+    return ok({ data: { total_products: found.length, products: found.map(productOf) } });
+  }
+
+  private getProduct({ item_id }: Params): ApiReply {
+    const item = this.listedItems().get(String(item_id));
+    return item ? ok({ data: productOf(item) }) : failed('208', 'Item not exist');
   }
 
   private updateProduct({ payload }: Params): ApiReply {
@@ -442,6 +435,7 @@ export class LazadaMock extends MarketplaceMock {
     if (!item) return failed('E0002', 'Product not exists');
     if (!item.onSale) return failed('E0004', 'Product Status not online');
     item.onSale = false;
+    delete item.status;
     return ok({ data: {} });
   }
 
@@ -505,6 +499,17 @@ export class LazadaMock extends MarketplaceMock {
     return [...sales, ...refunds];
   }
 }
+
+const productOf = ({ id, title, onSale, status, skus }: MockItem) => ({
+  item_id: idNumber(id),
+  status: status ?? (onSale ? 'Active' : 'InActive'),
+  attributes: { name: title },
+  skus: skus.map(({ sku, skuId }) => ({
+    SellerSku: sku,
+    SkuId: idNumber(skuId),
+    Status: onSale ? 'active' : 'inactive',
+  })),
+});
 
 const linesOf = ({ items }: { items: Item[] }): Line[] => items.flatMap((item) => item.lines);
 const statusOf = ({ state }: Line): string => ITEM_STATUS[state] ?? state;

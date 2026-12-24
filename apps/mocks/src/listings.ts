@@ -19,6 +19,10 @@ export interface MockItem {
   /** Shopee's `item_sku`. */
   itemSku: string;
   onSale: boolean;
+  /** The marketplace's own word for its status, if a control call has set one. */
+  status?: string;
+  /** Whether a search doesn't show it yet. */
+  isHidden: boolean;
   /** Whether a call made it, and not the seed. */
   isPublished: boolean;
   /** Empty while a Shopee item has no variations yet. */
@@ -35,6 +39,7 @@ export function itemsOf(skus: MockSku[]): Map<string, MockItem> {
       description: '',
       itemSku: '',
       onSale: true,
+      isHidden: false,
       isPublished: false,
       skus: [],
     };

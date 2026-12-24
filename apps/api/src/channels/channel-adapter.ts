@@ -27,14 +27,18 @@ export interface ChannelAdapter {
   fetchRefund(externalRefundId: string): Promise<NormalisedRefund>;
   /** As `listOrdersSince`. */
   listRefundsSince(from: Date, to: Date, betweenPages?: BetweenPages): Promise<string[]>;
-  /** The item that an earlier try to publish the listing has made, or null if there is none. */
+  /**
+   * The item that an earlier try to publish the listing has made, or null if there is none. Looks
+   * for the known id as well as for our own references. Of several, the most complete.
+   */
   findListing(listing: ListingRef): Promise<MarketplaceItem | null>;
   /**
    * Creates the item and puts it on sale, or finishes what `findListing` has found. The result has
    * the marketplace's own id for each of our SKUs. Waits for `betweenCalls` with the item's id
    * before each call after the one that created it, and stops if that throws. Throws
    * ListingRefusedError if the marketplace won't take the listing, however often it is sent.
-   * Nothing is on sale then. After any other error, there may be an item.
+   * Nothing is on sale then. After any other error, there may be an item: also if it refuses to
+   * create one because our SKUs exist. An item that is found on sale keeps its title.
    */
   publishListing(
     listing: PublishInput,
@@ -43,7 +47,10 @@ export interface ChannelAdapter {
   ): Promise<PublishedItem>;
   /** Throws ListingRefusedError if the marketplace won't take the title. */
   changeTitle(externalItemId: string, title: string): Promise<void>;
-  /** Safe to repeat. A new item is needed to sell the same again. */
+  /**
+   * Safe to repeat. A new item is needed to sell the same again. One that the marketplace says it
+   * doesn't have, and that a lookup by this id doesn't find either, counts as off sale.
+   */
   takeOffSale(externalItemId: string): Promise<void>;
   /**
    * One result per SKU, in the same order. Never throws for a price that wasn't taken: some of the
@@ -117,11 +124,35 @@ export type ListingRef = {
 
 export type MarketplaceItem = {
   externalItemId: string;
-  /** The marketplace's own id for each of our SKUs that it has. */
+  /** The marketplace's own id for each SKU that it has, also for those that aren't ours. */
   skus: Record<string, string>;
   /** BLOCKED: the marketplace keeps it off sale, and may let it back. */
   state: 'ON_SALE' | 'OFF_SALE' | 'BLOCKED';
+  /** The other items of the same listing. There shouldn't be any. */
+  duplicates: Pick<MarketplaceItem, 'externalItemId' | 'state'>[];
 };
+
+/** The first in `items`, which are in order, with the others as its duplicates. */
+export function firstOf(items: Omit<MarketplaceItem, 'duplicates'>[]): MarketplaceItem | null {
+  const [first, ...others] = items;
+  if (!first) return null;
+  const duplicates = others.map(({ externalItemId, state }) => ({ externalItemId, state }));
+  return { ...first, duplicates };
+}
+
+/** For sorting: those with the most of `ours` first, then those on sale, then the known one. */
+export const byCompleteness =
+  (ours: string[], knownId: string | null) =>
+  (a: Omit<MarketplaceItem, 'duplicates'>, b: Omit<MarketplaceItem, 'duplicates'>): number => {
+    const rank = ({ externalItemId, skus, state }: typeof a) => [
+      ours.filter((sku) => Object.hasOwn(skus, sku)).length,
+      Number(state === 'ON_SALE'),
+      Number(externalItemId === knownId),
+    ];
+    const [left, right] = [rank(a), rank(b)];
+    const index = left.findIndex((value, position) => value !== right[position]);
+    return index < 0 ? 0 : right[index]! - left[index]!;
+  };
 
 export type PublishedItem = {
   externalItemId: string;

@@ -126,6 +126,8 @@ export abstract class MarketplaceMock {
   /** The seed's. Kept, as the provider's catalogue may change later. */
   private seeded?: MockSku[];
   private items?: Map<string, MockItem>;
+  /** Whether searches don't show new items yet. */
+  protected isLookupLate = false;
   private readonly timers = new Set<NodeJS.Timeout>();
   private running = new AbortController();
   private pushes: { status: number | null; body: string }[] = [];
@@ -156,7 +158,10 @@ export abstract class MarketplaceMock {
     return this.respond(request);
   }
 
-  /** `create`, `change`, `refund`, `settlement`, `push` or `empty`, as posted to the mock's control address. */
+  /**
+   * `create`, `change`, `refund`, `settlement`, `push`, `empty`, `late_lookup` or `item`, as posted
+   * to the mock's control address.
+   */
   control(action: string, body: Record<string, unknown>): ControlReply | undefined {
     switch (action) {
       case 'create':
@@ -173,6 +178,13 @@ export abstract class MarketplaceMock {
         // As a new shop: without the seed's items.
         this.items = new Map();
         return {};
+      case 'late_lookup':
+        // Items made from now on are left out of searches, until this is called with `late: false`.
+        this.isLookupLate = body.late !== false;
+        if (!this.isLookupLate) this.listedItems().forEach((item) => (item.isHidden = false));
+        return {};
+      case 'item':
+        return this.changeItem(body);
     }
   }
 
@@ -204,6 +216,7 @@ export abstract class MarketplaceMock {
     this.refunds.clear();
     this.prices.clear();
     this.items = undefined;
+    this.isLookupLate = false;
     this.confirmed = [];
     this.messages = [];
     this.calls = [];
@@ -222,6 +235,41 @@ export abstract class MarketplaceMock {
   protected listedItems(): Map<string, MockItem> {
     this.seeded ??= [...seededSkus(this.marketplace, this.products).values()];
     return (this.items ??= itemsOf(this.seeded));
+  }
+
+  /** Those that a search shows. */
+  protected shownItems(): MockItem[] {
+    return [...this.listedItems().values()].filter(({ isHidden }) => !isHidden);
+  }
+
+  /** As if someone did it by hand: a new status, other SKUs, a second item like it, or deleting it. */
+  private changeItem({ id, status, skus, copy, remove }: Record<string, unknown>): ControlReply {
+    const item = this.listedItems().get(String(id));
+    if (!item) return { error: 'unknown item' };
+    if (isText(status)) {
+      item.status = status;
+      item.onSale = /^(normal|active)$/i.test(status);
+    }
+    if (Array.isArray(skus)) {
+      item.skus = skus.map(
+        (sku) =>
+          item.skus.find((each) => each.sku === sku) ?? {
+            ...item.skus[0]!,
+            sku: String(sku),
+            skuId: String(randomInt(1e9, 1e10)),
+          },
+      );
+    }
+    if (remove) this.listedItems().delete(item.id);
+    if (!copy) return {};
+    const copyId = String(randomInt(1e9, 1e10));
+    const copied = item.skus.map((sku) => ({
+      ...sku,
+      itemId: copyId,
+      skuId: String(randomInt(1e9, 1e10)),
+    }));
+    this.listedItems().set(copyId, { ...item, id: copyId, skus: copied });
+    return { id: copyId };
   }
 
   // ---------------------------------------------------------------- Tokens

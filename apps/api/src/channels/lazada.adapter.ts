@@ -9,7 +9,9 @@ import { digestOf } from '../webhooks/digest.js';
 import {
   type BetweenPages,
   type BuyerMessage,
+  byCompleteness,
   type ChannelAdapter,
+  firstOf,
   ListingRefusedError,
   type ListingRef,
   MalformedPushError,
@@ -233,20 +235,14 @@ const productSchema = z.object({
     sku_list: z.array(z.object({ seller_sku: z.string(), sku_id: idText })),
   }),
 });
+const listedSchema = z.object({
+  item_id: idText,
+  status: z.string().nullish(),
+  skus: z.array(z.object({ SellerSku: z.string(), SkuId: idText })),
+});
+type Product = z.infer<typeof listedSchema>;
 const productsSchema = z.object({
-  data: z
-    .object({
-      products: z
-        .array(
-          z.object({
-            item_id: idText,
-            status: z.string().nullish(),
-            skus: z.array(z.object({ SellerSku: z.string(), SkuId: idText })),
-          }),
-        )
-        .nullish(),
-    })
-    .nullish(),
+  data: z.object({ products: z.array(listedSchema).nullish() }).nullish(),
 });
 const deliveredSchema = z.object({
   result: z.object({
@@ -458,7 +454,7 @@ export class LazadaAdapter implements ChannelAdapter {
     if (found) {
       const { externalItemId, skus, state } = found;
       requireSkus('/products/get', listing, skus);
-      if (state !== 'ON_SALE') throw new MarketplaceError('/products/get', 'the product is inactive');
+      if (state !== 'ON_SALE') throw new MarketplaceError('/products/get', 'the product is not on sale');
       return { externalItemId, skus, hasSentPrices: false };
     }
     const { title, description, tier1Name, tier2Name, variations } = listing;
@@ -480,7 +476,13 @@ export class LazadaAdapter implements ChannelAdapter {
         },
       },
     };
-    const reply = await this.post(name, { payload: JSON.stringify(payload) }).catch(refuseListing);
+    const reply = await this.post(name, { payload: JSON.stringify(payload) }).catch(
+      (error: unknown) => {
+        // That is an item of ours which we don't know yet, and no refusal.
+        if (error instanceof MarketplaceError && error.code === SKU_EXISTS) throw error;
+        return refuseListing(error);
+      },
+    );
     const { item_id, sku_list } = read(name, productSchema, reply).data;
     const skus = Object.fromEntries(sku_list.map(({ seller_sku, sku_id }) => [seller_sku, sku_id]));
     requireSkus(name, listing, skus);
@@ -488,32 +490,50 @@ export class LazadaAdapter implements ChannelAdapter {
   }
 
   /**
-   * /products/get with `sku_seller_list`. Not /product/item/get: by its description, that no longer
-   * takes a seller SKU. UNCONFIRMED: how soon it finds a new product, and how it writes a status. The
-   * description of the calls for products was read in a public SDK (github.com/xKeNcHii/lazada-sdk,
-   * docs/api/product-api.md), as Lazada's own pages need a browser.
+   * /products/get with `sku_seller_list`, and /product/item/get for a known id that this doesn't
+   * show; by its description, the latter no longer takes a seller SKU. UNCONFIRMED: how soon a new
+   * product is found, and whether the latter gives a SkuId for each SKU. The description of the calls for products was read in a public SDK
+   * (github.com/xKeNcHii/lazada-sdk, docs/api/product-api.md), as Lazada's own pages need a browser.
    */
-  async findListing({ skus }: ListingRef): Promise<MarketplaceItem | null> {
+  async findListing({ skus, externalItemId }: ListingRef): Promise<MarketplaceItem | null> {
+    const products = await this.productsWith(skus);
+    const isMissing = !products.some(({ item_id }) => item_id === externalItemId);
+    const known = externalItemId && isMissing ? await this.productById(externalItemId) : null;
+    const items = [...products, ...(known ? [known] : [])]
+      .filter(({ status }) => !isDeleted(status))
+      .map(({ item_id, status, skus: all }) => ({
+        externalItemId: item_id,
+        skus: Object.fromEntries(all.map(({ SellerSku, SkuId }) => [SellerSku, SkuId])),
+        state: ITEM_STATES[status?.toLowerCase() ?? ''] ?? ('BLOCKED' as const),
+      }));
+    return firstOf(items.sort(byCompleteness(skus, externalItemId)));
+  }
+
+  private async productsWith(skus: string[]): Promise<Product[]> {
     // Without any, Lazada would answer with everything it has.
-    if (skus.length === 0) return null;
+    if (skus.length === 0) return [];
     const name = '/products/get';
     const reply = await this.get(name, {
       filter: 'all',
       sku_seller_list: JSON.stringify(skus.slice(0, MAX_LOOKUP)),
       limit: '50',
     });
-    const products = (read(name, productsSchema, reply).data?.products ?? [])
-      .filter(({ status }) => !/^deleted$/i.test(status ?? ''))
-      .map(({ item_id, status, skus: all }) => ({
-        externalItemId: item_id,
-        skus: Object.fromEntries(
-          all.flatMap(({ SellerSku, SkuId }) => (skus.includes(SellerSku) ? [[SellerSku, SkuId]] : [])),
-        ),
-        state: /^inactive$/i.test(status ?? '') ? ('OFF_SALE' as const) : ('ON_SALE' as const),
-      }));
-    // There should be one. If not, the most complete.
-    const count = (item: MarketplaceItem) => Object.keys(item.skus).length;
-    return products.sort((a, b) => count(b) - count(a)).find((item) => count(item) > 0) ?? null;
+    const products = read(name, productsSchema, reply).data?.products ?? [];
+    return products.filter((product) =>
+      product.skus.some(({ SellerSku }) => skus.includes(SellerSku)),
+    );
+  }
+
+  /** Null if Lazada doesn't know it. */
+  private async productById(itemId: string): Promise<Product | null> {
+    const name = '/product/item/get';
+    try {
+      const reply = await this.get(name, { item_id: itemId });
+      return read(name, z.object({ data: listedSchema }), reply).data;
+    } catch (error) {
+      if (error instanceof MarketplaceError && ITEM_UNKNOWN.has(error.code ?? '')) return null;
+      throw error;
+    }
   }
 
   /**
@@ -530,9 +550,12 @@ export class LazadaAdapter implements ChannelAdapter {
   async takeOffSale(externalItemId: string): Promise<void> {
     const item = `<ItemId>${xmlText(externalItemId)}</ItemId>`;
     const apiRequestBody = `<Request><Product>${item}</Product></Request>`;
-    await this.post('/product/deactivate', { apiRequestBody }).catch((error: unknown) => {
-      if (error instanceof MarketplaceError && error.code === ALREADY_INACTIVE) return;
-      throw error;
+    await this.post('/product/deactivate', { apiRequestBody }).catch(async (error: unknown) => {
+      if (!(error instanceof MarketplaceError)) throw error;
+      if (error.code === ALREADY_INACTIVE) return;
+      if (error.code !== DEACTIVATE_UNKNOWN) throw error;
+      const product = await this.productById(externalItemId);
+      if (product && !isDeleted(product.status)) throw error;
     });
   }
 
@@ -804,6 +827,23 @@ function refuseListing(error: unknown): never {
   }
   throw error;
 }
+/** /product/create: "BIZ_CHECK_SELLER_SKU_DUPLICATE". */
+const SKU_EXISTS = '4105';
+/** /product/deactivate: "Product not exists". */
+const DEACTIVATE_UNKNOWN = 'E0002';
+/** /product/item/get: "Item not exist", and "SKU not exist", which is explained the same way. */
+const ITEM_UNKNOWN = new Set(['207', '208']);
+/**
+ * By `status` in lower case. UNCONFIRMED: Lazada publishes no full list. Its examples have "Active",
+ * "InActive" and "Pending QC", and its filters are named live, inactive, deleted, pending, rejected
+ * and sold-out. Any that isn't here counts as blocked.
+ */
+const ITEM_STATES: Record<string, MarketplaceItem['state']> = {
+  active: 'ON_SALE',
+  live: 'ON_SALE',
+  inactive: 'OFF_SALE',
+};
+const isDeleted = (status: string | null | undefined) => /^deleted$/i.test(status ?? '');
 /** /product/deactivate: "The current item is already in the Inactive state". */
 const ALREADY_INACTIVE = 'E0004';
 /** /im/session/open: "only order IDs created within 30 days can be used". */

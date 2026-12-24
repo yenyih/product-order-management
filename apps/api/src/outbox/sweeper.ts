@@ -14,7 +14,7 @@ export interface Sweep {
    * ends only that job, so it first saves a final state for this to leave out. A function if it
    * depends on the time.
    */
-  due: Prisma.Sql | (() => Prisma.Sql);
+  due: Prisma.Sql | (() => Promise<Prisma.Sql>);
 }
 
 /**
@@ -57,6 +57,7 @@ export class Sweeper {
   }
 
   private async run(name: string, { type, due }: Sweep): Promise<number> {
+    const entities = typeof due === 'function' ? await due() : due;
     // New rows, not the old ones again: BullMQ ignores a job id it still holds, such as a failed
     // job's. Random order, so that more than MAX_ROWS hopeless entities can't block the rest.
     const added = await runExclusively(
@@ -64,7 +65,7 @@ export class Sweeper {
       `sweep:${name}`,
       (tx) => tx.$executeRaw`
         INSERT INTO "OutboxEvent" (type, "entityId")
-        SELECT ${type}, due."entityId" FROM (${typeof due === 'function' ? due() : due}) due
+        SELECT ${type}, due."entityId" FROM (${entities}) due
         WHERE NOT EXISTS (
           SELECT 1 FROM "OutboxEvent" queued
           WHERE queued."publishedAt" IS NULL

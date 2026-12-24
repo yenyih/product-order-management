@@ -1,6 +1,6 @@
 import { type Channel, type Decimal, money, toText } from '@esim/domain';
 import { Injectable } from '@nestjs/common';
-import { CHANNEL_PREFIX } from '../channel-prefix.js';
+import { CHANNEL_PREFIX, MAX_CHANNEL_ORDER_NO } from '../channel-prefix.js';
 import { lockOrderPurchases, lockOrderUnits } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
@@ -33,9 +33,6 @@ export type NormalisedOrder = {
 export class OrderConflictError extends Error {
   override name = 'OrderConflictError';
 }
-
-/** The provider's limit on `channelOrderNo`. */
-const MAX_CHANNEL_ORDER_NO = 100;
 
 /** The one way in for orders of every channel, so that each eSIM sold is bought exactly once. */
 @Injectable()
@@ -127,10 +124,13 @@ const isStale = (stored: StoredOrder, { paymentState }: NormalisedOrder): boolea
 const orderNoPrefix = ({ channel, externalOrderId }: NormalisedOrder) =>
   `${CHANNEL_PREFIX[channel]}-${externalOrderId}-`;
 
-/** Before anything is saved: cut short, two orders could share a number. */
+/**
+ * Before anything is saved: cut short, two orders could share a number. Leaves room for 999
+ * attempts.
+ */
 function checkOrderNumbersFit(order: NormalisedOrder): void {
   const units = order.items.reduce((sum, item) => sum + item.quantity, 0);
-  const longest = `${orderNoPrefix(order)}${units}-A1`;
+  const longest = `${orderNoPrefix(order)}${units}-A999`;
   if (longest.length > MAX_CHANNEL_ORDER_NO) {
     throw new Error(
       `${order.channel} order ID is too long: its order numbers would have ${longest.length} ` +

@@ -1,14 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
+import { MAX_CHANNEL_ORDER_NO } from '../channel-prefix.js';
 import { Clock } from '../clock.js';
 import { lockOrders, lockPurchases, lockUnits } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
+import type { EsimPurchase } from '../generated/prisma/client.js';
 import { type AttentionReason, refreshOrderStatus } from '../orders/order-status.js';
 import { RetryLater } from '../outbox/handlers.js';
 import { OutboxService } from '../outbox/outbox.service.js';
 import { ProviderClient } from '../provider/provider.client.js';
-import { ProviderError, type ProviderOrder } from '../provider/provider.types.js';
+import { ProviderError, type ProviderOrder, REFUSED_SUBCODES } from '../provider/provider.types.js';
 
 const SECOND_MS = 1000;
 const MINUTE_MS = 60 * SECOND_MS;
@@ -18,11 +20,28 @@ const MAX_RETRY_MS = 5 * MINUTE_MS;
 /** The random part of a delay, as a share of the rest. */
 const JITTER = 0.2;
 
+/**
+ * From just before the claim. A process that froze longer sends nothing, so that this stays far
+ * below MISSING_AFTER_MS.
+ */
+const SEND_WITHIN_MS = MINUTE_MS;
+/**
+ * The provider doesn't say how long it remembers an idempotency key. After this long without a
+ * send, the order is looked up before the key is used again.
+ */
+const TRUST_KEY_FOR_MS = 60 * MINUTE_MS;
+
 const LOOK_UP_EVERY_MS = MINUTE_MS;
-/** An order still missing this long after the last send was never made. */
+/**
+ * We take an order that is still missing this long after the last send for one that was never
+ * made. That is an assumption: the provider doesn't say how soon its lookup shows an order. If it
+ * is wrong, the order is flagged with LATE_PURCHASE once anything shows it.
+ */
 const MISSING_AFTER_MS = 10 * MINUTE_MS;
 /** The failure code when the provider refused nothing, but has no such order. */
 const NOT_FOUND = 'NOT_FOUND';
+/** The codes with which we mark a purchase as failed. A webhook brings others, mostly. */
+const OUR_FAILURE_CODES = [...REFUSED_SUBCODES, NOT_FOUND];
 
 /** Why `retryFailed` did nothing. */
 export type RetryRefusal =
@@ -30,7 +49,13 @@ export type RetryRefusal =
   | 'UNIT_ON_HOLD'
   /** Not failed, or someone else has just started the next attempt. */
   | 'UNIT_NOT_FAILED'
-  | 'PURCHASE_NOT_FAILED';
+  | 'PURCHASE_NOT_FAILED'
+  /** The provider has the order of the failed attempt, so another would buy a second eSIM. */
+  | 'ALREADY_BOUGHT'
+  /** The provider couldn't be asked about the failed attempt, or a newer attempt has failed. */
+  | 'TRY_AGAIN_LATER'
+  /** The next order number would be longer than the provider takes. */
+  | 'ORDER_NUMBER_TOO_LONG';
 
 export class RetryRefusedError extends Error {
   override name = 'RetryRefusedError';
@@ -52,9 +77,12 @@ interface Attempt {
   lastSentAt: Date | null;
   /** A refusal that proves nothing yet, because an earlier send may have bought the eSIM. */
   failureCode: string | null;
-  /** False when it may only be looked up. */
-  maySend: boolean;
+  next: 'SEND' | 'LOOK_UP' | 'LOOK_UP_THEN_SEND';
+  /** For the send, as a time of `Clock.monotonic`. */
+  deadline: number;
 }
+
+type PurchaseRef = Pick<Attempt, 'id' | 'unitId'>;
 
 /**
  * Buys one eSIM per unit. Buying twice is the worst outcome, so a purchase keeps its idempotency
@@ -76,15 +104,21 @@ export class PurchaseService {
    * as the outcome is unknown. Safe to call any number of times, also at once.
    */
   async submit(purchaseId: string): Promise<void> {
-    const attempt = await this.claim(purchaseId);
+    let attempt = await this.claim(purchaseId);
+    if (attempt?.next === 'LOOK_UP_THEN_SEND') {
+      const order = await this.findOrder(attempt.channelOrderNo);
+      if (order) return this.saveFound(attempt, order);
+      attempt = await this.claim(purchaseId, { isKnownMissing: true });
+    }
     if (!attempt) return;
-    if (!attempt.maySend) return this.lookUp(attempt);
+    if (attempt.next !== 'SEND') return this.lookUp(attempt);
 
-    const { productCode, channelOrderNo, idempotencyKey, sendCount } = attempt;
-    const result = await this.provider.createOrder({ productCode, channelOrderNo, idempotencyKey });
+    const { productCode, channelOrderNo, idempotencyKey, sendCount, deadline } = attempt;
+    const order = { productCode, channelOrderNo, idempotencyKey };
+    const result = await this.provider.createOrder(order, deadline);
     switch (result.kind) {
       case 'ACCEPTED':
-        return this.saveAccepted(purchaseId, result.providerOrderNo);
+        return this.saveAccepted(attempt, result.providerOrderNo);
       case 'RETRY':
         throw new RetryLater(retryDelay(sendCount), result.reason);
       case 'FAILED':
@@ -97,36 +131,37 @@ export class PurchaseService {
 
   /**
    * Starts a new attempt for a unit whose purchase has failed, and returns the new purchase's id.
-   * Throws RetryRefusedError when that isn't safe.
+   * Throws RetryRefusedError when that isn't safe. Asks the provider first whether it has made the
+   * failed attempt's order after all.
    */
   async retryFailed(unitId: string, actorId: string): Promise<string> {
+    const { latest: failed } = await nextAttempt(this.db, unitId);
+    const found = await this.findOrder(failed.channelOrderNo).catch((error: unknown) => {
+      throw error instanceof RetryLater ? new RetryRefusedError('TRY_AGAIN_LATER') : error;
+    });
+    if (found && isUsable(found)) {
+      await this.saveLate(failed, found.orderNo, () => true);
+      throw new RetryRefusedError('ALREADY_BOUGHT');
+    }
+
     const { purchaseId, attemptNo } = await this.db.runInTransaction(async (tx) => {
-      const orderId = await orderOfUnit(tx, unitId);
-      if (!orderId) throw new RetryRefusedError('UNIT_NOT_FOUND');
+      const orderId = (await orderOfUnit(tx, unitId))!;
       await lockOrders(tx, [orderId]);
       await lockUnits(tx, [unitId]);
-      const unit = await tx.esimUnit.findUniqueOrThrow({
-        where: { id: unitId },
-        select: {
-          status: true,
-          deliveryHold: true,
-          orderItem: { select: { product: { select: { netPriceUsd: true } } } },
-          purchases: { orderBy: { attemptNo: 'desc' }, take: 1 },
-        },
-      });
-      const [latest] = unit.purchases;
-      if (unit.deliveryHold) throw new RetryRefusedError('UNIT_ON_HOLD');
-      if (unit.status !== 'FAILED') throw new RetryRefusedError('UNIT_NOT_FAILED');
-      if (latest?.status !== 'FAILED') throw new RetryRefusedError('PURCHASE_NOT_FAILED');
+      const { latest, attemptNo, channelOrderNo, costUsd } = await nextAttempt(tx, unitId);
+      if (latest.id !== failed.id) throw new RetryRefusedError('TRY_AGAIN_LATER');
+      const { providerOrderNo, failureCode } = latest;
+      // The lookup may have shown that order as failed. Otherwise the number proves a purchase.
+      const isProof = providerOrderNo !== null && providerOrderNo !== found?.orderNo;
+      if (isProof && isOurFailure(failureCode)) throw new RetryRefusedError('ALREADY_BOUGHT');
 
-      const attemptNo = latest.attemptNo + 1;
       const { id: purchaseId } = await tx.esimPurchase.create({
         data: {
           unitId,
           attemptNo,
           idempotencyKey: randomUUID(),
-          channelOrderNo: latest.channelOrderNo.replace(/-A\d+$/, `-A${attemptNo}`),
-          costUsd: unit.orderItem.product!.netPriceUsd,
+          channelOrderNo,
+          costUsd,
         },
         select: { id: true },
       });
@@ -145,9 +180,14 @@ export class PurchaseService {
 
   /**
    * Null when there is nothing to do. Otherwise the send is on record before it is made, so a
-   * crash can only lead to another send with the same key.
+   * crash can only lead to another send with the same key. `isKnownMissing` says that the provider
+   * has just been asked and has no such order.
    */
-  private claim(purchaseId: string): Promise<Attempt | null> {
+  private claim(
+    purchaseId: string,
+    { isKnownMissing = false } = {},
+  ): Promise<Attempt | null> {
+    const deadline = this.clock.monotonic() + SEND_WITHIN_MS;
     return this.db.runInTransaction(async (tx) => {
       const found = await tx.esimPurchase.findUnique({
         where: { id: purchaseId },
@@ -185,51 +225,101 @@ export class PurchaseService {
 
       const { productCode } = unit.orderItem.product!;
       const isClaimable = unit.status === (isNew ? 'PENDING' : 'PURCHASING') && !unit.deliveryHold;
-      if (!isClaimable || purchase.failureCode !== null) {
-        return isNew ? null : { ...purchase, productCode, maySend: false };
+      if (isNew && !isClaimable) {
+        if (unit.status !== 'PENDING' && unit.status !== 'CANCELLED') {
+          this.logger.warn(`Purchase ${purchaseId} was never sent, but its unit is ${unit.status}`);
+        }
+        return null;
       }
+      const unsent = { ...purchase, productCode, deadline };
+      if (!isClaimable || purchase.failureCode !== null) return { ...unsent, next: 'LOOK_UP' };
 
-      const sent = {
-        sendCount: purchase.sendCount + 1,
-        lastSentAt: this.clock.now(),
-      };
+      const now = await this.clock.now(tx);
+      const { lastSentAt } = purchase;
+      const isKeyOld = lastSentAt && now.getTime() - lastSentAt.getTime() > TRUST_KEY_FOR_MS;
+      if (isKeyOld && !isKnownMissing) return { ...unsent, next: 'LOOK_UP_THEN_SEND' };
+
+      const sent = { sendCount: purchase.sendCount + 1, lastSentAt: now };
       await tx.esimUnit.update({ where: { id: found.unitId }, data: { status: 'PURCHASING' } });
       await tx.esimPurchase.update({
         where: { id: purchaseId },
         data: { ...sent, status: 'SUBMITTED', submittedAt: submittedAt ?? sent.lastSentAt },
       });
-      return { ...purchase, ...sent, productCode, maySend: true };
+      return { ...unsent, ...sent, next: 'SEND' };
     });
   }
 
   private async lookUp(attempt: Attempt): Promise<void> {
-    const { id, channelOrderNo, lastSentAt, failureCode } = attempt;
-    const lookedUpAt = this.clock.now().getTime();
-    let order: ProviderOrder | null;
-    try {
-      order = await this.provider.findOrder(channelOrderNo);
-    } catch (error) {
-      if (!(error instanceof ProviderError)) throw error;
-      throw new RetryLater(LOOK_UP_EVERY_MS, error.message);
-    }
-    if (order) return this.saveAccepted(id, order.orderNo);
+    const { channelOrderNo, lastSentAt, failureCode } = attempt;
+    const lookedUpAt = await this.clock.now(this.db);
+    const order = await this.findOrder(channelOrderNo);
+    if (order) return this.saveFound(attempt, order);
 
-    const isMissing = lastSentAt && lookedUpAt - lastSentAt.getTime() >= MISSING_AFTER_MS;
+    const isMissing =
+      lastSentAt && lookedUpAt.getTime() - lastSentAt.getTime() >= MISSING_AFTER_MS;
     if (isMissing && (await this.fail(attempt, failureCode ?? NOT_FOUND))) return;
     throw new RetryLater(LOOK_UP_EVERY_MS, 'the provider has no such order yet');
   }
 
+  /** Null only when the provider says it has no such order. */
+  private async findOrder(channelOrderNo: string): Promise<ProviderOrder | null> {
+    try {
+      return await this.provider.findOrder(channelOrderNo);
+    } catch (error) {
+      if (!(error instanceof ProviderError)) throw error;
+      throw new RetryLater(LOOK_UP_EVERY_MS, error.message);
+    }
+  }
+
+  private saveFound(purchase: PurchaseRef, order: ProviderOrder): Promise<void> {
+    return this.saveAccepted(purchase, order.orderNo, isUsable(order));
+  }
+
   /** Leaves the status alone: the webhook may have come first and resolved the purchase. */
-  private async saveAccepted(purchaseId: string, providerOrderNo: string): Promise<void> {
-    const [saved] = await this.db.$queryRaw<{ status: string }[]>`
+  private async saveAccepted(
+    purchase: PurchaseRef,
+    providerOrderNo: string,
+    wasBought = true,
+  ): Promise<void> {
+    const saved = await this.db.$executeRaw`
       UPDATE "EsimPurchase" SET "providerOrderNo" = ${providerOrderNo},
         "failureCode" = CASE WHEN status = 'SUBMITTED' THEN NULL ELSE "failureCode" END,
         "updatedAt" = now()
-      WHERE id = ${purchaseId}::uuid AND "providerOrderNo" IS NULL
-      RETURNING status`;
-    if (saved?.status === 'FAILED') {
-      this.logger.error(`Purchase ${purchaseId} was accepted, but is already marked as failed`);
-    }
+      WHERE id = ${purchase.id}::uuid AND "providerOrderNo" IS NULL AND status <> 'FAILED'`;
+    if (saved === 1) return;
+    // A failure that the webhook reported is no contradiction: the provider accepts first, and
+    // then fails to issue. It also brings the order number, or a code that isn't ours.
+    await this.saveLate(
+      purchase,
+      providerOrderNo,
+      (before) => wasBought && before.providerOrderNo === null && isOurFailure(before.failureCode),
+    );
+  }
+
+  /** For a purchase marked as failed: saves its order, and flags it if `isLate` says so. */
+  private async saveLate(
+    { id, unitId }: PurchaseRef,
+    providerOrderNo: string,
+    isLate: (before: Pick<EsimPurchase, 'providerOrderNo' | 'failureCode'>) => boolean,
+  ): Promise<void> {
+    const flagged = await this.db.runInTransaction(async (tx) => {
+      const orderId = (await orderOfUnit(tx, unitId))!;
+      await lockOrders(tx, [orderId]);
+      await lockUnits(tx, [unitId]);
+      await lockPurchases(tx, [id]);
+      const before = await tx.esimPurchase.findUniqueOrThrow({
+        where: { id },
+        select: { status: true, providerOrderNo: true, failureCode: true },
+      });
+      if (before.status !== 'FAILED') return false;
+      if (before.providerOrderNo === null) {
+        await tx.esimPurchase.update({ where: { id }, data: { providerOrderNo } });
+      }
+      if (!isLate(before)) return false;
+      await refreshOrderStatus(tx, orderId, { add: ['LATE_PURCHASE'] });
+      return true;
+    });
+    if (flagged) this.logger.error(`Purchase ${id} is marked as failed, but the provider sold it`);
   }
 
   /** False if the purchase is no longer waiting for an answer. */
@@ -243,12 +333,13 @@ export class PurchaseService {
   /** False, with nothing changed, if it was resolved or sent again since `attempt` was read. */
   private async fail({ id, unitId, sendCount }: Attempt, code: string): Promise<boolean> {
     const failed = await this.db.runInTransaction(async (tx) => {
+      const now = await this.clock.now(tx);
       const orderId = (await orderOfUnit(tx, unitId))!;
       await lockOrders(tx, [orderId]);
       await lockUnits(tx, [unitId]);
       const updated = await tx.$executeRaw`
         UPDATE "EsimPurchase" SET status = 'FAILED', "failureCode" = ${code},
-          "resolvedAt" = ${this.clock.now()}::timestamptz, "updatedAt" = now()
+          "resolvedAt" = ${now}::timestamptz, "updatedAt" = now()
         WHERE id = ${id}::uuid AND status = 'SUBMITTED' AND "providerOrderNo" IS NULL
           AND "sendCount" = ${sendCount}`;
       if (updated === 0) return false;
@@ -263,6 +354,36 @@ export class PurchaseService {
     if (failed) this.logger.warn(`Purchase ${id} failed: ${code}`);
     return failed;
   }
+}
+
+const isOurFailure = (code: string | null) => code !== null && OUR_FAILURE_CODES.includes(code);
+
+/** The provider shows an order that it couldn't issue, and didn't charge for, as failed. */
+const isUsable = (order: ProviderOrder) => order.profileStatus !== 'failed';
+
+/** What comes after the unit's failed attempt. Throws RetryRefusedError if nothing may. */
+async function nextAttempt(tx: Tx, unitId: string) {
+  const unit = await tx.esimUnit.findUnique({
+    where: { id: unitId },
+    select: {
+      status: true,
+      deliveryHold: true,
+      orderItem: { select: { product: { select: { netPriceUsd: true } } } },
+      purchases: { orderBy: { attemptNo: 'desc' }, take: 1 },
+    },
+  });
+  if (!unit) throw new RetryRefusedError('UNIT_NOT_FOUND');
+  const [latest] = unit.purchases;
+  if (unit.deliveryHold) throw new RetryRefusedError('UNIT_ON_HOLD');
+  if (unit.status !== 'FAILED') throw new RetryRefusedError('UNIT_NOT_FAILED');
+  if (latest?.status !== 'FAILED') throw new RetryRefusedError('PURCHASE_NOT_FAILED');
+
+  const attemptNo = latest.attemptNo + 1;
+  const channelOrderNo = latest.channelOrderNo.replace(/-A\d+$/, `-A${attemptNo}`);
+  if (channelOrderNo.length > MAX_CHANNEL_ORDER_NO) {
+    throw new RetryRefusedError('ORDER_NUMBER_TOO_LONG');
+  }
+  return { latest, attemptNo, channelOrderNo, costUsd: unit.orderItem.product!.netPriceUsd };
 }
 
 async function orderOfUnit(tx: Tx, unitId: string): Promise<string | undefined> {

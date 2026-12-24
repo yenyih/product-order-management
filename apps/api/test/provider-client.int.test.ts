@@ -3,6 +3,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Logger } from '@nestjs/common';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Clock } from '../src/clock.js';
 import { PrismaService } from '../src/db/prisma.service.js';
 import { ProviderClient } from '../src/provider/provider.client.js';
 import { TokenStore } from '../src/provider/token.store.js';
@@ -35,7 +36,9 @@ afterEach(() => {
 });
 
 /** A client with nothing cached, as after a restart. */
-const newClient = () => new ProviderClient(new TokenStore(db));
+const newClient = () => new ProviderClient(new TokenStore(db), new Clock());
+/** Never reached. */
+const LATER = Infinity;
 const order = (key: string, productCode = K7) => ({
   productCode,
   channelOrderNo: `SHP-${key}`,
@@ -97,7 +100,7 @@ describe('with a stub provider', () => {
 
   afterEach(() => stub.close());
 
-  const create = () => newClient().createOrder(order('a'));
+  const create = () => newClient().createOrder(order('a'), LATER);
 
   it('accepts an order with an orderNo', async () => {
     stub.reply(() => ({ body: ok({ orderNo: 'PV1' }) }));
@@ -195,7 +198,7 @@ describe('with a stub provider', () => {
     }));
     const client = newClient();
     const ten = () =>
-      Promise.all(Array.from({ length: 10 }, (_, index) => client.createOrder(order(`${index}`))));
+      Promise.all(Array.from({ length: 10 }, (_, index) => client.createOrder(order(`${index}`), LATER)));
     const tokenCalls = () => stub.paths().filter((path) => path === 'oauth/token').length;
 
     await ten();
@@ -205,6 +208,31 @@ describe('with a stub provider', () => {
     }));
     expect(new Set((await ten()).map((result) => result.kind))).toEqual(new Set(['ACCEPTED']));
     expect(tokenCalls()).toBe(2);
+  });
+
+  it('sends no order after the deadline', async () => {
+    stub.reply(() => ({ body: ok({ orderNo: 'PV1' }) }));
+    expect(await newClient().createOrder(order('a'), performance.now() - 1)).toEqual({
+      kind: 'RETRY',
+      reason: 'too late to send',
+    });
+    expect(stub.paths().filter((path) => path.endsWith('order/create'))).toEqual([]);
+  });
+
+  it('does not send again with a new token after the deadline', async () => {
+    let now = 0;
+    const clock = new Clock();
+    vi.spyOn(clock, 'monotonic').mockImplementation(() => now);
+    stub.reply(() => {
+      now = 1000;
+      return { body: refused('2003') };
+    });
+    const client = new ProviderClient(new TokenStore(db), clock);
+    expect(await client.createOrder(order('a'), 1000)).toEqual({
+      kind: 'RETRY',
+      reason: 'too late to send',
+    });
+    expect(stub.paths().filter((path) => path.endsWith('order/create'))).toHaveLength(1);
   });
 
   it('finds no order only when the provider says there is none', async () => {
@@ -251,7 +279,7 @@ describe('with the provider mock', () => {
 
   /** Creates an order and waits until its eSIM was issued. */
   const issued = async (client: ProviderClient, key: string, productCode = K7) => {
-    expect(await client.createOrder(order(key, productCode))).toMatchObject({ kind: 'ACCEPTED' });
+    expect(await client.createOrder(order(key, productCode), LATER)).toMatchObject({ kind: 'ACCEPTED' });
     return vi.waitFor(async () => {
       const found = await client.findOrder(`SHP-${key}`);
       expect(found?.iccid).toBeTruthy();
@@ -263,8 +291,8 @@ describe('with the provider mock', () => {
     vi.stubEnv('PROVIDER_TIMEOUT_MS', '200');
     const client = newClient();
     await mock.scenario('create', 'timeout_after_accept');
-    expect(await client.createOrder(order('a'))).toEqual({ kind: 'RETRY', reason: 'TimeoutError' });
-    const retried = await client.createOrder(order('a'));
+    expect(await client.createOrder(order('a'), LATER)).toEqual({ kind: 'RETRY', reason: 'TimeoutError' });
+    const retried = await client.createOrder(order('a'), LATER);
     expect(retried).toMatchObject({ kind: 'ACCEPTED' });
     expect(await mock.orders()).toMatchObject([{ channelOrderNo: 'SHP-a' }]);
   });
@@ -278,7 +306,7 @@ describe('with the provider mock', () => {
     ['token_expired', { kind: 'ACCEPTED' }],
   ])('maps the scenario %s', async (behaviour, result) => {
     await mock.scenario('create', behaviour);
-    expect(await newClient().createOrder(order('a'))).toMatchObject(result);
+    expect(await newClient().createOrder(order('a'), LATER)).toMatchObject(result);
   });
 
   it('finds an order with its eSIM', async () => {
@@ -366,7 +394,7 @@ describe('with the provider mock', () => {
     const client = newClient();
     const found = await issued(client, 'a');
     await mock.scenario('create', 'fail:4010');
-    await client.createOrder(order('b'));
+    await client.createOrder(order('b'), LATER);
     const { accessTokenEncrypted } = await storedToken();
     // Reads back the token the mock issued, without asking for another.
     const accessToken = await new TokenStore(db).accessToken(() =>

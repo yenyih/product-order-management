@@ -1,9 +1,11 @@
 import { splitCatalogue } from '@esim/domain';
 import { Injectable, Logger } from '@nestjs/common';
+import { Clock } from '../clock.js';
 import { providerConfig } from '../config.js';
 import {
   type CreateResult,
   ProviderError,
+  REFUSED_SUBCODES,
   type ProviderOrder,
   type ProviderProductList,
   type ProviderProfile,
@@ -34,11 +36,6 @@ const SUCCESS = '0000';
 /** The wrapper around every business error: the subCode says which one. */
 const BUSINESS_ERROR = '5000';
 const TOKEN_REFUSED = ['2003', '2004'];
-/**
- * The only answers by which order/create refuses to sell: this request bought nothing. On a resend
- * after an unknown outcome an earlier try may have, so the caller must look the order up first.
- */
-const REFUSED_SUBCODES = ['4001', '4009', '4010', '4013', '5013'];
 const PAGE_SIZE = 100;
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -70,21 +67,27 @@ export class ProviderClient {
   private readonly logger = new Logger(ProviderClient.name);
   private readonly config = providerConfig();
 
-  constructor(private readonly tokens: TokenStore) {}
+  constructor(
+    private readonly tokens: TokenStore,
+    private readonly clock: Clock,
+  ) {}
 
-  /** Never throws. */
-  async createOrder({
-    productCode,
-    channelOrderNo,
-    idempotencyKey,
-  }: {
-    productCode: string;
-    channelOrderNo: string;
-    idempotencyKey: string;
-  }): Promise<CreateResult> {
+  /**
+   * Never throws. From `deadline` on, a time of `Clock.monotonic`, it sends nothing more and the
+   * result is RETRY: a process that was frozen must not buy what others have since given up on.
+   */
+  async createOrder(
+    {
+      productCode,
+      channelOrderNo,
+      idempotencyKey,
+    }: { productCode: string; channelOrderNo: string; idempotencyKey: string },
+    deadline: number,
+  ): Promise<CreateResult> {
     let reply: Reply;
     try {
-      reply = await this.call('order/create', { productCode, channelOrderNo, idempotencyKey });
+      const order = { productCode, channelOrderNo, idempotencyKey };
+      reply = await this.call('order/create', order, deadline);
     } catch (error) {
       return { kind: 'RETRY', reason: reasonOf(error) };
     }
@@ -234,12 +237,13 @@ export class ProviderClient {
   }
 
   /** Sends with a token, and once more with a new one if the provider refuses it. */
-  private async call(method: Method, body: object): Promise<Reply> {
+  private async call(method: Method, body: object, deadline = Infinity): Promise<Reply> {
     const request = () => this.requestToken();
     const token = await this.tokens.accessToken(request);
-    const reply = await this.post(method, body, token);
+    const reply = await this.post(method, body, token, deadline);
     if (!TOKEN_REFUSED.includes(reply.code)) return reply;
-    return this.post(method, body, await this.tokens.accessToken(request, token));
+    const newToken = await this.tokens.accessToken(request, token);
+    return this.post(method, body, newToken, deadline);
   }
 
   private async requestToken(): Promise<Token> {
@@ -256,7 +260,14 @@ export class ProviderClient {
   }
 
   /** Throws unless the provider sent an envelope. Logs no bodies or tokens. */
-  private async post(method: Method, body: object, token?: string): Promise<Reply> {
+  private async post(
+    method: Method,
+    body: object,
+    token?: string,
+    deadline = Infinity,
+  ): Promise<Reply> {
+    // Nothing may be awaited between this check and the request.
+    if (this.clock.monotonic() >= deadline) throw new ProviderError(method, 'too late to send');
     const started = performance.now();
     let outcome = '';
     try {

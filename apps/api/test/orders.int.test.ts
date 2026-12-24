@@ -732,15 +732,15 @@ describe('marketplace orders', () => {
   });
 
   it('refuses an ID that would not fit the provider, and saves nothing', async () => {
-    // "SHP-" and "-2-A1" leave 91 of the 100 characters.
-    await intake.upsert(shopee({ externalOrderId: 'x'.repeat(91) }));
+    // "SHP-" and "-2-A999" leave 89 of the 100 characters.
+    await intake.upsert(shopee({ externalOrderId: 'x'.repeat(89) }));
     const before = await everything();
-    await expect(intake.upsert(shopee({ externalOrderId: 'y'.repeat(92) }))).rejects.toThrow(
+    await expect(intake.upsert(shopee({ externalOrderId: 'y'.repeat(90) }))).rejects.toThrow(
       'too long',
     );
     expect(await everything()).toEqual(before);
     const [purchase] = await db.esimPurchase.findMany();
-    expect(purchase!.channelOrderNo).toHaveLength(100);
+    expect(purchase!.channelOrderNo).toHaveLength(98);
   });
 
   it('fails instead of losing a line whose ID is used twice', async () => {

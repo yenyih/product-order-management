@@ -24,7 +24,10 @@ export class PurchaseHandler implements OnModuleInit {
     this.handlers.registerHandler('purchase.requested', (id, eventId) => this.handle(id, eventId));
     this.sweeper.register('purchases', {
       type: 'purchase.requested',
-      due: () => unfinishedPurchases(new Date(this.clock.now().getTime() - SWEEP_AFTER_MS)),
+      due: async () => {
+        const now = await this.clock.now(this.db);
+        return unfinishedPurchases(new Date(now.getTime() - SWEEP_AFTER_MS));
+      },
     });
   }
 
@@ -33,18 +36,24 @@ export class PurchaseHandler implements OnModuleInit {
       await this.purchases.submit(purchaseId);
     } catch (error) {
       // The sweep can't see jobs that wait, and adds another for as long as the outcome is unknown.
-      // Only the newest goes on, or they would pile up.
+      // Only the newest goes on, or they would pile up. If that one has already ended, e.g. because
+      // the unit was on hold when it ran, no job is left, and the sweep adds the next one.
       if (error instanceof RetryLater && (await this.hasNewerEvent(purchaseId, eventId))) return;
       throw error;
     }
   }
 
   private async hasNewerEvent(purchaseId: string, eventId: string): Promise<boolean> {
-    const newer = await this.db.outboxEvent.findFirst({
-      where: { type: 'purchase.requested', entityId: purchaseId, id: { gt: eventId } },
-      select: { id: true },
-    });
-    return newer !== null;
+    try {
+      const newer = await this.db.outboxEvent.findFirst({
+        where: { type: 'purchase.requested', entityId: purchaseId, id: { gt: eventId } },
+        select: { id: true },
+      });
+      return newer !== null;
+    } catch {
+      // The job then waits as it asked to. An error here would use up one of its tries.
+      return false;
+    }
   }
 }
 

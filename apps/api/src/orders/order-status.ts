@@ -14,7 +14,9 @@ export type AttentionReason =
   /** Reported as paid after it was cancelled. Nothing was bought. */
   | 'PAID_AFTER_CANCEL'
   /** The provider sold us no eSIM for a unit. Staff can start another attempt. */
-  | 'PURCHASE_FAILED';
+  | 'PURCHASE_FAILED'
+  /** The provider sold us an eSIM after all, for a purchase already marked as failed. */
+  | 'LATE_PURCHASE';
 
 /** `Order.attentionReason` with `reason` in it, after any earlier ones. */
 export function addReason(reasons: string | null, reason: AttentionReason): string {

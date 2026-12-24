@@ -9,19 +9,26 @@ import {
   type BetweenPages,
   type BuyerMessage,
   type ChannelAdapter,
+  hasAllSkus,
+  ListingRefusedError,
+  type ListingRef,
   MalformedPushError,
   MarketplaceError,
+  type MarketplaceItem,
   MessageRefusedError,
   NotFoundError,
   type NormalisedRefund,
   type PriceResult,
   type PriceUpdate,
+  type PublishedItem,
   type PublishInput,
+  requireSkus,
   WrongCurrencyError,
 } from './channel-adapter.js';
 import {
   type MarketplaceReply,
   plainCode,
+  plainText,
   sendToMarketplace,
   UNREADABLE_CODE,
 } from './marketplace-http.js';
@@ -193,6 +200,20 @@ const tokensSchema = z.object({
 const modelsSchema = z.object({
   model: z.array(z.object({ model_id: idText, model_sku: z.string() })),
 });
+const itemIdsSchema = z.object({ item_id_list: z.array(idText).nullish() });
+const itemInfoSchema = z.object({
+  item_list: z
+    .array(
+      z.object({
+        item_id: idText,
+        item_sku: z.string().nullish(),
+        item_status: z.string(),
+        has_model: z.boolean().nullish(),
+      }),
+    )
+    .nullish(),
+});
+type ItemInfo = NonNullable<z.infer<typeof itemInfoSchema>['item_list']>[number];
 const pricesSchema = z.object({
   success_list: z.array(z.object({ model_id: idText })).nullish(),
   failure_list: z.array(z.object({ model_id: idText, failed_reason: z.string() })).nullish(),
@@ -345,23 +366,57 @@ export class ShopeeAdapter implements ChannelAdapter {
     return readWindow(from, to, readPage, betweenPages);
   }
 
-  async publishListing(listing: PublishInput): ReturnType<ChannelAdapter['publishListing']> {
-    const { title, description, tier1Name, tier2Name, variations } = listing;
-    const options1 = [...new Set(variations.map(({ option1 }) => option1))];
-    const options2 = [...new Set(variations.map(({ option2 }) => option2))];
-    const seller_stock = [{ stock: STOCK }];
-    const item = await this.post('product/add_item', {
+  async publishListing(
+    listing: PublishInput,
+    found: MarketplaceItem | null = null,
+    betweenCalls: (externalItemId: string) => Promise<void> = async () => {},
+  ): Promise<PublishedItem> {
+    const { variations } = listing;
+    const externalItemId = found?.externalItemId ?? (await this.addItem(listing));
+    let skus = found?.skus ?? {};
+    const hasSentPrices = !hasAllSkus(variations, skus);
+    if (hasSentPrices) {
+      // Made by someone else, or by a listing that has changed since.
+      if (Object.keys(skus).length > 0) requireSkus('product/get_model_list', listing, skus);
+      await betweenCalls(externalItemId);
+      skus = await this.addModels(externalItemId, listing);
+    }
+    if (!found?.isOnSale) {
+      await betweenCalls(externalItemId);
+      // Also the title: the item may be from an earlier try. Refusing this doesn't undo what is
+      // there, so it isn't a ListingRefusedError.
+      await this.post('product/update_item', {
+        item_id: idNumber(externalItemId),
+        item_name: listing.title,
+        description: listing.description,
+        item_status: 'NORMAL',
+      });
+    }
+    return { externalItemId, skus, hasSentPrices };
+  }
+
+  /** Not on sale yet: until it has its variations, buyers could order it without choosing one. */
+  private async addItem(listing: PublishInput): Promise<string> {
+    const name = 'product/add_item';
+    const { listingId, title, description, variations } = listing;
+    const item = await this.post(name, {
       ...ITEM_DETAILS,
       item_name: title,
+      item_sku: listingId,
+      item_status: 'UNLIST',
       description,
       original_price: priceNumber(variations[0]!.priceMyr),
-      seller_stock,
-    });
-    const { item_id } = read('product/add_item', z.object({ item_id: idText }), item);
-    // Takes 50 models, the most a listing may have.
+      seller_stock: [{ stock: STOCK }],
+    }).catch(refuseListing);
+    return read(name, z.object({ item_id: idText }), item).item_id;
+  }
+
+  /** Takes 50 models, the most a listing may have. */
+  private async addModels(itemId: string, listing: PublishInput): Promise<Record<string, string>> {
     const name = 'product/init_tier_variation';
+    const { tier1Name, tier2Name, options1, options2, variations } = listing;
     const models = await this.post(name, {
-      item_id: idNumber(item_id),
+      item_id: idNumber(itemId),
       tier_variation: [
         { name: tier1Name, option_list: options1.map((option) => ({ option })) },
         { name: tier2Name, option_list: options2.map((option) => ({ option })) },
@@ -370,14 +425,53 @@ export class ShopeeAdapter implements ChannelAdapter {
         tier_index: [options1.indexOf(option1), options2.indexOf(option2)],
         model_sku: sku,
         original_price: priceNumber(priceMyr),
-        seller_stock,
+        seller_stock: [{ stock: STOCK }],
       })),
-    });
-    const { model } = read(name, modelsSchema, models);
+    }).catch(refuseListing);
+    const skus = skusOf(read(name, modelsSchema, models));
+    requireSkus(name, listing, skus);
+    return skus;
+  }
+
+  /**
+   * v2.product.search_item takes an `item_sku`. UNCONFIRMED: how soon it finds a new item, whether it
+   * finds an unlisted one without `item_status`, and whether it answers with an error if it finds
+   * none. Known ids are therefore looked up first.
+   */
+  async findListing({ listingId, externalItemId }: ListingRef): Promise<MarketplaceItem | null> {
+    const known = externalItemId ? await this.itemInfo([externalItemId]) : [];
+    const items = known.length > 0 ? known : await this.itemInfo(await this.itemsWithSku(listingId));
+    const own = known.length > 0 ? known : items.filter(({ item_sku }) => item_sku === listingId);
+    // There should be one. If not, the most complete.
+    const [item] = own.sort((a, b) => Number(b.has_model ?? false) - Number(a.has_model ?? false));
+    if (!item) return null;
+    const name = 'product/get_model_list';
+    const models = item.has_model
+      ? await this.get(name, { item_id: item.item_id })
+      : { model: [] };
     return {
-      externalItemId: item_id,
-      skus: Object.fromEntries(model.map(({ model_sku, model_id }) => [model_sku, model_id])),
+      externalItemId: item.item_id,
+      skus: skusOf(read(name, modelsSchema, models)),
+      // An item in REVIEWING goes on sale by itself.
+      isOnSale: ['NORMAL', 'REVIEWING'].includes(item.item_status),
     };
+  }
+
+  private async itemsWithSku(itemSku: string): Promise<string[]> {
+    const name = 'product/search_item';
+    const reply = await this.get(name, { item_sku: itemSku, page_size: '50' }).catch(noneIfUnknown);
+    return read(name, itemIdsSchema, reply).item_id_list ?? [];
+  }
+
+  /** Without deleted ones, and those that Shopee doesn't know. */
+  private async itemInfo(ids: string[]): Promise<ItemInfo[]> {
+    if (ids.length === 0) return [];
+    const name = 'product/get_item_base_info';
+    const reply = await this.get(name, { item_id_list: ids.join() }).catch(noneIfUnknown);
+    const { item_list } = read(name, itemInfoSchema, reply);
+    return (item_list ?? []).filter(
+      ({ item_id, item_status }) => ids.includes(item_id) && !item_status.endsWith('_DELETE'),
+    );
   }
 
   async updatePrices(
@@ -519,7 +613,10 @@ export class ShopeeAdapter implements ChannelAdapter {
       reply = await this.send(name, params, body, newToken);
     }
     if (isNotFound(reply)) throw new NotFoundError(name, reply.code);
-    if (reply.code) throw new MarketplaceError(name, reply.code, reply.code);
+    if (reply.code) {
+      const detail = plainText(messageOf(reply));
+      throw new MarketplaceError(name, reply.code, reply.code, detail);
+    }
     return read(name, z.record(z.string(), z.unknown()), reply.body.response);
   }
 
@@ -616,6 +713,35 @@ const NOT_ABOUT_PRICES = new Set([
   'error_shop',
   UNREADABLE_CODE,
 ]);
+
+/**
+ * UNCONFIRMED: which errors of the calls for items are not about the item itself. These are passing
+ * ones from their error lists, on top of the above. A wrong guess here only means more tries.
+ */
+const NOT_ABOUT_LISTINGS = new Set([
+  ...NOT_ABOUT_PRICES,
+  'error_inner',
+  'error_system_busy',
+  'error_unknown',
+  'error_data',
+  'error_get_shop_fail',
+]);
+
+function refuseListing(error: unknown): never {
+  if (error instanceof MarketplaceError && error.code && !NOT_ABOUT_LISTINGS.has(error.code)) {
+    throw new ListingRefusedError(error.call, error.reason, error.code, error.detail);
+  }
+  throw error;
+}
+
+/** For lookups: an item that Shopee doesn't know is no item. */
+function noneIfUnknown(error: unknown): Record<string, unknown> {
+  if (error instanceof MarketplaceError && error.code === 'error_item_not_found') return {};
+  throw error;
+}
+
+const skusOf = ({ model }: z.infer<typeof modelsSchema>): Record<string, string> =>
+  Object.fromEntries(model.map(({ model_sku, model_id }) => [model_sku, model_id]));
 
 /**
  * v2.order.get_order_detail documents "Wrong parameters, detail: the order is not found.". The code

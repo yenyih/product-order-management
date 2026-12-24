@@ -81,6 +81,7 @@ const validateInput = z
   })
   .refine(usesKnownOptions, UNKNOWN_OPTION);
 const version = z.int().positive();
+const versionInput = z.strictObject({ version });
 const saveInput = z
   .strictObject({ version, ...contentFields })
   .refine(usesKnownOptions, UNKNOWN_OPTION);
@@ -144,6 +145,18 @@ export class ListingsController {
   @RequirePermission('listings.view')
   detail(@CurrentUser() staff: CurrentStaff, @Param('id') listingId: string) {
     return this.lists.detail(parseInput(id, listingId), staff.role);
+  }
+
+  @Post(':id/publish')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('listings.edit')
+  publish(
+    @CurrentUser() staff: CurrentStaff,
+    @Param('id') listingId: string,
+    @Body() body: unknown,
+  ) {
+    const input = parseInput(versionInput, body);
+    return this.listings.publish(parseInput(id, listingId), input.version, staff.id);
   }
 
   @Put(':id')

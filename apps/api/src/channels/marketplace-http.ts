@@ -20,6 +20,14 @@ export const UNREADABLE_CODE = 'unreadable code';
 export const plainCode = (value: unknown): string =>
   typeof value === 'string' && /^[\w.-]{1,80}$/.test(value) ? value : UNREADABLE_CODE;
 
+const MAX_DETAIL = 200;
+
+/** A marketplace's own words, as they can be stored and shown. */
+export const plainText = (value: unknown): string | undefined =>
+  typeof value === 'string'
+    ? value.replace(/[\p{Cc}\p{Cs}]+/gu, ' ').trim().slice(0, MAX_DETAIL) || undefined
+    : undefined;
+
 /** Names the problem only: the message of a failed fetch can hold the address, and so a token. */
 function reasonOf(error: unknown): string {
   if (error instanceof MarketplaceError) return error.reason;

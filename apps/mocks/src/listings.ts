@@ -11,6 +11,39 @@ export interface MockSku {
   price: string;
 }
 
+/** What a marketplace holds of one listing. */
+export interface MockItem {
+  id: string;
+  title: string;
+  description: string;
+  /** Shopee's `item_sku`. */
+  itemSku: string;
+  onSale: boolean;
+  /** Whether a call made it, and not the seed. */
+  isPublished: boolean;
+  /** Empty while a Shopee item has no variations yet. */
+  skus: MockSku[];
+}
+
+/** The items of those SKUs. */
+export function itemsOf(skus: MockSku[]): Map<string, MockItem> {
+  const items = new Map<string, MockItem>();
+  for (const sku of skus) {
+    const item = items.get(sku.itemId) ?? {
+      id: sku.itemId,
+      title: sku.title,
+      description: '',
+      itemSku: '',
+      onSale: true,
+      isPublished: false,
+      skus: [],
+    };
+    item.skus.push(sku);
+    items.set(item.id, item);
+  }
+  return items;
+}
+
 /** As in the API's seed (apps/api/src/seed.ts), whose ids these must match. A test compares them. */
 const PRICING = { markup: money('1.5'), usdMyrRate: money('4.00') };
 const PREFIX = { SHOPEE: 'SHP', LAZADA: 'LZD' };

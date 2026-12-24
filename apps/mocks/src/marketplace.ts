@@ -1,5 +1,5 @@
 import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
-import { type Marketplace, type MockSku, seededSkus } from './listings.js';
+import { itemsOf, type Marketplace, type MockItem, type MockSku, seededSkus } from './listings.js';
 import type { Scenarios } from './scenarios.js';
 
 export interface MarketplaceOptions {
@@ -116,7 +116,6 @@ export abstract class MarketplaceMock {
   protected refunds = new Map<string, MarketRefund>();
   /** By item id, then SKU id. */
   protected prices = new Map<string, string>();
-  protected published = new Map<string, unknown>();
   protected confirmed: string[] = [];
   /** Chat messages passed on to buyers, oldest first. */
   protected messages: { buyerId: string; text: string }[] = [];
@@ -124,7 +123,9 @@ export abstract class MarketplaceMock {
   private calls: string[] = [];
   private usedRefreshTokens = new Set<string>();
   private refusedAccessTokens = new Set<string>();
-  private skus?: Map<string, MockSku>;
+  /** The seed's. Kept, as the provider's catalogue may change later. */
+  private seeded?: MockSku[];
+  private items?: Map<string, MockItem>;
   private readonly timers = new Set<NodeJS.Timeout>();
   private running = new AbortController();
   private pushes: { status: number | null; body: string }[] = [];
@@ -155,7 +156,7 @@ export abstract class MarketplaceMock {
     return this.respond(request);
   }
 
-  /** `create`, `change`, `refund`, `settlement` or `push`, as posted to the mock's control address. */
+  /** `create`, `change`, `refund`, `settlement`, `push` or `empty`, as posted to the mock's control address. */
   control(action: string, body: Record<string, unknown>): ControlReply | undefined {
     switch (action) {
       case 'create':
@@ -168,6 +169,10 @@ export abstract class MarketplaceMock {
         return this.settle(body);
       case 'push':
         return this.pushAgain(body);
+      case 'empty':
+        // As a new shop: without the seed's items.
+        this.items = new Map();
+        return {};
     }
   }
 
@@ -178,7 +183,12 @@ export abstract class MarketplaceMock {
       calls: this.calls,
       pushes: this.pushes,
       prices: Object.fromEntries(this.prices),
-      published: Object.fromEntries(this.published),
+      published: Object.fromEntries(
+        [...this.listedItems()].filter(([, { isPublished }]) => isPublished),
+      ),
+      items: Object.fromEntries(
+        [...this.listedItems()].map(([id, { title, onSale }]) => [id, { title, onSale }]),
+      ),
       confirmed: this.confirmed,
       messages: this.messages,
       listings: [...this.listed().values()],
@@ -193,7 +203,7 @@ export abstract class MarketplaceMock {
     this.orders.clear();
     this.refunds.clear();
     this.prices.clear();
-    this.published.clear();
+    this.items = undefined;
     this.confirmed = [];
     this.messages = [];
     this.calls = [];
@@ -203,7 +213,15 @@ export abstract class MarketplaceMock {
   }
 
   protected listed(): Map<string, MockSku> {
-    return (this.skus ??= seededSkus(this.marketplace, this.products));
+    return new Map(
+      [...this.listedItems().values()].flatMap(({ skus }) => skus.map((each) => [each.sku, each])),
+    );
+  }
+
+  /** The seed's items and those made by a call, by id. */
+  protected listedItems(): Map<string, MockItem> {
+    this.seeded ??= [...seededSkus(this.marketplace, this.products).values()];
+    return (this.items ??= itemsOf(this.seeded));
   }
 
   // ---------------------------------------------------------------- Tokens

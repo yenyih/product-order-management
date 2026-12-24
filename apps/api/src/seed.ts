@@ -98,6 +98,7 @@ async function seedListings(tx: Tx, catalogue: CatalogueProduct[]) {
         tier1Name: draft.tier1Name,
         tier2Name: draft.tier2Name,
         status: 'LIVE' as const,
+        marketplaceStatus: external ? ('SYNCED' as const) : null,
         externalItemId: external ? `${prefix}-ITEM-${String(index + 1).padStart(3, '0')}` : null,
       };
     }),

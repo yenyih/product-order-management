@@ -56,6 +56,9 @@ interface ListingRow {
   status: ListingStatus;
   version: number;
   limitBreach: boolean;
+  externalItemId: string | null;
+  marketplaceStatus: PushStatus | null;
+  marketplaceError: string | null;
   options1: number;
   options2: number;
   createdAt: Date;
@@ -250,7 +253,8 @@ export class ListingLists {
       SELECT l.id, l.channel::text AS channel, d.id AS "destinationId", d.name AS destination,
         d."countryCodes", l."productType"::text AS "productType", l.title, l."tier1Name",
         l."tier2Name", l.status::text AS status, l.version, l."limitBreach", l."createdAt",
-        l."updatedAt",
+        l."updatedAt", l."externalItemId", l."marketplaceStatus"::text AS "marketplaceStatus",
+        l."marketplaceError",
         (SELECT count(*)::int FROM "ListingOption" o
           WHERE o."listingId" = l.id AND o.tier = 1 AND o."removedAt" IS NULL) AS options1,
         (SELECT count(*)::int FROM "ListingOption" o
@@ -280,6 +284,12 @@ export class ListingLists {
       limitBreach: row.limitBreach,
       optionCounts: [row.options1, row.options2],
       ...figuresOf(prices.get(row.id)!, limits[row.channel]),
+      /** Null for the website, and before it is published for the first time. */
+      marketplace: row.marketplaceStatus && {
+        status: row.marketplaceStatus,
+        error: row.marketplaceError,
+        itemId: row.externalItemId,
+      },
       actions: can(role, 'listings.edit') ? actionsOf(row) : [],
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,

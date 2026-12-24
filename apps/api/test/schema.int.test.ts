@@ -507,6 +507,7 @@ describe('indexes', () => {
         "ListingVariation_channel_productId_active_key (channel, "productId") active",
         "ListingVariation_listingId_options_current_key ("listingId", "option1Id", "option2Id") ("removedAt" IS NULL)",
         "ListingVariation_listingId_unsynced_idx ("listingId") ("pushStatus" <> 'SYNCED'::"PushStatus")",
+        "Listing_id_marketplace_pending_idx (id) ("marketplaceStatus" = 'PENDING'::"PushStatus")",
         "MarketplaceFetch_id_failed_idx (id) (status = 'FAILED'::"FetchStatus")",
         "MarketplaceFetch_requestedAt_pending_idx ("requestedAt") (status = 'PENDING'::"FetchStatus")",
         "OrderSettlement_nextReadAt_due_idx ("nextReadAt") ("nextReadAt" IS NOT NULL)",

@@ -27,8 +27,20 @@ export interface ChannelAdapter {
   fetchRefund(externalRefundId: string): Promise<NormalisedRefund>;
   /** As `listOrdersSince`. */
   listRefundsSince(from: Date, to: Date, betweenPages?: BetweenPages): Promise<string[]>;
-  /** `skus` holds the marketplace's own id for each of our SKUs. */
-  publishListing(listing: PublishInput): Promise<{ externalItemId: string; skus: Record<string, string> }>;
+  /** The item that an earlier try to publish the listing has made, or null if there is none. */
+  findListing(listing: ListingRef): Promise<MarketplaceItem | null>;
+  /**
+   * Creates the item and puts it on sale, or finishes what `findListing` has found. The result has
+   * the marketplace's own id for each of our SKUs. Waits for `betweenCalls` with the item's id
+   * before each call after the one that created it, and stops if that throws. Throws
+   * ListingRefusedError if the marketplace won't take the listing, however often it is sent.
+   * Nothing is on sale then. After any other error, there may be an item.
+   */
+  publishListing(
+    listing: PublishInput,
+    found?: MarketplaceItem | null,
+    betweenCalls?: (externalItemId: string) => Promise<void>,
+  ): Promise<PublishedItem>;
   /**
    * One result per SKU, in the same order. Never throws for a price that wasn't taken: some of the
    * others may have been. It waits for `betweenCalls` before each call after the first, and stops if
@@ -91,11 +103,37 @@ export type SettlementInput = {
   occurredAt: Date;
 };
 
+/** What an item can be found by. */
+export type ListingRef = {
+  listingId: string;
+  /** If we know it already. */
+  externalItemId: string | null;
+  skus: string[];
+};
+
+export type MarketplaceItem = {
+  externalItemId: string;
+  /** The marketplace's own id for each of our SKUs that it has. */
+  skus: Record<string, string>;
+  isOnSale: boolean;
+};
+
+export type PublishedItem = {
+  externalItemId: string;
+  skus: Record<string, string>;
+  /** False if it was there already: then nobody knows with which prices. */
+  hasSentPrices: boolean;
+};
+
 export type PublishInput = {
+  listingId: string;
   title: string;
   description: string;
   tier1Name: string;
   tier2Name: string;
+  /** Those in use, in the order that buyers see. */
+  options1: string[];
+  options2: string[];
   variations: { sku: string; option1: string; option2: string; priceMyr: string }[];
 };
 
@@ -108,6 +146,8 @@ export class MarketplaceError extends Error {
     readonly reason: string,
     /** The marketplace's own error code, if it answered with one. */
     readonly code?: string,
+    /** What it says in words, for staff. Not for logs. */
+    readonly detail?: string,
   ) {
     super(`${call}: ${reason}`);
   }
@@ -121,6 +161,11 @@ export class MessageRefusedError extends MarketplaceError {
   override name = 'MessageRefusedError';
 }
 
+/** The marketplace won't take a listing or a change to it. Sending it again doesn't help. */
+export class ListingRefusedError extends MarketplaceError {
+  override name = 'ListingRefusedError';
+}
+
 /** An order that must not be bought for. Asking again gives the same answer. */
 export class WrongCurrencyError extends MarketplaceError {
   override name = 'WrongCurrencyError';
@@ -129,3 +174,15 @@ export class WrongCurrencyError extends MarketplaceError {
 export class MalformedPushError extends Error {
   override name = 'MalformedPushError';
 }
+
+/** Throws unless there is an id for each variation. Without all of them, prices can't be sent. */
+export function requireSkus(
+  call: string,
+  { variations }: PublishInput,
+  skus: Record<string, string>,
+): void {
+  if (!hasAllSkus(variations, skus)) throw new MarketplaceError(call, 'a variation is missing');
+}
+
+export const hasAllSkus = (variations: { sku: string }[], skus: Record<string, string>) =>
+  variations.every(({ sku }) => Object.hasOwn(skus, sku));

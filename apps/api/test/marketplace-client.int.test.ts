@@ -384,6 +384,9 @@ describe.each(KITS)('$channel client', (kit) => {
       })),
     );
     const { externalItemId, skus } = await newAdapter().publishListing({
+      listingId: 'LISTING-1',
+      options1: ['1GB', '2GB'],
+      options2: ['1 Day', '2 Days'],
       title: 'Japan & Korea eSIM <5G>',
       description: 'Scan the QR code to install.',
       tier1Name: 'Data',
@@ -395,6 +398,66 @@ describe.each(KITS)('$channel client', (kit) => {
     expect(new Set(Object.values(skus)).size).toBe(4);
     const { published } = await mocks.marketplaceState(name);
     expect(published[externalItemId]).toMatchObject({ title: 'Japan & Korea eSIM <5G>' });
+  });
+
+  describe('looking a listing up', () => {
+    const listing = {
+      listingId: 'LISTING-2',
+      title: 'Japan',
+      description: 'An eSIM',
+      tier1Name: 'Data',
+      tier2Name: 'Days',
+      options1: ['1GB'],
+      options2: ['1 Day', '2 Days'],
+      variations: ['1 Day', '2 Days'].map((option2) => ({
+        sku: `NEW-${option2}`,
+        option1: '1GB',
+        option2,
+        priceMyr: '17.20',
+      })),
+    };
+    const ref = {
+      listingId: 'LISTING-2',
+      externalItemId: null,
+      skus: listing.variations.map(({ sku: each }) => each),
+    };
+
+    it('finds nothing, and then what was published, by our own references', async () => {
+      const adapter = newAdapter();
+      expect(await adapter.findListing(ref)).toBeNull();
+      const { externalItemId, skus } = await adapter.publishListing(listing);
+      const item = { externalItemId, skus, isOnSale: true };
+      expect(await adapter.findListing(ref)).toEqual(item);
+      expect(await adapter.findListing({ ...ref, externalItemId })).toEqual(item);
+      // One that is gone doesn't hide the one that is there.
+      expect(await adapter.findListing({ ...ref, externalItemId: '1' })).toEqual(item);
+    });
+
+    it('creates nothing for one that is complete', async () => {
+      const adapter = newAdapter();
+      await adapter.publishListing(listing);
+      const found = (await adapter.findListing(ref))!;
+      const { calls: before } = await mocks.marketplaceState(name);
+      expect(await adapter.publishListing(listing, found)).toMatchObject({ hasSentPrices: false });
+      expect((await mocks.marketplaceState(name)).calls).toEqual(before);
+    });
+
+    it('does not take an outage for a missing item, or for a refusal', async () => {
+      const adapter = newAdapter();
+      await adapter.fetchOrder(await create());
+      await mocks.scenario(`${name}.products`, 'fail', 2);
+      await expect(adapter.findListing(ref)).rejects.toThrow('HTTP 500');
+      const error = await adapter.publishListing(listing).catch((failure: unknown) => failure);
+      expect(error).toMatchObject({ name: 'MarketplaceError' });
+    });
+
+    it("says why a listing is refused, in the marketplace's words", async () => {
+      await mocks.scenario(`${name}.products`, 'refused');
+      await expect(newAdapter().publishListing(listing)).rejects.toMatchObject({
+        name: 'ListingRefusedError',
+        detail: expect.stringMatching(/category/i),
+      });
+    });
   });
 
   describe('refunds', () => {

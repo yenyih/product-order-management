@@ -36,6 +36,11 @@ const MARKETPLACE_BEHAVIOURS = [
 ];
 /** `refused`: the marketplace doesn't pass the message on, however often it is sent. */
 const CHAT_BEHAVIOURS = [...MARKETPLACE_BEHAVIOURS, 'refused'];
+/**
+ * `refused`: the marketplace won't take the product or price, however often it is sent. `missing_sku`:
+ * the reply to a new product leaves out one of its SKUs.
+ */
+const PRODUCT_BEHAVIOURS = [...MARKETPLACE_BEHAVIOURS, 'refused', 'missing_sku'];
 /** For `lazada.fulfil`: the reply says nothing about one of the items. */
 const FULFIL_BEHAVIOURS = [...MARKETPLACE_BEHAVIOURS, 'missing_result'];
 /** `minimal_push`: only what a push can't do without, and none of its other fields. */
@@ -89,6 +94,8 @@ function marketplaceProblem(target: string, behaviour: string): string | undefin
     'lazada.new_order': NEW_ORDER_BEHAVIOURS,
     'shopee.chat': CHAT_BEHAVIOURS,
     'lazada.chat': CHAT_BEHAVIOURS,
+    'shopee.products': PRODUCT_BEHAVIOURS,
+    'lazada.products': PRODUCT_BEHAVIOURS,
     'lazada.fulfil': FULFIL_BEHAVIOURS,
   };
   const known = own[target] ?? MARKETPLACE_BEHAVIOURS;

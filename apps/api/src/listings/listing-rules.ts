@@ -10,7 +10,7 @@ import {
   toText,
   validateListing,
 } from '@esim/domain';
-import type { ListingStatus } from '../generated/prisma/client.js';
+import type { ListingStatus, PushStatus } from '../generated/prisma/client.js';
 import type { Refusal } from '../http/refusal.js';
 import { dataLabelOf } from '../pricing/price-book.js';
 
@@ -161,17 +161,20 @@ export function figuresOf(prices: Decimal[], limits: ChannelLimits) {
   };
 }
 
-export type ListingAction = 'EDIT';
+export type ListingAction = 'EDIT' | 'PUBLISH';
 
 /** What the rules below need to know. */
 export interface ListingState {
   channel: Channel;
   status: ListingStatus;
+  marketplaceStatus: PushStatus | null;
 }
 
 /** What staff can do with a listing now. */
-export const actionsOf = (listing: ListingState): ListingAction[] =>
-  refusalToEdit(listing) ? [] : ['EDIT'];
+export const actionsOf = (listing: ListingState): ListingAction[] => [
+  ...(refusalToEdit(listing) ? [] : (['EDIT'] as const)),
+  ...(refusalToPublish(listing) ? [] : (['PUBLISH'] as const)),
+];
 
 export function refusalToEdit({ status }: ListingState): Refusal | null {
   switch (status) {
@@ -184,4 +187,11 @@ export function refusalToEdit({ status }: ListingState): Refusal | null {
     case 'ARCHIVED':
       return { code: 'LISTING_ARCHIVED', message: 'This listing was archived' };
   }
+}
+
+/** One that was given up while it was being published can be published again. */
+export function refusalToPublish(listing: ListingState): Refusal | null {
+  const { status, marketplaceStatus } = listing;
+  if (status === 'PUBLISHING' && marketplaceStatus === 'FAILED') return null;
+  return refusalToEdit(listing);
 }

@@ -12,6 +12,7 @@ import {
   isSame,
   parseObject,
 } from './marketplace.js';
+import type { MockSku } from './listings.js';
 import type { Scenarios } from './scenarios.js';
 
 export interface ShopeeOptions extends MarketplaceOptions {
@@ -64,6 +65,11 @@ export class ShopeeMock extends MarketplaceMock {
     'GET /api/v2/returns/get_return_detail': ['refunds', (params) => this.returnDetail(params)],
     'POST /api/v2/product/add_item': ['products', (params) => this.addItem(params)],
     'POST /api/v2/product/init_tier_variation': ['products', (params) => this.addModels(params)],
+    'GET /api/v2/product/search_item': ['products', (params) => this.searchItem(params)],
+    'GET /api/v2/product/get_item_base_info': ['products', (params) => this.itemInfo(params)],
+    'GET /api/v2/product/get_model_list': ['products', (params) => this.modelList(params)],
+    'POST /api/v2/product/update_item': ['products', (params) => this.updateItem(params)],
+    'POST /api/v2/product/unlist_item': ['products', (params) => this.unlistItem(params)],
     'POST /api/v2/product/update_price': ['products', (params) => this.updatePrice(params)],
     'POST /api/v2/sellerchat/send_message': ['chat', (params) => this.sendMessage(params)],
     'GET /api/v2/payment/get_escrow_detail': ['finance', (params) => this.escrow(params)],
@@ -93,6 +99,9 @@ export class ShopeeMock extends MarketplaceMock {
     if (behaviour === 'fail') return { status: 500, body: { error: 'error_server' } };
     if (behaviour === 'rate_limited') return failed('error_rate_limit', 'Too many requests.', 429);
     if (behaviour === 'token_expired') this.expire(token);
+    if (behaviour === 'refused' && target === 'products') {
+      return failed('error_param', 'Invalid category.');
+    }
 
     let reply: ApiReply;
     if (isRefresh) {
@@ -284,35 +293,111 @@ export class ShopeeMock extends MarketplaceMock {
     };
   }
 
-  private addItem({ item_name, original_price }: Params): ApiReply {
+  private addItem(params: Params): ApiReply {
+    const { item_name, item_sku = '', description, item_status = 'NORMAL', original_price } = params;
     if (!item_name || typeof original_price !== 'number') {
       return failed('error_param', 'Wrong parameters');
     }
     const itemId = randomInt(1e9, 1e10);
-    this.published.set(String(itemId), { title: item_name, models: [] });
+    this.listedItems().set(String(itemId), {
+      id: String(itemId),
+      title: String(item_name),
+      description: String(description),
+      itemSku: String(item_sku),
+      onSale: item_status === 'NORMAL',
+      isPublished: true,
+      skus: [],
+    });
     return ok({ item_id: itemId });
   }
 
-  private addModels({ item_id, tier_variation, model }: Params): ApiReply {
-    const published = this.published.get(String(item_id));
-    if (!published || !Array.isArray(model) || model.length > 50) {
+  private addModels({ item_id, tier_variation, model, behaviour }: Params): ApiReply {
+    const item = this.listedItems().get(String(item_id));
+    if (!item) return failed('error_item_not_found', 'Item_id is not found.');
+    if (!Array.isArray(model) || model.length < 1 || model.length > 50 || item.skus.length > 0) {
       return failed('error_param', 'Wrong parameters');
     }
-    const models = (model as Params[]).map((each) => ({
-      tier_index: each.tier_index,
-      model_id: randomInt(1e9, 1e10),
-      model_sku: each.model_sku,
-      price_info: [{ original_price: each.original_price }],
+    const tiers = tier_variation as { option_list: { option: string }[] }[];
+    item.skus = (model as Params[]).map((each) => ({
+      itemId: item.id,
+      skuId: String(randomInt(1e9, 1e10)),
+      sku: String(each.model_sku),
+      title: item.title,
+      variation: (each.tier_index as number[])
+        .map((index, tier) => tiers[tier]!.option_list[index]!.option)
+        .join(', '),
+      price: Number(each.original_price).toFixed(2),
     }));
-    this.published.set(String(item_id), { ...published, tiers: tier_variation, models });
-    return ok({ item_id, tier_variation, model: models });
+    const models = item.skus.map(modelOf);
+    return ok({
+      item_id,
+      tier_variation,
+      model: behaviour === 'missing_sku' ? models.slice(1) : models,
+    });
+  }
+
+  private searchItem({ page_size, item_sku }: Params): ApiReply {
+    if (!(Number(page_size) >= 1) || !item_sku) return failed('error_param', 'parameter invalid');
+    const found = [...this.listedItems().values()].filter(({ itemSku }) => itemSku === item_sku);
+    return ok({
+      item_id_list: found.map(({ id }) => idNumber(id)),
+      total_count: found.length,
+      next_offset: '',
+    });
+  }
+
+  private itemInfo({ item_id_list }: Params): ApiReply {
+    const items = String(item_id_list)
+      .split(',')
+      .flatMap((id) => this.listedItems().get(id) ?? []);
+    return ok({
+      item_list: items.map(({ id, title, itemSku, onSale, skus }) => ({
+        item_id: idNumber(id),
+        item_name: title,
+        item_sku: itemSku,
+        item_status: onSale ? 'NORMAL' : 'UNLIST',
+        has_model: skus.length > 0,
+      })),
+    });
+  }
+
+  private modelList({ item_id }: Params): ApiReply {
+    const item = this.listedItems().get(String(item_id));
+    if (!item) return failed('error_item_not_found', 'Item_id is not found.');
+    return ok({ model: item.skus.map(modelOf) });
+  }
+
+  private updateItem({ item_id, item_name, description, item_status }: Params): ApiReply {
+    const item = this.listedItems().get(String(item_id));
+    if (!item) return failed('error_item_not_found', 'Item_id is not found.');
+    if (item_name) item.title = String(item_name);
+    if (description) item.description = String(description);
+    if (item_status) item.onSale = item_status === 'NORMAL';
+    return ok({ item_id });
+  }
+
+  private unlistItem({ item_list }: Params): ApiReply {
+    const list = item_list as { item_id: unknown; unlist: boolean }[];
+    const isKnown = ({ item_id }: { item_id: unknown }) => this.listedItems().has(String(item_id));
+    const good = list.filter(isKnown);
+    for (const { item_id, unlist } of good) {
+      this.listedItems().get(String(item_id))!.onSale = !unlist;
+    }
+    return ok({
+      success_list: good,
+      failure_list: list
+        .filter((each) => !isKnown(each))
+        .map(({ item_id }) => ({ item_id, failed_reason: 'Product not found' })),
+    });
   }
 
   private updatePrice({ item_id, price_list }: Params): ApiReply {
     const list = Array.isArray(price_list) ? (price_list as Params[]) : [];
     if (list.length < 1 || list.length > 50) return failed('error_param', 'Wrong parameters');
     const known = new Set(
-      [...this.listed().values()].flatMap(({ itemId, skuId }) => (itemId === item_id ? [skuId] : [])),
+      this.listedItems()
+        .get(String(item_id))
+        ?.skus.map(({ skuId }) => skuId),
     );
     if (known.size === 0) return failed('error_item_not_found', 'Item_id is not found.');
     const isGood = ({ model_id, original_price }: Params) =>
@@ -347,6 +432,12 @@ export class ShopeeMock extends MarketplaceMock {
     return ok({ order_sn: order.id, order_income: { escrow_amount: Number(amount) } });
   }
 }
+
+const modelOf = ({ skuId, sku, price }: MockSku) => ({
+  model_id: idNumber(skuId),
+  model_sku: sku,
+  price_info: [{ original_price: Number(price) }],
+});
 
 const grossOf = ({ items }: MarketOrder) =>
   items.reduce((sum, { price, quantity }) => sum + Number(price) * quantity, 0);

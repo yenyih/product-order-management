@@ -10,18 +10,23 @@ import {
   type BetweenPages,
   type BuyerMessage,
   type ChannelAdapter,
+  ListingRefusedError,
+  type ListingRef,
   MalformedPushError,
   MarketplaceError,
+  type MarketplaceItem,
   MessageRefusedError,
   NotFoundError,
   type NormalisedRefund,
   type PriceResult,
   type PriceUpdate,
+  type PublishedItem,
   type PublishInput,
+  requireSkus,
   type SettlementInput,
   WrongCurrencyError,
 } from './channel-adapter.js';
-import { type MarketplaceReply, plainCode, sendToMarketplace } from './marketplace-http.js';
+import { type MarketplaceReply, plainCode, plainText, sendToMarketplace } from './marketplace-http.js';
 import {
   MarketplaceTokens,
   type NewTokens,
@@ -106,6 +111,8 @@ const FINANCE_PAGE = 500;
 const FINANCE_DAYS = 179;
 /** /product/price_quantity/update: "maximum ... 50, but 20 is recommended". */
 const PRICE_BATCH = 20;
+/** /products/get: "A maximum of 100 SKUs can be returned". */
+const MAX_LOOKUP = 100;
 const DAY_MS = 24 * 60 * 60_000;
 const MALAYSIA_MS = 8 * 60 * 60_000;
 
@@ -225,6 +232,21 @@ const productSchema = z.object({
     item_id: idText,
     sku_list: z.array(z.object({ seller_sku: z.string(), sku_id: idText })),
   }),
+});
+const productsSchema = z.object({
+  data: z
+    .object({
+      products: z
+        .array(
+          z.object({
+            item_id: idText,
+            status: z.string().nullish(),
+            skus: z.array(z.object({ SellerSku: z.string(), SkuId: idText })),
+          }),
+        )
+        .nullish(),
+    })
+    .nullish(),
 });
 const deliveredSchema = z.object({
   result: z.object({
@@ -428,7 +450,17 @@ export class LazadaAdapter implements ChannelAdapter {
     return [...ids];
   }
 
-  async publishListing(listing: PublishInput): ReturnType<ChannelAdapter['publishListing']> {
+  /** One call makes the whole product, so one that is there is complete. */
+  async publishListing(
+    listing: PublishInput,
+    found: MarketplaceItem | null = null,
+  ): Promise<PublishedItem> {
+    if (found) {
+      const { externalItemId, skus, isOnSale } = found;
+      requireSkus('/products/get', listing, skus);
+      if (!isOnSale) throw new MarketplaceError('/products/get', 'the product is inactive');
+      return { externalItemId, skus, hasSentPrices: false };
+    }
     const { title, description, tier1Name, tier2Name, variations } = listing;
     const name = '/product/create';
     const payload = {
@@ -448,12 +480,38 @@ export class LazadaAdapter implements ChannelAdapter {
         },
       },
     };
-    const reply = await this.post(name, { payload: JSON.stringify(payload) });
+    const reply = await this.post(name, { payload: JSON.stringify(payload) }).catch(refuseListing);
     const { item_id, sku_list } = read(name, productSchema, reply).data;
-    return {
-      externalItemId: item_id,
-      skus: Object.fromEntries(sku_list.map(({ seller_sku, sku_id }) => [seller_sku, sku_id])),
-    };
+    const skus = Object.fromEntries(sku_list.map(({ seller_sku, sku_id }) => [seller_sku, sku_id]));
+    requireSkus(name, listing, skus);
+    return { externalItemId: item_id, skus, hasSentPrices: true };
+  }
+
+  /**
+   * /products/get with `sku_seller_list`. Not /product/item/get: by its description, that no longer
+   * takes a seller SKU. UNCONFIRMED: how soon it finds a new product, and how it writes a status. The
+   * description of the calls for products was read in a public SDK (github.com/xKeNcHii/lazada-sdk,
+   * docs/api/product-api.md), as Lazada's own pages need a browser.
+   */
+  async findListing({ skus }: ListingRef): Promise<MarketplaceItem | null> {
+    const name = '/products/get';
+    const reply = await this.get(name, {
+      filter: 'all',
+      sku_seller_list: JSON.stringify(skus.slice(0, MAX_LOOKUP)),
+      limit: '50',
+    });
+    const products = (read(name, productsSchema, reply).data?.products ?? [])
+      .filter(({ status }) => !/^deleted$/i.test(status ?? ''))
+      .map(({ item_id, status, skus: all }) => ({
+        externalItemId: item_id,
+        skus: Object.fromEntries(
+          all.flatMap(({ SellerSku, SkuId }) => (skus.includes(SellerSku) ? [[SellerSku, SkuId]] : [])),
+        ),
+        isOnSale: !/^inactive$/i.test(status ?? ''),
+      }));
+    // There should be one. If not, the most complete.
+    const count = (item: MarketplaceItem) => Object.keys(item.skus).length;
+    return products.sort((a, b) => count(b) - count(a)).find((item) => count(item) > 0) ?? null;
   }
 
   /**
@@ -499,7 +557,7 @@ export class LazadaAdapter implements ChannelAdapter {
       () => ({ outcome: 'TAKEN', error: null }) as const,
       (failure: unknown) => {
         if (!(failure instanceof MarketplaceError)) throw failure;
-        const outcome = isPriceRefusal(failure.code) ? 'REFUSED' : 'NO_ANSWER';
+        const outcome = isRefusal(failure.code) ? 'REFUSED' : 'NO_ANSWER';
         return { outcome, error: failure.message } as const;
       },
     );
@@ -649,7 +707,10 @@ export class LazadaAdapter implements ChannelAdapter {
       reply = await this.send(baseUrl, name, params, method, newToken);
     }
     if (reply.code === ORDER_UNKNOWN) throw new NotFoundError(name, reply.code);
-    if (reply.code) throw new MarketplaceError(name, reply.code, reply.code);
+    if (reply.code) {
+      const detail = plainText(reply.body.message);
+      throw new MarketplaceError(name, reply.code, reply.code, detail);
+    }
     return reply.body;
   }
 
@@ -712,8 +773,15 @@ const ACCESS_TOKEN_REFUSED = 'IllegalAccessToken';
  * exceptions: internal errors, and too many requests.
  */
 const PASSING_NUMBERS = new Set(['6', '901', '1000']);
-const isPriceRefusal = (code: string | undefined) =>
+const isRefusal = (code: string | undefined) =>
   code !== undefined && /^\d+$/.test(code) && !PASSING_NUMBERS.has(code);
+
+function refuseListing(error: unknown): never {
+  if (error instanceof MarketplaceError && isRefusal(error.code)) {
+    throw new ListingRefusedError(error.call, error.reason, error.code, error.detail);
+  }
+  throw error;
+}
 /** /im/session/open: "only order IDs created within 30 days can be used". */
 const ORDER_TOO_OLD_TO_CHAT = '-22';
 /** From the error lists of /order/get and /order/items/get. */

@@ -14,6 +14,7 @@ import {
   largeId,
   parseObject,
 } from './marketplace.js';
+import type { MockItem } from './listings.js';
 import type { Scenarios } from './scenarios.js';
 
 export interface LazadaOptions extends MarketplaceOptions {
@@ -85,6 +86,9 @@ export class LazadaMock extends MarketplaceMock {
     'GET /reverse/getreverseordersforseller': ['refunds', (params) => this.listReverse(params)],
     'GET /order/reverse/return/detail/list': ['refunds', (params) => this.reverseDetail(params)],
     'POST /product/create': ['products', (params) => this.createProduct(params)],
+    'GET /products/get': ['products', (params) => this.getProducts(params)],
+    'POST /product/update': ['products', (params) => this.updateProduct(params)],
+    'POST /product/deactivate': ['products', (params) => this.deactivate(params)],
     'POST /product/price_quantity/update': ['products', (params) => this.updatePrice(params)],
     'GET /finance/transaction/details/get': ['finance', (params) => this.transactions(params)],
   };
@@ -115,6 +119,9 @@ export class LazadaMock extends MarketplaceMock {
     if (behaviour === 'fail') return { status: 500, body: 'mock outage' };
     if (behaviour === 'rate_limited') return failed('ApiCallLimit');
     if (behaviour === 'token_expired') this.expire(token);
+    if (behaviour === 'refused' && target === 'products') {
+      return failed('4110', 'Category attribute This parameter is mandatory');
+    }
 
     let reply: ApiReply;
     if (isRefresh) {
@@ -351,24 +358,91 @@ export class LazadaMock extends MarketplaceMock {
     });
   }
 
-  private createProduct({ payload }: Params): ApiReply {
+  private createProduct({ payload, behaviour }: Params): ApiReply {
     const { Request: request } = parseObject(String(payload));
     const product = (request as Params | undefined)?.Product as Params | undefined;
     const skus = (product?.Skus as { Sku?: Params[] } | undefined)?.Sku;
     if (!product || !Array.isArray(skus) || skus.length === 0) return failed('4108');
-    const itemId = randomInt(1e9, 1e10);
-    const title = (product.Attributes as Params | undefined)?.name;
-    this.published.set(String(itemId), { title, skus });
+    const isUsed = this.listed();
+    if (skus.some(({ SellerSku }) => isUsed.has(String(SellerSku)))) {
+      return failed('4105', 'BIZ_CHECK_SELLER_SKU_DUPLICATE');
+    }
+    const id = String(randomInt(1e9, 1e10));
+    const { name, description } = (product.Attributes ?? {}) as Params;
+    const item: MockItem = {
+      id,
+      title: String(name),
+      description: String(description),
+      itemSku: '',
+      onSale: true,
+      isPublished: true,
+      skus: skus.map(({ SellerSku, saleProp, price }) => ({
+        itemId: id,
+        skuId: String(randomInt(1e9, 1e10)),
+        sku: String(SellerSku),
+        title: String(name),
+        variation: Object.values((saleProp ?? {}) as Params).join(', '),
+        price: String(price),
+      })),
+    };
+    this.listedItems().set(id, item);
+    const sku_list = item.skus.map(({ sku, skuId }) => ({
+      seller_sku: sku,
+      shop_sku: `${id}_MY`,
+      sku_id: idNumber(skuId),
+    }));
     return ok({
       data: {
-        item_id: itemId,
-        sku_list: skus.map(({ SellerSku }) => ({
-          seller_sku: SellerSku,
-          shop_sku: `${itemId}_MY`,
-          sku_id: randomInt(1e9, 1e10),
+        item_id: idNumber(id),
+        sku_list: behaviour === 'missing_sku' ? sku_list.slice(1) : sku_list,
+      },
+    });
+  }
+
+  private getProducts({ filter, sku_seller_list, limit }: Params): ApiReply {
+    const { list } = parseObject(`{"list":${String(sku_seller_list || '[]')}}`);
+    if (filter !== 'all') return failed('36', 'Invalid status filter');
+    if (!(Number(limit) >= 1 && Number(limit) <= 50)) return failed('19', 'Invalid Limit');
+    if (!Array.isArray(list) || list.length > 100) return failed('70');
+    const found = [...this.listedItems().values()].filter(({ skus }) =>
+      skus.some(({ sku }) => list.includes(sku)),
+    );
+    if (found.length === 0) return ok({ data: {} });
+    return ok({
+      data: {
+        total_products: found.length,
+        products: found.map(({ id, title, onSale, skus }) => ({
+          item_id: idNumber(id),
+          status: onSale ? 'Active' : 'InActive',
+          attributes: { name: title },
+          skus: skus.map(({ sku, skuId }) => ({
+            SellerSku: sku,
+            SkuId: idNumber(skuId),
+            Status: onSale ? 'active' : 'inactive',
+          })),
         })),
       },
     });
+  }
+
+  private updateProduct({ payload }: Params): ApiReply {
+    const { Request: request } = parseObject(String(payload));
+    const product = (request as Params | undefined)?.Product as Params | undefined;
+    const item = this.listedItems().get(String(product?.ItemId));
+    if (!item) return failed('208', 'Item not exist');
+    const { name } = (product?.Attributes ?? {}) as Params;
+    if (name) item.title = String(name);
+    return ok({ data: { item_status: 'Active' } });
+  }
+
+  private deactivate({ apiRequestBody }: Params): ApiReply {
+    const id = /<ItemId>([^<]+)<\/ItemId>/.exec(String(apiRequestBody))?.[1];
+    if (!id) return failed('E0001', 'Parameter ItemId is mandatory');
+    const item = this.listedItems().get(id);
+    if (!item) return failed('E0002', 'Product not exists');
+    if (!item.onSale) return failed('E0004', 'Product Status not online');
+    item.onSale = false;
+    return ok({ data: {} });
   }
 
   private updatePrice({ payload }: Params): ApiReply {

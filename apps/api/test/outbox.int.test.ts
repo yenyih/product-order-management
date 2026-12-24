@@ -24,6 +24,7 @@ import { OutboxWorker } from '../src/outbox/outbox-worker.js';
 import type { JobWorker } from '../src/outbox/queues.js';
 import { OutboxRelay } from '../src/outbox/relay.js';
 import { Sweeper } from '../src/outbox/sweeper.js';
+import { PublishHandler } from '../src/listings/publish.handler.js';
 import { PricePushHandler } from '../src/pricing/price-push.handler.js';
 import { ValkeyService } from '../src/valkey/valkey.service.js';
 import { InboundHandler } from '../src/webhooks/inbound.handler.js';
@@ -76,6 +77,7 @@ const startWorker = () =>
       RefundHandler,
       FinanceHandler,
       PricePushHandler,
+      PublishHandler,
     ],
   });
 const add = (...entityIds: string[]) => addTyped('purchase.requested', ...entityIds);

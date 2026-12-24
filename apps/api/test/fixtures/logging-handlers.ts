@@ -1,6 +1,7 @@
 // Preloaded into the real worker process: handlers that log, so the output can be read.
 import 'reflect-metadata';
 import { Logger, Module, type OnModuleInit } from '@nestjs/common';
+import { PublishModule } from '../../src/listings/publish.handler.js';
 import { OutboxHandlers } from '../../src/outbox/handlers.js';
 import { OutboxModule } from '../../src/outbox/outbox.module.js';
 import { InboundModule } from '../../src/webhooks/inbound.handler.js';
@@ -47,6 +48,6 @@ class LoggingHandlersModule implements OnModuleInit {
 }
 
 const imports = Reflect.getMetadata('imports', WorkerModule) as unknown[];
-// Without the module whose handler this one replaces.
-const others = imports.filter((each) => each !== InboundModule);
+// Without the modules whose handlers this one replaces.
+const others = imports.filter((each) => each !== InboundModule && each !== PublishModule);
 Reflect.defineMetadata('imports', [...others, LoggingHandlersModule], WorkerModule);

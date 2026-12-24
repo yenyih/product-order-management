@@ -3,6 +3,14 @@ import { Injectable, Logger, Module, type OnModuleInit } from '@nestjs/common';
 import { UnrecoverableError } from 'bullmq';
 import { type Marketplace, MarketplaceError, type PriceResult } from '../channels/channel-adapter.js';
 import { ChannelAdapters, ChannelsModule } from '../channels/channels.module.js';
+import {
+  type Lease,
+  LeaseLostError,
+  ListingLeases,
+  NO_ANSWER_HOLD_MS,
+  requireLease,
+  WAIT_MS,
+} from '../channels/listing-leases.js';
 import { tryLater } from '../channels/try-later.js';
 import { Clock, ClockModule } from '../clock.js';
 import { lockListings } from '../db/bulk.js';
@@ -16,34 +24,9 @@ import { OutboxService } from '../outbox/outbox.service.js';
 import { Sweeper } from '../outbox/sweeper.js';
 import { type PricedListing, type PricedVariation, priceOf, readPriceBook } from './price-book.js';
 
-const MINUTE_MS = 60_000;
-/**
- * Renewed before a call to the marketplace once less than half is left. That is much longer than a
- * call can take, so no job can still be sending when the next one takes over.
- */
-const LEASE_MS = 5 * MINUTE_MS;
-/**
- * How long nothing is sent for a listing after a call without an answer: the marketplace may still
- * be working on it, and its old price must not arrive after a newer one.
- */
-const NO_ANSWER_HOLD_MS = MINUTE_MS;
-/** For a job that finds the listing taken. */
-const WAIT_MS = 15_000;
 /** The sweep leaves a listing alone for this long after its last event. */
-const SWEEP_AFTER_MS = 10 * MINUTE_MS;
+const SWEEP_AFTER_MS = 10 * 60_000;
 const MAX_ERROR = 200;
-
-/** One job at a time sends the prices of a listing. */
-interface Lease {
-  listingId: string;
-  /** Marks the lease as this job's. Changes when it is renewed. */
-  until: Date;
-  /** The database's time and this process's when the job started, to tell the time without asking. */
-  startedAt: Date;
-  startedMs: number;
-  /** Whether a call was made, so that a price may be on its way. */
-  hasSent: boolean;
-}
 
 /** A price as text, on its way to the marketplace. */
 interface SentPrice {
@@ -61,6 +44,7 @@ export class PricePushHandler implements OnModuleInit {
     private readonly db: PrismaService,
     private readonly clock: Clock,
     private readonly adapters: ChannelAdapters,
+    private readonly leases: ListingLeases,
     private readonly handlers: OutboxHandlers,
     private readonly outbox: OutboxService,
     private readonly sweeper: Sweeper,
@@ -80,12 +64,12 @@ export class PricePushHandler implements OnModuleInit {
   }
 
   private async handle(listingId: string, eventId: string): Promise<void> {
-    const lease = await this.claim(listingId);
+    const lease = await this.leases.claim(pushable(listingId));
     if (lease === 'TAKEN') {
       return this.throwUnlessReplaced(
         listingId,
         eventId,
-        new RetryLater(WAIT_MS, 'another job is sending the prices of this listing'),
+        new RetryLater(WAIT_MS, 'another job is busy with this listing'),
       );
     }
     if (!lease) return;
@@ -93,10 +77,10 @@ export class PricePushHandler implements OnModuleInit {
     try {
       failure = await this.send(lease);
     } catch (error) {
-      await this.release(lease).catch(() => {});
+      await this.leases.release(lease).catch(() => {});
       if (!(error instanceof LeaseLostError)) throw error;
       // The other job reads the same prices as this one would, and sends them all.
-      this.logger.warn(`Listing ${listingId}: ${error.message}`);
+      this.logger.warn(`Listing ${listingId}, prices: ${error.message}`);
       return;
     }
     if (!failure) return;
@@ -106,23 +90,6 @@ export class PricePushHandler implements OnModuleInit {
     }
     this.logger.warn(`Listing ${listingId}: prices have to wait: ${failure.message}`);
     await this.throwUnlessReplaced(listingId, eventId, failure);
-  }
-
-  /** Null if nothing may be sent for this listing. */
-  private async claim(listingId: string): Promise<Lease | 'TAKEN' | null> {
-    // Before the other, so that the lease never seems to last longer than it does.
-    const startedMs = this.clock.monotonic();
-    const now = await this.clock.now(this.db);
-    const until = new Date(now.getTime() + LEASE_MS);
-    const { count } = await this.db.listing.updateMany({
-      where: {
-        ...pushable(listingId),
-        OR: [{ pushLeasedUntil: null }, { pushLeasedUntil: { lte: now } }],
-      },
-      data: { pushLeasedUntil: until },
-    });
-    if (count === 1) return { listingId, until, startedAt: now, startedMs, hasSent: false };
-    return (await this.db.listing.count({ where: pushable(listingId) })) === 1 ? 'TAKEN' : null;
   }
 
   /** Returns what the job has to throw. The lease has ended by then, or is held for a while. */
@@ -138,13 +105,13 @@ export class PricePushHandler implements OnModuleInit {
         priceMyr: toText(priceOf(book.setting, variation)),
       }));
     if (!listing || prices.length === 0) {
-      await this.release(lease);
+      await this.leases.release(lease);
       return null;
     }
     lease.hasSent = true;
     const results = await this.adapters
       .of(listing.channel as Marketplace)
-      .updatePrices(listing.externalItemId!, prices, () => this.renew(lease));
+      .updatePrices(listing.externalItemId!, prices, () => this.leases.renew(lease));
     return this.save(lease, prices, results);
   }
 
@@ -157,7 +124,7 @@ export class PricePushHandler implements OnModuleInit {
     prices: SentPrice[],
     results: PriceResult[],
   ): Promise<RetryLater | UnrecoverableError | null> {
-    const { listingId, until, startedAt } = lease;
+    const { listingId, startedAt } = lease;
     // Of any price: also one that an edit has overtaken may still arrive.
     const isHeld = results.some(({ outcome }) => outcome === 'NO_ANSWER');
     return this.db.runInTransaction(async (tx) => {
@@ -166,7 +133,7 @@ export class PricePushHandler implements OnModuleInit {
         where: { id: listingId },
         select: { pushLeasedUntil: true, pushFailingSince: true },
       });
-      if (pushLeasedUntil?.getTime() !== until.getTime()) throw new LeaseLostError();
+      requireLease(lease, pushLeasedUntil);
 
       const book = await readPriceBook(tx, [listingId]);
       const due = (book.listings[0] as PricedListing | undefined)?.variations.filter(isDue) ?? [];
@@ -201,7 +168,7 @@ export class PricePushHandler implements OnModuleInit {
       await tx.listing.update({
         where: { id: listingId },
         data: {
-          pushLeasedUntil: isHeld ? this.fromNow(lease, NO_ANSWER_HOLD_MS) : null,
+          pushLeasedUntil: isHeld ? this.leases.heldUntil(lease) : null,
           pushFailingSince: hasGivenUp ? null : failingSince,
         },
       });
@@ -223,37 +190,6 @@ export class PricePushHandler implements OnModuleInit {
   ): Promise<void> {
     if (await hasNewerEvent(this.db, 'listing.prices_changed', listingId, eventId)) return;
     throw failure;
-  }
-
-  /** Changes `lease` if less than half of it is left. Throws if another job has taken over. */
-  private async renew(lease: Lease): Promise<void> {
-    if (lease.until > this.fromNow(lease, LEASE_MS / 2)) return;
-    const until = this.fromNow(lease, LEASE_MS);
-    const { count } = await this.db.listing.updateMany({
-      where: { id: lease.listingId, pushLeasedUntil: lease.until },
-      data: { pushLeasedUntil: until },
-    });
-    if (count === 0) throw new LeaseLostError();
-    lease.until = until;
-  }
-
-  /** After an error it isn't known how the calls ended, so then they count as without an answer. */
-  private async release(lease: Lease): Promise<void> {
-    await this.db.listing.updateMany({
-      where: { id: lease.listingId, pushLeasedUntil: lease.until },
-      data: { pushLeasedUntil: lease.hasSent ? this.fromNow(lease, NO_ANSWER_HOLD_MS) : null },
-    });
-  }
-
-  /** The database's time in `ms` from now, without a statement. */
-  private fromNow({ startedAt, startedMs }: Lease, ms: number): Date {
-    return new Date(Math.round(startedAt.getTime() + this.clock.monotonic() - startedMs + ms));
-  }
-}
-
-class LeaseLostError extends Error {
-  constructor() {
-    super('sending its prices took longer than the lease, and another job has taken over');
   }
 }
 

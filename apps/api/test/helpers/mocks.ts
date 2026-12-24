@@ -13,13 +13,15 @@ export interface MarketplaceState {
   pushes: { status: number | null; body: string }[];
   prices: Record<string, string>;
   published: Record<string, unknown>;
+  /** All items, also the seed's. */
+  items: Record<string, { title: string; onSale: boolean }>;
   confirmed: string[];
   messages: { buyerId: string; text: string }[];
   listings: { itemId: string; skuId: string; sku: string; price: string }[];
 }
 
 export interface TestProviderMock extends Mocks {
-  /** `create`, `change`, `refund` or `push`: returns the new order's or refund's id. */
+  /** `create`, `change`, `refund`, `push` or `empty`: returns the new order's or refund's id. */
   marketplace: (name: MarketplaceName, action: string, body: object) => Promise<string>;
   marketplaceState: (name: MarketplaceName) => Promise<MarketplaceState>;
   /** Applies `behaviour` to the next `count` calls of `target`, as `POST /_scenario` does. */

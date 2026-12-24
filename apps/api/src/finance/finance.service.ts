@@ -5,7 +5,7 @@ import { marketplaceGoLiveAt } from '../config.js';
 import { lockOrders } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
-import type { Prisma, Refund } from '../generated/prisma/client.js';
+import type { AttentionFact, Prisma, Refund } from '../generated/prisma/client.js';
 import { reasonsOf } from '../orders/order-status.js';
 import { isPaid } from '../refunds/refund-rules.js';
 import {
@@ -142,7 +142,7 @@ async function readOrders(
     },
   });
   const facts = await tx.attentionFact.findMany({
-    where: { orderId, code: { in: ['SURPLUS_ESIM', 'BOUGHT_FOR_ENDED_UNIT'] } },
+    where: { orderId, code: { in: ['SURPLUS_ESIM', 'BOUGHT_FOR_ENDED_UNIT', 'REFUND_CONFLICT'] } },
     select: { orderId: true, code: true, facts: true, acknowledgedAt: true },
   });
   const settlements = await tx.orderSettlement.findMany({
@@ -173,7 +173,7 @@ async function readOrders(
     const stored = settlementOf.get(id);
     const refundedAt = stored
       ? stored.refundedAt
-      : lastPaidBack(refundsOf(id), itemsOf(id).flatMap((item) => linesOf(item.id)));
+      : lastPaidBack(refundsOf(id), itemsOf(id).flatMap((item) => linesOf(item.id)), factsOf(id));
     const about = settledOrderOf({ ...order, items: itemsOf(id) }, refundedAt);
     let settlement = stored ?? null;
     if (!stored && channel !== 'WEBSITE' && !isBeforeGoLive) {
@@ -233,16 +233,22 @@ async function readOrders(
 
 /**
  * When the buyer was last paid back, for a settlement that didn't note it. The last report of the
- * marketplace is the latest that the amount can have changed.
+ * marketplace is the latest that the amount can have changed. A conflict that staff acknowledged may
+ * have been a refund too.
  */
 function lastPaidBack(
   refunds: Pick<Refund, 'id' | 'status' | 'buyerRefundedAt' | 'reportedAt'>[],
   lines: { refundId: string; buyerRefundMyr: DecimalLike | null }[],
+  facts: Pick<AttentionFact, 'code' | 'acknowledgedAt'>[],
 ): Date | null {
   const hasAmount = (id: string) =>
     lines.some((line) => line.refundId === id && !money(line.buyerRefundMyr ?? '0').isZero());
   const paid = refunds.filter(({ id, status }) => isPaid(status) && hasAmount(id));
-  return latest(...paid.flatMap((refund) => [refund.buyerRefundedAt, refund.reportedAt]));
+  const conflicts = facts.filter(({ code }) => code === 'REFUND_CONFLICT');
+  return latest(
+    ...paid.flatMap((refund) => [refund.buyerRefundedAt, refund.reportedAt]),
+    ...conflicts.map(({ acknowledgedAt }) => acknowledgedAt),
+  );
 }
 
 function groupBy<T>(rows: T[], keyOf: (row: T) => string): (key: string) => T[] {

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
-import { money } from '@esim/domain';
+import { money, toText } from '@esim/domain';
 import { Logger } from '@nestjs/common';
+import pg from 'pg';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChannelAdapter, Marketplace } from '../src/channels/channel-adapter.js';
 import { ChannelAdapters } from '../src/channels/channels.module.js';
@@ -8,6 +9,7 @@ import { Clock } from '../src/clock.js';
 import type { PrismaService } from '../src/db/prisma.service.js';
 import { FinanceService } from '../src/finance/finance.service.js';
 import { SettlementService } from '../src/finance/settlement.service.js';
+import type { Prisma } from '../src/generated/prisma/client.js';
 import { OrderActions } from '../src/orders/order-actions.service.js';
 import { OrderIntakeService } from '../src/orders/order-intake.service.js';
 import { RetryLater } from '../src/outbox/handlers.js';
@@ -245,6 +247,22 @@ describe('reading what a marketplace pays', () => {
     expect(byId.get(first!.externalId)!.amountMyr.toFixed(2)).toBe('17.00');
     expect(byId.get(first!.externalId)!.orderItem!.externalLineId).toBe(first!.externalLineId);
     expect(byId.get('EXTRA')!.orderItemId).toBeNull();
+  });
+
+  it.each(['SHOPEE', 'LAZADA'] as const)('of %s forgets what it does not list any more', async (channel) => {
+    const [order, other] = [await sell({ channel }), await sell({ channel })];
+    onRead(channel).mockImplementation(async (id) =>
+      figure(order, id === other.externalOrderId ? { C: '3.00' } : { A: '10.00', B: '5.00' }),
+    );
+    await worker.runAllJobs();
+    expect(await entriesOf(order)).toEqual(['10.00', '5.00']);
+    await db.orderSettlement.updateMany({ data: { nextReadAt: new Date() } });
+    onRead(channel).mockImplementation(async (id) =>
+      figure(order, id === other.externalOrderId ? { C: '3.00' } : { B: '5.00' }),
+    );
+    await wait(DAY);
+    expect(await entriesOf(order)).toEqual(['5.00']);
+    expect(await entriesOf(other)).toEqual(['3.00']);
   });
 
   it('never moves an entry of another order', async () => {
@@ -577,8 +595,35 @@ describe('a refund report that does not fit the order', () => {
     const facts = await db.attentionFact.findMany({ where: { orderId: order.id } });
     const seen = [{ code: 'REFUND_CONFLICT' as const, factIds: facts.map(({ id }) => id) }];
     await testApp.app.get(OrderActions).acknowledge(order.id, seen, staffId);
+    const count = await reads();
     await worker.runAllJobs();
+    // The buyer may have been paid back.
+    expect(await profitOf(order)).toMatchObject({ state: 'ESTIMATED', open: ['SETTLEMENT_STALE'] });
+    await wait(13 * DAY);
+    expect(await reads()).toBe(count);
+    await wait(DAY);
+    expect(await reads()).toBe(count + 1);
     expect(await profitOf(order)).toMatchObject({ earned: '15.55', state: 'FINAL' });
+  });
+
+  it('counts from its acknowledgement for an order that was stored without a settlement', async () => {
+    const order = await sell();
+    const acknowledgedAt = new Date();
+    await db.attentionFact.create({
+      data: {
+        orderId: order.id,
+        code: 'REFUND_CONFLICT',
+        facts: 'test',
+        acknowledgedAt,
+        acknowledgedById: staffId,
+      },
+    });
+    await db.orderSettlement.deleteMany();
+    await worker.runAllJobs();
+    expect(await settlementOf(order)).toMatchObject({
+      refundedAt: acknowledgedAt,
+      nextReadAt: new Date(acknowledgedAt.getTime() + 14 * DAY),
+    });
   });
 });
 
@@ -596,7 +641,6 @@ describe('a cancelled order', () => {
     await worker.runAllJobs();
     await cancel(order);
     onRead().mockResolvedValue({ final: false, entries: [] });
-    await db.settlementEntry.deleteMany();
     await worker.runAllJobs();
     await wait(13 * DAY);
     expect(await reads()).toBe(1);
@@ -604,6 +648,24 @@ describe('a cancelled order', () => {
     await wait(DAY);
     expect(await profitOf(order)).toMatchObject({ earned: '0.00', profit: '0.00', state: 'FINAL' });
     expect(await settlementOf(order)).toMatchObject({ nextReadAt: null });
+  });
+
+  it('of Lazada is not final at what was listed before the cancellation', async () => {
+    const order = await sell({ channel: 'LAZADA' });
+    await db.esimPurchase.updateMany({ data: { status: 'CREATED', resolvedAt: null } });
+    await db.esimUnit.updateMany({ data: { status: 'PENDING', deliveredAt: null } });
+    await worker.runAllJobs();
+    expect(await entriesOf(order)).toEqual(['17.28', '-1.73']);
+    shift = DAY;
+    await cancel(order);
+    await worker.runAllJobs();
+    onRead('LAZADA').mockResolvedValue({ final: false, entries: [] });
+    await wait(14 * DAY);
+    expect(await entriesOf(order)).toEqual([]);
+    // 0.00 is a new total.
+    expect(await profitOf(order)).toMatchObject({ earned: '0.00', state: 'ESTIMATED' });
+    await wait(DAY);
+    expect(await profitOf(order)).toMatchObject({ earned: '0.00', profit: '0.00', state: 'FINAL' });
   });
 
   it.each([
@@ -716,25 +778,36 @@ describe('the figure of Lazada', () => {
     ]);
   });
 
-  it('needs no entry for a cancelled item, and is asked again at once for that', async () => {
-    const { order, items, first } = await twoItems();
-    onRead('LAZADA').mockResolvedValue(first);
+  it('waits 14 days for the part of an item that was cancelled, and needs no entry for it', async () => {
+    const { order, items, first, all } = await twoItems();
+    // Staff closed the second item without buying.
+    const second = { orderItemId: items[1]!.id };
+    await db.esimPurchase.updateMany({ where: { unit: second }, data: { status: 'CANCELLED' } });
+    await db.esimUnit.updateMany({ where: second, data: { status: 'CANCELLED' } });
+    const total = async () => {
+      const rows = await db.orderItemFinance.findMany();
+      const earned = rows.reduce((sum, row) => sum.plus(money(row.earnedMyr)), money('0'));
+      return [toText(earned), rows[0]!.state];
+    };
+    const read = onRead('LAZADA').mockResolvedValue(all);
     await worker.runAllJobs();
     await wait(DAY);
+    expect(await total()).toEqual(['31.10', 'FINAL']);
     const received = await adapterOf('LAZADA').fetchOrder(order.externalOrderId);
-    const cancelledLineIds = [items[1]!.externalLineId];
-    await db.esimPurchase.updateMany({
-      where: { unit: { orderItemId: items[1]!.id } },
-      data: { status: 'CANCELLED' },
-    });
-    await db.esimUnit.updateMany({
-      where: { orderItemId: items[1]!.id },
-      data: { status: 'CANCELLED' },
-    });
-    await db.orderSettlement.updateMany({ data: { nextReadAt: null } });
-    await intake().upsert({ ...received, cancelledLineIds });
+    await intake().upsert({ ...received, cancelledLineIds: [items[1]!.externalLineId] });
     await worker.runAllJobs();
-    expect(await profitOf(order)).toMatchObject({ profit: '4.03', state: 'FINAL' });
+    expect(await total()).toEqual(['15.55', 'ESTIMATED']);
+    await wait(DAY);
+    await wait(DAY);
+    expect(await total()).toEqual(['15.55', 'ESTIMATED']);
+    expect(await profitOf(order)).toMatchObject({ open: ['SETTLEMENT_STALE'] });
+    expect(read).toHaveBeenCalledTimes(2);
+    read.mockResolvedValue(first);
+    await wait(12 * DAY);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(await total()).toEqual(['15.55', 'ESTIMATED']);
+    await wait(DAY);
+    expect(await total()).toEqual(['15.55', 'FINAL']);
   });
 });
 
@@ -809,6 +882,31 @@ describe('a read that fails', () => {
   });
 });
 
+it('is not planned again by one that fails after another has brought the final figure', async () => {
+  const order = await sell();
+  const [slow, slower] = [gate(), gate()];
+  const read = onRead()
+    .mockImplementationOnce(async () => {
+      await slow.opened;
+      return figure(order, { [order.externalOrderId]: '15.55' });
+    })
+    .mockImplementationOnce(async () => {
+      await slower.opened;
+      throw new Error('mock outage');
+    });
+  const settlements = worker.app.get(SettlementService);
+  const older = settlements.readIfDue(order.id);
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+  shift = 6 * 60_000;
+  const newer = settlements.readIfDue(order.id);
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+  slow.open();
+  await older;
+  slower.open();
+  expect((await newer)?.failure ?? null).toBeNull();
+  expect(await settlementOf(order)).toMatchObject({ isFinal: true, nextReadAt: null });
+});
+
 describe('giving up', () => {
   const warnings = () => warn.mock.calls.filter(([text]: unknown[]) => String(text).includes('gave up')).length;
 
@@ -861,6 +959,55 @@ describe('giving up', () => {
     expect(await settlementOf(order)).toMatchObject({ nextReadAt: expect.any(Date) });
   });
 
+  describe('on an order of Lazada that is first read after its time', () => {
+    const sellOld = async () => {
+      const order = await sell({ channel: 'LAZADA' });
+      await complete(order);
+      const orderedAt = new Date(Date.now() - 130 * DAY);
+      await db.order.update({ where: { id: order.id }, data: { orderedAt } });
+      return order;
+    };
+    const entry = (externalId: string, amount: string, externalLineId: string | null) => ({
+      ...figure({} as Sold, { [externalId]: amount }).entries[0]!,
+      externalLineId,
+    });
+
+    it('waits for a second read, which can be final', async () => {
+      const order = await sellOld();
+      await worker.runAllJobs();
+      expect(warnings()).toBe(0);
+      expect(await profitOf(order)).toMatchObject({ open: ['SETTLEMENT_NOT_FINAL'] });
+      expect(await wait(DAY)).toBe(1);
+      expect(await profitOf(order)).toMatchObject({ earned: '15.55', state: 'FINAL' });
+      expect(warnings()).toBe(0);
+    });
+
+    it('comes after the second read if the total has changed, and after the first if it lacks an item', async () => {
+      const order = await sellOld();
+      const { externalLineId } = await db.orderItem.findFirstOrThrow();
+      const read = onRead('LAZADA')
+        .mockResolvedValueOnce({ final: true, entries: [entry('A', '15.55', externalLineId)] })
+        .mockResolvedValue({ final: true, entries: [entry('A', '15.00', externalLineId)] });
+      await worker.runAllJobs();
+      await wait(DAY);
+      expect(await profitOf(order)).toMatchObject({ open: ['SETTLEMENT_GIVEN_UP'] });
+      expect(warnings()).toBe(1);
+      expect(await wait(2 * DAY)).toBe(0);
+      expect(read).toHaveBeenCalledTimes(2);
+      // A read that is planned later gets its second one as well.
+      await db.orderSettlement.updateMany({ data: { nextReadAt: new Date() } });
+      read.mockResolvedValue({ final: true, entries: [entry('A', '14.00', externalLineId)] });
+      await wait(0);
+      await wait(DAY);
+      expect(await profitOf(order)).toMatchObject({ earned: '14.00', state: 'FINAL' });
+
+      const other = await sellOld();
+      read.mockResolvedValue({ final: true, entries: [entry('B', '15.55', null)] });
+      await stale(other);
+      expect(await profitOf(other)).toMatchObject({ open: ['SETTLEMENT_GIVEN_UP'] });
+    });
+  });
+
   it('also comes if the marketplace never answers', async () => {
     const order = await sell();
     await mocks.scenario('shopee.finance', 'fail', 9);
@@ -868,5 +1015,74 @@ describe('giving up', () => {
     await wait(121 * DAY);
     expect(await settlementOf(order)).toMatchObject({ readAt: null, nextReadAt: null });
     expect(warnings()).toBe(1);
+  });
+});
+
+describe('the migration for cancelled orders', () => {
+  /** It only changes data, so it can run again. */
+  const migrate = async () => {
+    const file = '../prisma/migrations/20261225040000_settlement_reread/migration.sql';
+    const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await client.connect();
+    try {
+      await client.query(readFileSync(new URL(file, import.meta.url), 'utf8'));
+    } finally {
+      await client.end();
+    }
+  };
+  const ago = (days: number) => new Date(Date.now() - days * DAY);
+  const put = async (
+    { id }: Sold,
+    data: Prisma.OrderSettlementUncheckedUpdateInput,
+    cancelled: { order?: Date; item?: Date } = {},
+  ) => {
+    await db.orderSettlement.update({ where: { orderId: id }, data: { nextReadAt: null, ...data } });
+    await db.order.update({ where: { id }, data: { cancelledAt: cancelled.order ?? null } });
+    if (!cancelled.item) return;
+    const { id: itemId } = await db.orderItem.findFirstOrThrow({ where: { orderId: id } });
+    await db.orderItem.update({ where: { id: itemId }, data: { cancelledAt: cancelled.item } });
+  };
+  const daysLeft = async (order: Sold) => {
+    const { nextReadAt } = await settlementOf(order);
+    // Without the sum, a time that has just passed would give -0.
+    return nextReadAt && Math.round((nextReadAt.getTime() - Date.now()) / DAY) + 0;
+  };
+
+  it('reads again those that were given up, if nothing is left of them and we ever asked', async () => {
+    const givenUp = { isFinal: false, readAt: ago(40) };
+    const all = await sell();
+    await put(all, givenUp, { order: ago(80) });
+    const items = await sell();
+    await put(items, givenUp, { item: ago(80) });
+    const never = await sell();
+    await put(never, { failedReads: 3, failingSince: ago(80) }, { order: ago(80) });
+    const beforeGoLive = await sell();
+    await put(beforeGoLive, {}, { order: ago(80) });
+    const partly = await sell({ channel: 'LAZADA', quantity: 2 });
+    await put(partly, givenUp, { item: ago(80) });
+    const open = await sell();
+    await put(open, givenUp);
+    await migrate();
+    const orders = [all, items, never, beforeGoLive, partly, open];
+    expect(await Promise.all(orders.map(daysLeft))).toEqual([0, 0, 0, null, null, null]);
+  });
+
+  it('reads again those that became final within 14 days after an item was cancelled', async () => {
+    const partly = () => sell({ channel: 'LAZADA', quantity: 2 });
+    const early = await partly();
+    await put(early, { isFinal: true, readAt: ago(1) }, { item: ago(3) });
+    const old = await partly();
+    await put(old, { isFinal: true, readAt: ago(20) }, { item: ago(30) });
+    const late = await partly();
+    await put(late, { isFinal: true, readAt: ago(5) }, { item: ago(19) });
+    const untouched = await partly();
+    await put(untouched, { isFinal: true, readAt: ago(5) });
+    await db.outboxEvent.deleteMany();
+    await migrate();
+    expect(await Promise.all([early, old, late, untouched].map(daysLeft))).toEqual([11, 0, null, null]);
+    const isFinal = async (order: Sold) => (await settlementOf(order)).isFinal;
+    expect(await Promise.all([early, old, late, untouched].map(isFinal))).toEqual([false, false, true, true]);
+    const events = await db.outboxEvent.findMany();
+    expect(events.map(({ entityId }) => entityId).sort()).toEqual([early.id, old.id].sort());
   });
 });

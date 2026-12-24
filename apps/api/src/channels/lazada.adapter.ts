@@ -541,7 +541,7 @@ export class LazadaAdapter implements ChannelAdapter {
 
   async fetchSettlement(externalOrderId: string): ReturnType<ChannelAdapter['fetchSettlement']> {
     const { created_at } = (await this.order(externalOrderId)).data;
-    const transactions = await this.transactions(externalOrderId, created_at, 0);
+    const transactions = await this.transactions(externalOrderId, created_at, new Date());
     return {
       // UNCONFIRMED: described as "Yes / No", and "Not paid" in the example.
       final:
@@ -559,19 +559,34 @@ export class LazadaAdapter implements ChannelAdapter {
     };
   }
 
-  private async transactions(orderId: string, since: Date, offset: number): Promise<Transaction[]> {
+  /** All of them, or an error. A refund may be posted long after the order. */
+  private async transactions(orderId: string, since: Date, until: Date): Promise<Transaction[]> {
+    const end = new Date(Math.min(since.getTime() + FINANCE_DAYS * DAY_MS, until.getTime()));
+    const found = await this.transactionPages(orderId, since, end, 0);
+    if (end >= until) return found;
+    // UNCONFIRMED: whether the last day is included. So the next range starts with it, and may bring
+    // some a second time.
+    return [...found, ...(await this.transactions(orderId, end, until))];
+  }
+
+  private async transactionPages(
+    orderId: string,
+    since: Date,
+    until: Date,
+    offset: number,
+  ): Promise<Transaction[]> {
     const name = '/finance/transaction/details/get';
-    const until = Math.min(since.getTime() + FINANCE_DAYS * DAY_MS, Date.now());
     const reply = await this.get(name, {
       trade_order_id: orderId,
       start_time: toMalaysianDay(since),
-      end_time: toMalaysianDay(new Date(until)),
+      end_time: toMalaysianDay(until),
       limit: String(FINANCE_PAGE),
       offset: String(offset),
     });
     const { data } = read(name, transactionsSchema, reply);
     if (data.length < FINANCE_PAGE) return data;
-    return [...data, ...(await this.transactions(orderId, since, offset + FINANCE_PAGE))];
+    const rest = await this.transactionPages(orderId, since, until, offset + FINANCE_PAGE);
+    return [...data, ...rest];
   }
 
   private async order(orderId: string): Promise<z.infer<typeof orderSchema>> {

@@ -391,7 +391,11 @@ export class LazadaMock extends MarketplaceMock {
     if (!(to - from <= 180 * 24 * 3600 * 1000)) return failed('1000012');
     const order = this.orders.get(String(params.trade_order_id));
     const [limit, offset] = [Number(params.limit), Number(params.offset)];
-    const all = order ? this.transactionsOf(order) : [];
+    const isInRange = ({ transaction_date }: { transaction_date: string }) => {
+      const day = Date.parse(`${transaction_date} UTC`);
+      return from <= day && day <= to;
+    };
+    const all = order ? this.transactionsOf(order).filter(isInRange) : [];
     return ok({ data: all.slice(offset, offset + limit) });
   }
 
@@ -417,8 +421,9 @@ export class LazadaMock extends MarketplaceMock {
         ];
       }),
     );
-    const refunds = this.postedRefunds(order).map(({ id, sku, amount }) => ({
+    const refunds = this.postedRefunds(order).map(({ id, sku, amount, updatedAt }) => ({
       ...about(order.items.find((item) => item.sku === sku)!.lines[0]!),
+      transaction_date: dayText(updatedAt),
       transaction_number: `${id}-1`,
       fee_name: 'Reversal Item Price',
       amount: `-${amount}`,

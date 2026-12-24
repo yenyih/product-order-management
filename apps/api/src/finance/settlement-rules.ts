@@ -23,7 +23,7 @@ const GIVE_UP_AFTER_CHANGE_MS = 30 * DAY_MS;
 export interface SettledOrder {
   channel: Channel;
   orderedAt: Date;
-  /** When the total that buyers were paid back last changed. */
+  /** When the total that buyers were paid back last changed, or may have. */
   refundedAt: Date | null;
   /** When the order or one of its items was last cancelled. */
   cancelledAt: Date | null;
@@ -70,27 +70,30 @@ export function settledOrderOf(
 }
 
 /** From when on a figure can be final. Null if nothing has to be posted. */
-export function postedBy({ refundedAt, cancelledAt, isAllCancelled }: SettledOrder): Date | null {
-  const changedAt = latest(refundedAt, isAllCancelled ? cancelledAt : null);
+export function postedBy({ refundedAt, cancelledAt }: SettledOrder): Date | null {
+  const changedAt = latest(refundedAt, cancelledAt);
   return changedAt && after(changedAt, POSTED_WITHIN_MS);
 }
 
-/** Whether what a read brought is all that the marketplace will ever pay for the order. */
-export function isFigureFinal(order: SettledOrder, read: SettlementRead): boolean {
-  const { channel, cancelledAt, isAllCancelled } = order;
-  const { startedAt, isFinalThere, hasSkipped, hasAllItems, sameTotalSince } = read;
+/** Whether nothing seems to be missing in what a read brought. */
+export function isFigureComplete(order: SettledOrder, read: SettlementRead): boolean {
+  const { startedAt, isFinalThere, hasSkipped, hasAllItems } = read;
   const earliest = postedBy(order);
   if (hasSkipped || (earliest && startedAt < earliest)) return false;
   // Of a cancelled order the marketplace may never say that its figure is final. The time that has
   // passed says it.
-  if (!isAllCancelled) {
-    if (!isFinalThere || (cancelledAt && startedAt <= cancelledAt)) return false;
-  }
-  if (channel !== 'LAZADA') return true;
-  return hasAllItems && startedAt.getTime() - sameTotalSince.getTime() >= SAME_TOTAL_FOR_MS;
+  if (!order.isAllCancelled && !isFinalThere) return false;
+  return order.channel !== 'LAZADA' || hasAllItems;
 }
 
-/** A read that starts after this is the last one. */
+/** Whether what a read brought is all that the marketplace will ever pay for the order. */
+export function isFigureFinal(order: SettledOrder, read: SettlementRead): boolean {
+  if (!isFigureComplete(order, read)) return false;
+  if (order.channel !== 'LAZADA') return true;
+  return read.startedAt.getTime() - read.sameTotalSince.getTime() >= SAME_TOTAL_FOR_MS;
+}
+
+/** A read that starts after this is the last one, unless it brings a complete figure that is new. */
 export function isLastRead({ orderedAt, refundedAt, cancelledAt }: SettledOrder, startedAt: Date): boolean {
   const changedAt = latest(refundedAt, cancelledAt);
   const end = latest(

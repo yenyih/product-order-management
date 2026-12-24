@@ -509,6 +509,49 @@ describe('Lazada client', () => {
     expect((await adapter().fetchSettlement(id)).final).toBe(true);
   });
 
+  describe('the settlement of an old order', () => {
+    const DAY_S = 24 * 60 * 60;
+    const calls = async () =>
+      (await mocks.marketplaceState('lazada')).calls.filter((path) => path.includes('transaction')).length;
+    const createOld = (days: number) => {
+      const createdAt = Math.floor(Date.now() / 1000) - days * DAY_S;
+      return mocks.marketplace('lazada', 'create', { items, createdAt });
+    };
+
+    it.each([
+      [0, 1],
+      [178, 1],
+      [180, 2],
+      [400, 3],
+    ])('of %i days is read until today, with %i calls', async (days, expected) => {
+      const id = await createOld(days);
+      await mocks.marketplace('lazada', 'refund', { orderId: id, state: 'refunded', amount: '3.00' });
+      const { entries } = await adapter().fetchSettlement(id);
+      expect(await calls()).toBe(expected);
+      expect(entries.map(({ amountMyr }) => toText(amountMyr))).toEqual([
+        '17.28',
+        '-1.73',
+        '17.28',
+        '-1.73',
+        '-3.00',
+      ]);
+    });
+
+    it('is not used if one of the calls fails', async () => {
+      const id = await createOld(400);
+      const send = globalThis.fetch;
+      let sent = 0;
+      vi.spyOn(globalThis, 'fetch').mockImplementation((...args) => {
+        if (String(args[0]).includes('/finance/transaction') && ++sent === 2) {
+          return Promise.reject(new TypeError('mock outage'));
+        }
+        return send(...args);
+      });
+      await expect(adapter().fetchSettlement(id)).rejects.toThrow();
+      expect(sent).toBe(2);
+    });
+  });
+
   it('confirms every open digital item, once', async () => {
     const id = await create();
     const [first, second] = await linesOf();

@@ -12,6 +12,7 @@ import type { Channel, OrderSettlement } from '../generated/prisma/client.js';
 import { RetryLater } from '../outbox/handlers.js';
 import { FinanceModule, FinanceService } from './finance.service.js';
 import {
+  isFigureComplete,
   isFigureFinal,
   isLastRead,
   nextReadAfter,
@@ -100,18 +101,23 @@ export class SettlementService {
       const now = await readTotal(tx, orderId);
       const isSame = settlement.readAt !== null && now.total === before.total;
       const sameTotalSince = (isSame && settlement.sameTotalSince) || startedAt;
-      const isFinal = isFigureFinal(order, {
+      const read = {
         startedAt,
         isFinalThere,
         hasSkipped: skipped.length > 0,
         hasAllItems: openItemIds.every((id) => now.itemIds.has(id)),
         sameTotalSince,
-      });
-      const hasGivenUp = !isFinal && isLastRead(order, startedAt);
+      };
+      const isFinal = isFigureFinal(order, read);
+      const isOver = !isFinal && isLastRead(order, startedAt);
+      // One more, once, if all that is missing is that the total stays the same.
+      const isExtraRead = isOver && !settlement.isExtraRead && isFigureComplete(order, read);
+      const hasGivenUp = isOver && !isExtraRead;
       await tx.orderSettlement.update({
         where: { orderId },
         data: {
           isFinal,
+          isExtraRead,
           readAt: startedAt,
           sameTotalSince,
           nextReadAt: isFinal || hasGivenUp ? null : nextReadAfter(order, startedAt),
@@ -143,7 +149,8 @@ export class SettlementService {
     const reason = reasonOf(error);
     const saved = await this.db.runInTransaction(async (tx) => {
       const { settlement, order } = await lockSettlement(tx, orderId);
-      if (hasNewerRead(settlement, startedAt)) return null;
+      // Nothing is left to read once the figure is final, even if this read was started later.
+      if (hasNewerRead(settlement, startedAt) || settlement.isFinal) return null;
       const failingSince = settlement.failingSince ?? startedAt;
       const failure = tryLater(error, startedAt.getTime() - failingSince.getTime());
       const retry = failure instanceof RetryLater ? failure : null;
@@ -156,6 +163,7 @@ export class SettlementService {
           failedReads: { increment: 1 },
           failingSince,
           isTriedDaily: !retry,
+          isExtraRead: settlement.isExtraRead && !hasGivenUp,
           nextReadAt: hasGivenUp ? null : nextReadAt,
         },
       });
@@ -218,8 +226,9 @@ async function readTotal(
 }
 
 /**
- * Adds the entries, or replaces those that we have under the same number. Shopee has one for each
- * order, Lazada one for each transaction. Returns the numbers that another order has already.
+ * Makes the stored entries of the order the same as the list, which has to be complete. Shopee has
+ * one for each order, Lazada one for each transaction. Returns the numbers that another order has
+ * already. Those stay there, and are left out here.
  */
 async function saveEntries(
   tx: Tx,
@@ -228,10 +237,13 @@ async function saveEntries(
   fetchedAt: Date,
   entries: SettlementInput[],
 ): Promise<string[]> {
-  // Pages can shift while they are read, and bring one twice.
+  // Pages can shift while they are read, and ranges of days overlap. Both bring some twice.
   const rows = [...new Map(entries.map((entry) => [entry.externalId, entry])).values()].map(
     (entry) => ({ ...entry, amountMyr: toText(entry.amountMyr) }),
   );
+  await tx.$executeRaw`
+    DELETE FROM "SettlementEntry" WHERE "orderId" = ${orderId}::uuid
+      AND "externalId" <> ALL(${rows.map(({ externalId }) => externalId)}::text[])`;
   if (rows.length === 0) return [];
   const saved = await tx.$queryRaw<{ externalId: string }[]>`
     INSERT INTO "SettlementEntry" ("orderId", "orderItemId", source, "externalId", type,

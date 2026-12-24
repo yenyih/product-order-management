@@ -9,30 +9,25 @@ export async function startSettlement(tx: Tx, orderId: string, now: Date): Promi
   await tx.orderSettlement.createMany({ data: [{ orderId, nextReadAt: now }], skipDuplicates: true });
 }
 
-const postedBy = (now: Date) => new Date(now.getTime() + POSTED_WITHIN_MS);
+/** Not final any more, and read again once the marketplace has had the time to post what happened. */
+const putOff = (now: Date) => ({
+  isFinal: false,
+  isExtraRead: false,
+  nextReadAt: new Date(now.getTime() + POSTED_WITHIN_MS),
+});
 
 /**
- * What the buyer got back for the order has changed, so the figure that we have may be too high. It
- * is read again once the marketplace has had the time to post that, also if we had given up on it.
+ * What the buyer got back for the order has changed, or may have, so the figure that we have may be
+ * too high. Starts the reads again if we had given up.
  */
 export async function noteRefund(tx: Tx, orderId: string, now: Date): Promise<void> {
   await tx.orderSettlement.updateMany({
     where: { orderId },
-    data: { isFinal: false, refundedAt: now, nextReadAt: postedBy(now) },
+    data: { ...putOff(now), refundedAt: now },
   });
 }
 
-/**
- * The order or some of its items were cancelled, which is saved already. If nothing is left of it,
- * this is as with a refund. Otherwise the reads go on as they were, or start again now.
- */
+/** As `noteRefund`, for an order of which all or some items were cancelled at `now`. */
 export async function noteCancellation(tx: Tx, orderId: string, now: Date): Promise<void> {
-  await tx.$executeRaw`
-    UPDATE "OrderSettlement" s SET "isFinal" = false, "updatedAt" = now(),
-      "nextReadAt" = CASE
-        WHEN o."cancelledAt" IS NULL AND EXISTS (
-          SELECT 1 FROM "OrderItem" i WHERE i."orderId" = o.id AND i."cancelledAt" IS NULL)
-        THEN COALESCE(s."nextReadAt", ${now}::timestamptz)
-        ELSE ${postedBy(now)}::timestamptz END
-    FROM "Order" o WHERE o.id = s."orderId" AND s."orderId" = ${orderId}::uuid`;
+  await tx.orderSettlement.updateMany({ where: { orderId }, data: putOff(now) });
 }

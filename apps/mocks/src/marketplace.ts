@@ -262,6 +262,7 @@ export abstract class MarketplaceMock {
     buyerId = String(randomInt(1e8, 1e9)),
     buyerName = 'Aina Rahman',
     buyerEmail = '',
+    createdAt,
     extra = {},
   }: Record<string, unknown>): ControlReply {
     if (!Array.isArray(items) || items.length === 0) return { error: 'items must be a list' };
@@ -270,7 +271,7 @@ export abstract class MarketplaceMock {
       this.newItem(isObject(item) ? item : {}, String(state), behaviour),
     );
     if (made.includes(undefined)) return { error: 'an item needs a listed sku, or a price' };
-    const at = now();
+    const at = typeof createdAt === 'number' ? createdAt : now();
     const order: MarketOrder = {
       id: behaviour === 'large_ids' ? this.largeOrderId() : this.newOrderId(),
       state: String(state),

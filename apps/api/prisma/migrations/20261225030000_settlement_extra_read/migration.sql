@@ -1,0 +1,1 @@
+ALTER TABLE "OrderSettlement" ADD COLUMN "isExtraRead" BOOLEAN NOT NULL DEFAULT false;

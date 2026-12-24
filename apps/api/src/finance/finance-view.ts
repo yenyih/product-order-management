@@ -19,8 +19,8 @@ const EXPLANATIONS: Record<OpenReason, string> = {
   SETTLEMENT_NOT_FINAL:
     'The marketplace has not given its final figure yet. It is asked once a day.',
   SETTLEMENT_STALE:
-    'The buyer was refunded or the order was cancelled, and the marketplace may take 14 days to show ' +
-    'that in its figure. It is asked after that.',
+    'The buyer was refunded or may have been, or something was cancelled. The marketplace may take 14 ' +
+    'days to show that in its figure, and is asked after that.',
   SETTLEMENT_GIVEN_UP:
     'The marketplace gave no final figure, and is not asked any more. The profit stays an estimate.',
   SETTLEMENT_NOT_ASKED:

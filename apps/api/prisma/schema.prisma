@@ -620,12 +620,16 @@ model OrderSettlement {
   /// Null when nothing is left to read, or when we gave up. A read moves it a few minutes ahead
   /// first, so that no other one starts meanwhile.
   nextReadAt      DateTime? @db.Timestamptz(3)
+  /// The next read is one more than the time limit allows, as the figure was complete but new. There
+  /// is only one of those.
+  isExtraRead     Boolean   @default(false)
   /// Reads that failed since the last one that worked, and when the first of them was started.
   failedReads     Int       @default(0)
   failingSince    DateTime? @db.Timestamptz(3)
   /// They have failed for 24 hours, so it is tried once a day. The log has a warning about it.
   isTriedDaily    Boolean   @default(false)
-  /// When the total that buyers got back for this order last changed.
+  /// When the total that buyers got back for this order last changed, or may have: also when staff
+  /// acknowledged a REFUND_CONFLICT.
   refundedAt      DateTime? @db.Timestamptz(3)
   createdAt       DateTime  @default(now()) @db.Timestamptz(3)
   updatedAt       DateTime  @default(now()) @updatedAt @db.Timestamptz(3)

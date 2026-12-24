@@ -203,12 +203,13 @@ describe('Lazada mock', () => {
     const order_id = await create(2);
     const { access_token } = await refreshLazada(REFRESH_TOKEN);
     const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
-    const list = async () => {
-      const params = { trade_order_id: order_id, start_time: today, end_time: today, limit: '500', offset: '0' };
+    const list = async (day = today) => {
+      const params = { trade_order_id: order_id, start_time: day, end_time: day, limit: '500', offset: '0' };
       const { data } = await lazada('/finance/transaction/details/get', { ...params, access_token });
       return data.map((each: any) => [each.fee_name, each.amount, each.orderItem_no !== '']);
     };
     expect(await list()).toHaveLength(4);
+    expect(await list('2020-01-01')).toEqual([]);
     await control('_lazada/refund', { orderId: order_id, state: 'refunded', amount: '3.00' });
     expect((await list()).slice(4)).toEqual([['Reversal Item Price', '-3.00', true]]);
     await control('_lazada/settlement', { id: order_id, amount: '12.34' });

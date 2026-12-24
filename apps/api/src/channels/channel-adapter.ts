@@ -44,7 +44,10 @@ export interface ChannelAdapter {
    * MessageRefusedError if it won't pass the message on, however often it is sent.
    */
   messageBuyer?(message: BuyerMessage): Promise<void>;
-  /** `final`: the marketplace won't change the figures any more. */
+  /**
+   * Every entry of the order: one that is missing here is deleted, so it throws if it can't read them
+   * all. The same one may come twice. `final`: the marketplace won't change the figures any more.
+   */
   fetchSettlement(externalOrderId: string): Promise<{ final: boolean; entries: SettlementInput[] }>;
 }
 

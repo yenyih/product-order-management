@@ -60,7 +60,8 @@ describe('isFigureFinal', () => {
       true,
     ],
     ['an item was cancelled during the read', order({ cancelledAt: day(5) }), read(day(5)), false],
-    ['an item was cancelled before', order({ cancelledAt: day(5) }), read(day(6)), true],
+    ['an item was cancelled less than 14 days before', order({ cancelledAt: day(5) }), read(almost(19)), false],
+    ['an item was cancelled 14 days before', order({ cancelledAt: day(5) }), read(day(19)), true],
     ['an item was cancelled, and it is open there', order({ cancelledAt: day(5) }), read(day(60), open), false],
     ['Lazada has had this total for a day', lazada(), read(day(1)), true],
     ['Lazada has had it for less', lazada(), read(almost(1)), false],
@@ -88,8 +89,9 @@ describe('when to read', () => {
     expect(nextReadAfter(order({ refundedAt: day(3) }), day(30))).toEqual(day(31));
     expect(firstReadAt(order(), day(3))).toEqual(day(3));
     expect(firstReadAt(order(cancelled(1)), day(3))).toEqual(day(15));
-    // The other items go on.
-    expect(postedBy(order({ cancelledAt: day(5) }))).toBeNull();
+    // One item is enough.
+    expect(postedBy(order({ cancelledAt: day(5) }))).toEqual(day(19));
+    expect(postedBy(order())).toBeNull();
   });
 
   it('ends 120 days after the order, or 30 after the last refund or cancellation', () => {

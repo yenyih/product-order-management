@@ -4,6 +4,7 @@ import { Clock } from '../clock.js';
 import { lockOrderPurchases, lockOrders, lockOrderUnits } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
+import { noteRefund } from '../finance/order-settlement.js';
 import { forgetFailedTries, markDelivered } from '../fulfilment/deliveries.js';
 import { OrderPageLinks } from '../fulfilment/page-links.js';
 import { ApiError } from '../http/api-error.js';
@@ -393,6 +394,8 @@ export class OrderActions {
       if (codes.includes('CONFIRM_FAILED')) {
         await tx.order.update({ where: { id: orderId }, data: { channelConfirmedAt: now } });
       }
+      // Whatever the marketplace reported, it may have paid the buyer back.
+      if (codes.includes('REFUND_CONFLICT')) await noteRefund(tx, orderId, now);
       const factIds = await acknowledgeReasons(tx, orderId, codes, { actorId, now });
       // A spare eSIM may have kept the profit open, and a cancelled unit may still have cost something.
       await this.outbox.add(tx, eventsFor('finance.stale', [orderId]));

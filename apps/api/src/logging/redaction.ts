@@ -30,9 +30,10 @@ const SECRET_TEXT = [
   /()LPA(?::|%(?:25)?3A)1(?:\$|%(?:25)?24)[^\s"'<>&\\]*/gi,
   // The token in the order page path. ":token" in a route listing is not one.
   /(order-page\/+)(?!:)[^\s"'<>&\\/?#]+/gi,
-  // The token in an emailed link, whose address is configured: 43 base64url characters that end a
-  // path. A full stop may follow, but not a file extension.
-  /(\/)[\w-]{43}(?=\/?(?:$|[\s?#"'<>\\),;\]}]|\.(?:$|[\s"'<\\])))/g,
+  // The token in an emailed link, whose address is configured: 43 base64url characters after a
+  // slash, also an encoded one. Kept only if the path visibly goes on, as a file extension or a
+  // further segment: any punctuation may follow a link.
+  /(\/|%(?:25)?2F)[\w-]{43}(?![\w-]|\.\w|(?:\/|%(?:25)?2F)[\w-])/gi,
   // name: "value", "name":"value" and name="value", then the same in single quotes.
   new RegExp(`(${NAME}["']?\\s*[:=]\\s*")[^"\\\\]*(?:\\\\.[^"\\\\]*)*`, 'gi'),
   new RegExp(`(${NAME}["']?\\s*[:=]\\s*')[^'\\\\]*(?:\\\\.[^'\\\\]*)*`, 'gi'),

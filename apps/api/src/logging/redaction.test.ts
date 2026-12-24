@@ -112,6 +112,31 @@ describe('masking of text', () => {
     },
   );
 
+  const LINK = `http://localhost:3001/order/${TOKEN}`;
+  const MASKED = 'http://localhost:3001/order/[redacted]';
+
+  it.each([': timeout', ':', '.)', '.,', '...', '!', '&', '|', '=', '`', '/', '?a=1&b=2', '#top', '\nBye'])(
+    'hides the token in a link followed by %j',
+    (after) => {
+      expect(maskText(`${LINK}${after}`)).toBe(`${MASKED}${after}`);
+    },
+  );
+
+  it('hides the token in a link between backticks, or inside JSON text', () => {
+    expect(maskText(`\`${LINK}\``)).toBe(`\`${MASKED}\``);
+    const json = JSON.stringify({ text: `Open ${LINK}\nBye`, url: LINK });
+    expect(maskText(json)).toBe(JSON.stringify({ text: `Open ${MASKED}\nBye`, url: MASKED }));
+    expect(logged(json).msg).not.toContain(TOKEN);
+  });
+
+  it.each(['%2F', '%2f', '%252F'])('hides the token in a link with %s for slashes', (slash) => {
+    const base = ['http%3A', '', 'localhost%3A3001', 'order', ''].join(slash);
+    expect(maskText(`?next=${base}${TOKEN}&a=1`)).toBe(`?next=${base}[redacted]&a=1`);
+    expect(maskText(`${base}${TOKEN}`)).toBe(`${base}[redacted]`);
+    const longer = `${base}${TOKEN}${slash}dist`;
+    expect(maskText(longer)).toBe(longer);
+  });
+
   it.each([
     `/v1/orders/${'a'.repeat(42)}`,
     `/v1/orders/${'a'.repeat(44)}`,

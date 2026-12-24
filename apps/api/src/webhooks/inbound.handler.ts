@@ -1,5 +1,7 @@
 import { Injectable, Logger, Module, type OnModuleInit } from '@nestjs/common';
 import { z } from 'zod';
+import { ChannelsModule, ChannelAdapters } from '../channels/channels.module.js';
+import { MalformedPushError, type Marketplace } from '../channels/channel-adapter.js';
 import { Clock, ClockModule, isLikelyTime } from '../clock.js';
 import { PrismaService } from '../db/prisma.service.js';
 import {
@@ -9,8 +11,10 @@ import {
 } from '../fulfilment/esim-status.service.js';
 import { FulfilmentModule } from '../fulfilment/fulfilment.module.js';
 import { IssueService, type ResultError } from '../fulfilment/issue.service.js';
+import type { OutboxEventInput } from '../outbox/events.js';
 import { OutboxHandlers } from '../outbox/handlers.js';
 import { OutboxModule } from '../outbox/outbox.module.js';
+import { OutboxService } from '../outbox/outbox.service.js';
 import { SUCCESS } from '../provider/provider.types.js';
 
 const HOUR_MS = 60 * 60_000;
@@ -30,14 +34,15 @@ type InboundError =
   | 'UNKNOWN_EVENT_TYPE'
   /** At least one entry of a status event. The others were applied. */
   | 'UNKNOWN_ESIM'
-  | 'UNKNOWN_SOURCE'
   | 'GAVE_UP'
   | ResultError;
 
-/** `isEarly`: a part of the event has to wait, and all of it is applied again later. */
 interface Handled {
   errors: InboundError[];
+  /** A part of the event has to wait, and all of it is applied again later. */
   isEarly?: boolean;
+  /** Work for others, saved together with the end of the event. */
+  events?: OutboxEventInput[];
 }
 
 /** PostgreSQL can't index much longer values. */
@@ -113,6 +118,8 @@ export class InboundHandler implements OnModuleInit {
     private readonly statuses: EsimStatusService,
     private readonly clock: Clock,
     private readonly handlers: OutboxHandlers,
+    private readonly adapters: ChannelAdapters,
+    private readonly outbox: OutboxService,
   ) {}
 
   onModuleInit(): void {
@@ -129,14 +136,14 @@ export class InboundHandler implements OnModuleInit {
       handled =
         event.source === 'PROVIDER'
           ? await this.applyProviderEvent(event.payload)
-          : { errors: ['UNKNOWN_SOURCE'] };
+          : this.readPush(event.source, event.payload);
     } catch (error) {
       if (age < GIVE_UP_AFTER_MS) throw error;
       this.logger.error(`Inbound event ${eventId} still fails after 24 hours, and is given up`);
       return this.finish(eventId, now, ['GAVE_UP']);
     }
 
-    const { errors, isEarly } = handled;
+    const { errors, isEarly, events } = handled;
     if (isEarly) {
       // The sweep brings it back until then.
       if (age < WAIT_FOR_ESIM_MS) return;
@@ -146,14 +153,37 @@ export class InboundHandler implements OnModuleInit {
     if (unique.length > 0) {
       this.logger.warn(`Inbound event ${eventId} could not be used: ${unique.join()}`);
     }
-    await this.finish(eventId, now, unique);
+    await this.finish(eventId, now, unique, events);
   }
 
-  private async finish(eventId: string, processedAt: Date, errors: InboundError[]): Promise<void> {
-    await this.db.inboundEvent.updateMany({
-      where: { id: eventId, processedAt: null },
-      data: { processedAt, error: errors.join() || null },
+  private async finish(
+    eventId: string,
+    processedAt: Date,
+    errors: InboundError[],
+    events: OutboxEventInput[] = [],
+  ): Promise<void> {
+    await this.db.runInTransaction(async (tx) => {
+      const { count } = await tx.inboundEvent.updateMany({
+        where: { id: eventId, processedAt: null },
+        data: { processedAt, error: errors.join() || null },
+      });
+      if (count === 1 && events.length > 0) await this.outbox.add(tx, events);
     });
+  }
+
+  /** A push only says where to look: the order or refund itself is fetched from the marketplace. */
+  private readPush(marketplace: Marketplace, payload: unknown): Handled {
+    try {
+      const { kind, externalId } = this.adapters.of(marketplace).parsePush(payload);
+      if (kind === 'IGNORED') return { errors: ['UNKNOWN_EVENT_TYPE'] };
+      return {
+        errors: [],
+        events: [{ type: 'order.fetch', entityId: `${marketplace}:${kind}:${externalId}` }],
+      };
+    } catch (error) {
+      if (error instanceof MalformedPushError) return MALFORMED;
+      throw error;
+    }
   }
 
   private async applyProviderEvent(payload: unknown): Promise<Handled> {
@@ -218,7 +248,7 @@ const handledBy = ({ error }: { error?: ResultError }): Handled => ({
 
 /** For the worker only: it needs the provider's settings. */
 @Module({
-  imports: [ClockModule, OutboxModule, FulfilmentModule],
+  imports: [ClockModule, OutboxModule, FulfilmentModule, ChannelsModule],
   providers: [InboundHandler],
 })
 export class InboundModule {}

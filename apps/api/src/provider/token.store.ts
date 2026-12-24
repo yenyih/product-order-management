@@ -1,7 +1,7 @@
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { providerConfig } from '../config.js';
 import { PrismaService } from '../db/prisma.service.js';
+import { decryptToken, encryptToken } from '../token-encryption.js';
 
 export interface Token {
   accessToken: string;
@@ -10,10 +10,6 @@ export interface Token {
 
 /** A token is replaced this long before it expires. */
 const EARLY_MS = 5 * 60_000;
-
-const CIPHER = 'aes-256-gcm';
-const NONCE_BYTES = 12;
-const TAG = { authTagLength: 16 };
 
 /**
  * The provider's access token: cached in memory, and stored encrypted so that restarts and other
@@ -57,7 +53,7 @@ export class TokenStore {
     const row = await this.db.integrationToken.findUnique({ where: { source: 'PROVIDER' } });
     if (!row) return undefined;
     try {
-      return { accessToken: this.decrypt(row.accessTokenEncrypted), expiresAt: row.expiresAt };
+      return { accessToken: decryptToken(row.accessTokenEncrypted, this.key), expiresAt: row.expiresAt };
     } catch {
       this.logger.warn('The stored provider token cannot be read: getting a new one');
       return undefined;
@@ -66,7 +62,7 @@ export class TokenStore {
 
   /** A token that can't be stored still works, so this only warns. */
   private async save({ accessToken, expiresAt }: Token): Promise<void> {
-    const data = { accessTokenEncrypted: this.encrypt(accessToken), expiresAt };
+    const data = { accessTokenEncrypted: encryptToken(accessToken, this.key), expiresAt };
     try {
       await this.db.integrationToken.upsert({
         where: { source: 'PROVIDER' },
@@ -76,20 +72,6 @@ export class TokenStore {
     } catch (error) {
       this.logger.warn(`Could not store the provider token: ${(error as Error).name}`);
     }
-  }
-
-  private encrypt(text: string): string {
-    const nonce = randomBytes(NONCE_BYTES);
-    const cipher = createCipheriv(CIPHER, this.key, nonce, TAG);
-    const encrypted = Buffer.concat([cipher.update(text, 'utf8'), cipher.final()]);
-    return [nonce, cipher.getAuthTag(), encrypted].map((part) => part.toString('base64')).join('.');
-  }
-
-  private decrypt(stored: string): string {
-    const [nonce, tag, encrypted] = stored.split('.').map((part) => Buffer.from(part, 'base64'));
-    const decipher = createDecipheriv(CIPHER, this.key, nonce!, TAG);
-    decipher.setAuthTag(tag!);
-    return Buffer.concat([decipher.update(encrypted!), decipher.final()]).toString('utf8');
   }
 }
 

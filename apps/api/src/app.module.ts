@@ -8,6 +8,7 @@ import { LoggingModule } from './logging/logging.module.js';
 import { WebsiteOrdersModule } from './orders/website-orders.controller.js';
 import { OutboxModule } from './outbox/outbox.module.js';
 import { ValkeyModule } from './valkey/valkey.module.js';
+import { MarketplaceWebhookModule } from './webhooks/marketplace-webhook.controller.js';
 import { ProviderWebhookModule } from './webhooks/provider-webhook.controller.js';
 
 @Module({
@@ -18,6 +19,7 @@ import { ProviderWebhookModule } from './webhooks/provider-webhook.controller.js
     OutboxModule,
     WebsiteOrdersModule,
     ProviderWebhookModule,
+    MarketplaceWebhookModule,
     OrderPageModule,
   ],
   controllers: [HealthController],

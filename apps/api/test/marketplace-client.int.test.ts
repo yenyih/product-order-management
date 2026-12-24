@@ -1,0 +1,372 @@
+import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { money, toText } from '@esim/domain';
+import { Logger } from '@nestjs/common';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ChannelAdapter } from '../src/channels/channel-adapter.js';
+import { MarketplaceTokens } from '../src/channels/marketplace-tokens.js';
+import { ShopeeAdapter } from '../src/channels/shopee.adapter.js';
+import { Clock } from '../src/clock.js';
+import type { PrismaService } from '../src/db/prisma.service.js';
+import { seed } from '../src/seed.js';
+import { startTestApp, type TestApp } from './helpers/containers.js';
+import { startTestProvider, type TestProviderMock } from './helpers/mocks.js';
+
+const PRODUCT_CODE = 'A-0047-ES-AU-MQ-T-K7-3D/60D-5GB';
+const catalogue: unknown = JSON.parse(
+  readFileSync(new URL('../../../data/provider-products.json', import.meta.url), 'utf8'),
+);
+
+interface Kit {
+  channel: 'SHOPEE';
+  name: 'shopee';
+  /** What the marketplace's update call takes at most. */
+  priceBatch: number;
+  priceCall: string;
+  refreshCall: string;
+  baseUrlVariable: string;
+  newAdapter: (tokens: MarketplaceTokens) => ChannelAdapter;
+}
+const KITS: Kit[] = [
+  {
+    channel: 'SHOPEE',
+    name: 'shopee',
+    priceBatch: 50,
+    priceCall: '/api/v2/product/update_price',
+    refreshCall: '/api/v2/auth/access_token/get',
+    baseUrlVariable: 'SHOPEE_BASE_URL',
+    newAdapter: (tokens) => new ShopeeAdapter(tokens),
+  },
+];
+
+let testApp: TestApp;
+let db: PrismaService;
+let mocks: TestProviderMock;
+let logs: Record<'log' | 'warn' | 'error', ReturnType<typeof vi.spyOn>>;
+
+beforeAll(async () => {
+  process.env.MARKETPLACE_TIMEOUT_MS = '250';
+  testApp = await startTestApp();
+  db = testApp.db;
+  await seed(db, catalogue);
+  mocks = await startTestProvider();
+});
+
+afterAll(async () => {
+  await mocks?.close();
+  await testApp?.close();
+  delete process.env.MARKETPLACE_TIMEOUT_MS;
+});
+
+beforeEach(async () => {
+  await mocks.reset();
+  await db.$executeRaw`TRUNCATE "IntegrationToken"`;
+  logs = {
+    log: vi.spyOn(Logger.prototype, 'log').mockImplementation(() => {}),
+    warn: vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => {}),
+    error: vi.spyOn(Logger.prototype, 'error').mockImplementation(() => {}),
+  };
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
+
+describe.each(KITS)('$channel client', (kit) => {
+  const { channel, name, refreshCall } = kit;
+  /** Nothing cached, as another worker or after a restart. */
+  const newAdapter = () => kit.newAdapter(new MarketplaceTokens(db, new Clock()));
+  const sku = () => `${channel === 'SHOPEE' ? 'SHP' : 'LZD'}-${PRODUCT_CODE}`;
+  const create = (body: object = {}) =>
+    mocks.marketplace(name, 'create', { items: [{ sku: sku() }], ...body });
+  const calls = async (path: string) =>
+    (await mocks.marketplaceState(name)).calls.filter((call) => call === path).length;
+  const row = () => db.integrationToken.findUniqueOrThrow({ where: { source: channel } });
+  const errors = () => logs.error.mock.calls.map(([line]: unknown[]) => String(line));
+
+  describe('tokens', () => {
+    it('are renewed once, stored encrypted, and shared', async () => {
+      const id = await create();
+      const adapter = newAdapter();
+      await Promise.all([adapter.fetchOrder(id), adapter.fetchOrder(id), adapter.fetchOrder(id)]);
+      await newAdapter().fetchOrder(id);
+      expect(await calls(refreshCall)).toBe(1);
+      const stored = await row();
+      expect(JSON.stringify(stored)).not.toMatch(/(SHOPEE|LAZADA)\.|refresh-token/);
+      expect(stored).toMatchObject({ renewingUntil: null, renewalError: null });
+      expect(await db.integrationToken.count()).toBe(1);
+    });
+
+    it('are renewed by one of two workers, while the other waits', async () => {
+      const id = await create();
+      const orders = await Promise.all([newAdapter().fetchOrder(id), newAdapter().fetchOrder(id)]);
+      expect(orders.map((order) => order.externalOrderId)).toEqual([id, id]);
+      expect(await calls(refreshCall)).toBe(1);
+      expect(errors()).toEqual([]);
+    });
+
+    it('are renewed before they expire, with the newest refresh token', async () => {
+      const id = await create();
+      await newAdapter().fetchOrder(id);
+      await db.integrationToken.updateMany({ data: { expiresAt: new Date(Date.now() + 4 * 60_000) } });
+      await newAdapter().fetchOrder(id);
+      expect(await calls(refreshCall)).toBe(2);
+      expect((await row()).expiresAt.getTime()).toBeGreaterThan(Date.now() + 60 * 60_000);
+    });
+
+    it('are renewed when the marketplace refuses one, and the call is sent again', async () => {
+      const id = await create();
+      const adapter = newAdapter();
+      await adapter.fetchOrder(id);
+      await mocks.scenario(`${name}.orders`, 'token_expired');
+      expect((await adapter.fetchOrder(id)).externalOrderId).toBe(id);
+      expect(await calls(refreshCall)).toBe(2);
+    });
+
+    it('survive a renewal that failed before it used anything up', async () => {
+      const id = await create();
+      await mocks.scenario(`${name}.token`, 'fail');
+      await expect(newAdapter().fetchOrder(id)).rejects.toThrow('HTTP 500');
+      expect(await row()).toMatchObject({ renewingUntil: null, renewalError: null });
+      expect((await newAdapter().fetchOrder(id)).externalOrderId).toBe(id);
+    });
+
+    it('need the seller once a reply with new ones is lost, and say so without a loop', async () => {
+      const id = await create();
+      await mocks.scenario(`${name}.token`, 'timeout_after_accept');
+      await expect(newAdapter().fetchOrder(id)).rejects.toThrow('TimeoutError');
+      await expect(newAdapter().fetchOrder(id)).rejects.toThrow('has to authorise the shop again');
+      expect(await row()).toMatchObject({ renewalError: 'REFRESH_TOKEN_REFUSED' });
+      const before = await calls(refreshCall);
+      await expect(newAdapter().fetchOrder(id)).rejects.toThrow('has to authorise the shop again');
+      expect(await calls(refreshCall)).toBe(before);
+    });
+
+    it('take over from a worker that died while renewing, and report it', async () => {
+      const id = await create();
+      await newAdapter().fetchOrder(id);
+      await db.integrationToken.updateMany({
+        data: { expiresAt: new Date(), renewingUntil: new Date(Date.now() - 1000) },
+      });
+      await newAdapter().fetchOrder(id);
+      expect(errors()).toEqual([expect.stringContaining('never saved its result')]);
+      expect(await row()).toMatchObject({ renewingUntil: null });
+    });
+
+    it('go on working when they cannot be saved, and are saved later', async () => {
+      const id = await create();
+      const adapter = newAdapter();
+      let fail = true;
+      const save = db.integrationToken.updateMany.bind(db.integrationToken);
+      vi.spyOn(db.integrationToken, 'updateMany').mockImplementation(((args: {
+        data: { refreshTokenEncrypted?: string };
+      }) => {
+        if (fail && args.data.refreshTokenEncrypted) return Promise.reject(new Error('down'));
+        return save(args as Parameters<typeof save>[0]);
+      }) as unknown as typeof save);
+      const before = await adapter.fetchOrder(id).then(row);
+      expect(errors()).toEqual([expect.stringContaining(`Could not save the new ${channel} tokens`)]);
+
+      fail = false;
+      await adapter.fetchOrder(id);
+      const after = await row();
+      expect(after.refreshTokenEncrypted).not.toBe(before.refreshTokenEncrypted);
+      expect(after.renewingUntil).toBeNull();
+      await newAdapter().fetchOrder(id);
+      expect(await calls(refreshCall)).toBe(1);
+    });
+
+    it('that cannot be read are kept, and reported', async () => {
+      const id = await create();
+      await newAdapter().fetchOrder(id);
+      const before = await row();
+      vi.stubEnv('TOKEN_ENCRYPTION_KEY', Buffer.alloc(32, 7).toString('base64'));
+      await expect(newAdapter().fetchOrder(id)).rejects.toThrow('cannot be read');
+      expect(await row()).toEqual(before);
+    });
+  });
+
+  describe('calls', () => {
+    it('follow no redirect', async () => {
+      const paths: string[] = [];
+      const server: Server = createServer((incoming, response) => {
+        paths.push(incoming.url!.split('?')[0]!);
+        response.writeHead(307, { Location: '/elsewhere' }).end('{}');
+      }).listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      try {
+        const id = await create();
+        await newAdapter().fetchOrder(id);
+        const { port } = server.address() as AddressInfo;
+        vi.stubEnv(kit.baseUrlVariable, `http://127.0.0.1:${port}`);
+        await expect(newAdapter().fetchOrder(id)).rejects.toThrow('HTTP 307');
+        expect(paths).not.toContain('/elsewhere');
+      } finally {
+        server.close();
+      }
+    });
+  });
+
+  it('has the listings that the seed says are live', async () => {
+    const seeded = await db.listingVariation.findMany({
+      where: { channel },
+      select: {
+        sku: true,
+        externalSkuId: true,
+        lastPushedPriceMyr: true,
+        listing: { select: { externalItemId: true } },
+      },
+    });
+    const { listings } = await mocks.marketplaceState(name);
+    const byId = (a: { sku: string }, b: { sku: string }) => (a.sku < b.sku ? -1 : 1);
+    expect(listings.length).toBeGreaterThan(100);
+    expect(
+      listings.map(({ sku, skuId, itemId, price }) => ({ sku, skuId, itemId, price })).sort(byId),
+    ).toEqual(
+      seeded
+        .map((variation) => ({
+          sku: variation.sku,
+          skuId: variation.externalSkuId,
+          itemId: variation.listing.externalItemId,
+          price: variation.lastPushedPriceMyr!.toFixed(2),
+        }))
+        .sort(byId),
+    );
+  });
+
+  describe('updatePrices', () => {
+    /** Enough SKUs of one item for two calls, with made-up ones at the end. */
+    const prices = async (count: number) => {
+      const { listings } = await mocks.marketplaceState(name);
+      const { itemId } = listings.find((listing) => listing.sku === sku())!;
+      const known = listings.filter((listing) => listing.itemId === itemId);
+      const unknown = Array.from({ length: count }, (_, index) => `UNKNOWN-${index}`);
+      const ids = [...known.map(({ skuId }) => skuId), ...unknown].slice(0, count);
+      return { itemId, known: known.length, list: ids.map((id) => ({ externalSkuId: id, priceMyr: '19.90' })) };
+    };
+
+    it('keeps to the batch size, and has one result per SKU', async () => {
+      const { itemId, known, list } = await prices(kit.priceBatch + 1);
+      const results = await newAdapter().updatePrices(itemId, list);
+      expect(results.map(({ externalSkuId }) => externalSkuId)).toEqual(
+        list.map(({ externalSkuId }) => externalSkuId),
+      );
+      expect(await calls(kit.priceCall)).toBe(2);
+      // The last batch holds only an unknown SKU.
+      expect(results.at(-1)!.error).toEqual(expect.any(String));
+      expect(known).toBeGreaterThan(0);
+    });
+
+    it('sends the exact price', async () => {
+      const { itemId, list } = await prices(1);
+      expect(await newAdapter().updatePrices(itemId, list)).toEqual([
+        { externalSkuId: list[0]!.externalSkuId, error: null },
+      ]);
+      const [sent] = Object.values((await mocks.marketplaceState(name)).prices);
+      expect(toText(money(sent!))).toBe('19.90');
+    });
+
+    it('reports a failed batch without losing the other', async () => {
+      const { itemId, list } = await prices(kit.priceBatch + 1);
+      await newAdapter().fetchOrder(await create());
+      await mocks.scenario(`${name}.products`, 'fail');
+      const results = await newAdapter().updatePrices(itemId, list);
+      expect(results).toHaveLength(kit.priceBatch + 1);
+      expect(results[0]!.error).toContain('HTTP 500');
+      expect(results.at(-1)!.error).not.toContain('HTTP 500');
+      expect(await calls(kit.priceCall)).toBe(2);
+    });
+
+    it('sends nothing for no prices', async () => {
+      expect(await newAdapter().updatePrices('1', [])).toEqual([]);
+    });
+  });
+
+  it('publishes a listing, and returns the id of each SKU', async () => {
+    const variations = ['1GB', '2GB'].flatMap((option1) =>
+      ['1 Day', '2 Days'].map((option2) => ({
+        sku: `NEW-${option1}-${option2}`,
+        option1,
+        option2,
+        priceMyr: '17.20',
+      })),
+    );
+    const { externalItemId, skus } = await newAdapter().publishListing({
+      title: 'Japan & Korea eSIM <5G>',
+      description: 'Scan the QR code to install.',
+      tier1Name: 'Data',
+      tier2Name: 'Validity',
+      variations,
+    });
+    expect(externalItemId).toMatch(/^\d+$/);
+    expect(Object.keys(skus).sort()).toEqual(variations.map((each) => each.sku).sort());
+    expect(new Set(Object.values(skus)).size).toBe(4);
+    const { published } = await mocks.marketplaceState(name);
+    expect(published[externalItemId]).toMatchObject({ title: 'Japan & Korea eSIM <5G>' });
+  });
+
+  describe('refunds', () => {
+    it.each([
+      ['requested', 'REQUESTED'],
+      ['refunded', 'REFUNDED'],
+      ['rejected', 'REJECTED'],
+      ['withdrawn', 'WITHDRAWN'],
+    ])('reads a %s one as %s', async (state, status) => {
+      const orderId = await create({ items: [{ sku: sku(), quantity: 3, price: '17.28' }] });
+      const id = await mocks.marketplace(name, 'refund', { orderId, state, amount: '17.28' });
+      const adapter = newAdapter();
+      const refund = await adapter.fetchRefund(id);
+      expect(refund).toMatchObject({ externalRefundId: id, externalOrderId: orderId, status });
+      expect(refund.lines).toHaveLength(1);
+      expect(refund.lines[0]).toMatchObject({ quantity: 1 });
+      expect(toText(refund.lines[0]!.amountMyr)).toBe('17.28');
+      const order = await adapter.fetchOrder(orderId);
+      expect(order.items.map((item) => item.externalLineId)).toContain(
+        refund.lines[0]!.externalLineId,
+      );
+    });
+
+    it('refuses an unknown status', async () => {
+      const id = await mocks.marketplace(name, 'refund', { orderId: await create(), state: 'odd' });
+      await expect(newAdapter().fetchRefund(id)).rejects.toThrow('unknown');
+    });
+
+    it('lists those changed in the window, over all pages', async () => {
+      const orderId = await create();
+      const ids = await Promise.all(
+        Array.from({ length: 101 }, () => mocks.marketplace(name, 'refund', { orderId })),
+      );
+      const now = Date.now();
+      const from = new Date(now - 60_000);
+      const found = await newAdapter().listRefundsSince(from, new Date(now + 60_000));
+      expect(found.sort()).toEqual(ids.sort());
+      expect(await newAdapter().listRefundsSince(new Date(now - 120_000), from)).toEqual([]);
+    });
+  });
+
+  it('confirms fulfilment, and can repeat it', async () => {
+    const id = await create();
+    await newAdapter().confirmFulfilment(id);
+    await newAdapter().confirmFulfilment(id);
+  });
+});
+
+describe('Shopee client', () => {
+  const adapter = () => new ShopeeAdapter(new MarketplaceTokens(db, new Clock()));
+  const items = [{ sku: `SHP-${PRODUCT_CODE}`, quantity: 2, price: '17.28' }];
+
+  it('reads the settlement, which is final once the order is completed', async () => {
+    const id = await mocks.marketplace('shopee', 'create', { items });
+    const before = await adapter().fetchSettlement(id);
+    expect(before).toMatchObject({
+      final: false,
+      entries: [{ externalId: id, externalLineId: null, type: 'ESCROW', occurredAt: expect.any(Date) }],
+    });
+    expect(toText(before.entries[0]!.amountMyr)).toBe('31.10');
+    await mocks.marketplace('shopee', 'change', { id, state: 'completed' });
+    expect((await adapter().fetchSettlement(id)).final).toBe(true);
+  });
+});

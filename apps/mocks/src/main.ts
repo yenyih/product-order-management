@@ -2,20 +2,22 @@ import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { type MarketplaceMock, type MarketplaceOptions, parseObject } from './marketplace.js';
 import { type CatalogueRow, ProviderMock, type ProviderOptions } from './provider.js';
 import { type Scenario, Scenarios } from './scenarios.js';
+import { ShopeeMock, type ShopeeOptions } from './shopee.js';
 
-// The fake provider and mail service, and later the fake marketplaces, on one port. Keep it free
-// of frameworks.
+// The fake provider, mail service and marketplaces on one port. Keep it free of frameworks.
 
 export interface MockOptions extends ProviderOptions {
   /** 0 picks a free one. */
   port: number;
   host: string;
+  shopee: Partial<ShopeeOptions>;
 }
 
 export interface Mocks {
-  /** The provider's API is under `/openapi`, the controls at the top. */
+  /** The APIs are under `/openapi` and `/shopee`, the controls at the top. */
   url: string;
   close: () => Promise<void>;
 }
@@ -27,11 +29,20 @@ async function catalogueRows(file: string | URL): Promise<CatalogueRow[]> {
   return json.data.list;
 }
 
-async function readJson(request: IncomingMessage): Promise<Record<string, unknown> | undefined> {
+async function readText(request: IncomingMessage): Promise<string | undefined> {
   let text = '';
   try {
-    // Throws too when the caller drops the connection, which must not end the process.
     for await (const chunk of request) text += chunk;
+    return text;
+  } catch {
+    // The caller dropped the connection, which must not end the process.
+    return undefined;
+  }
+}
+
+function readJson(text: string | undefined): Record<string, unknown> | undefined {
+  if (text === undefined) return undefined;
+  try {
     const json: unknown = JSON.parse(text || '{}');
     return typeof json === 'object' && json !== null ? { ...json } : undefined;
   } catch {
@@ -44,6 +55,7 @@ export async function startMocks(
 ): Promise<Mocks> {
   const { port = 0, host = '127.0.0.1' } = options;
   const scenarios = new Scenarios();
+  const products = options.products ?? (await catalogueRows(CATALOGUE));
   const provider = new ProviderMock(
     {
       webhookDelayMs: 500,
@@ -52,19 +64,37 @@ export async function startMocks(
       tokenTtlSeconds: 86_400,
       balanceUsd: '100000.00',
       ...options,
-      products: options.products ?? (await catalogueRows(CATALOGUE)),
+      products,
     },
     scenarios,
   );
+
+  const marketplaceDefaults: MarketplaceOptions = {
+    pushRetryDelaysMs: [300_000, 1_800_000, 10_800_000],
+    accessTokenTtlSeconds: 4 * 3600,
+    refreshToken: 'mock-refresh-token',
+  };
+  const marketplaces: Record<string, MarketplaceMock> = {
+    shopee: new ShopeeMock(
+      products,
+      { ...marketplaceDefaults, partnerId: '1', partnerKey: 'mock', shopId: '1', ...options.shopee },
+      scenarios,
+    ),
+  };
 
   /** Every mail taken, oldest first. */
   const mails: unknown[] = [];
 
   const controls: Record<string, (body: Record<string, unknown>) => string | undefined> = {
     'POST /_scenario': (body) => scenarios.add(body as unknown as Scenario),
+    'POST /_scenario/clear': () => {
+      scenarios.clear();
+      return undefined;
+    },
     'POST /_reset': () => {
       scenarios.clear();
       provider.reset();
+      Object.values(marketplaces).forEach((marketplace) => marketplace.reset());
       mails.length = 0;
       return undefined;
     },
@@ -81,7 +111,25 @@ export async function startMocks(
     if (route === 'GET /_orders') return send(200, provider.list());
     if (route === 'GET /_mail') return send(200, mails);
 
-    const body = await readJson(request);
+    // `/_shopee` shows all of its state, and `/_shopee/create` and the like change it.
+    const [, isControl, name = '', rest = ''] = /^\/(_?)(\w+)([^?]*)/.exec(request.url!) ?? [];
+    const marketplace = marketplaces[name];
+    if (marketplace && route === `GET /_${name}`) return send(200, marketplace.state());
+
+    const text = await readText(request);
+    if (marketplace) {
+      if (isControl) {
+        const reply = marketplace.control(rest.slice(1), parseObject(text ?? ''));
+        return reply ? send('error' in reply ? 400 : 200, reply) : send(404, { error: 'not found' });
+      }
+      const { searchParams } = new URL(request.url!, 'http://mock');
+      const call = { method: request.method!, path: rest, query: searchParams, text: text ?? '' };
+      const reply = marketplace.call(call);
+      if (reply === 'hang') return;
+      return reply ? send(reply.status, reply.body) : send(404, { error: 'not found' });
+    }
+
+    const body = readJson(text);
     const control = controls[route];
     if (control) {
       const problem = body ? control(body) : 'the body is not a JSON object';
@@ -109,6 +157,7 @@ export async function startMocks(
     url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     close: async () => {
       provider.reset();
+      Object.values(marketplaces).forEach((marketplace) => marketplace.reset());
       const closed = once(server, 'close');
       server.close();
       server.closeAllConnections();
@@ -127,6 +176,13 @@ if (import.meta.main) {
     accountId: env('PROVIDER_ACCOUNT_ID'),
     secret: env('PROVIDER_SECRET'),
     webhookUrl: process.env.PROVIDER_WEBHOOK_URL,
+    shopee: {
+      partnerId: env('SHOPEE_PARTNER_ID'),
+      partnerKey: env('SHOPEE_PARTNER_KEY'),
+      shopId: env('SHOPEE_SHOP_ID'),
+      refreshToken: env('SHOPEE_REFRESH_TOKEN'),
+      pushUrl: process.env.SHOPEE_PUSH_URL,
+    },
     webhookDelayMs: Number(process.env.MOCK_WEBHOOK_DELAY_MS ?? '500'),
     // Not PORT: under `pnpm dev` the root .env sets that for the API.
     port: Number(process.env.MOCKS_PORT ?? '4000'),

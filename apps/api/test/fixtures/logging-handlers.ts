@@ -33,7 +33,7 @@ class LoggingHandlersModule implements OnModuleInit {
       await both;
       service.use(entityId);
     });
-    this.handlers.registerHandler('order.fetch', async () => {
+    this.handlers.registerHandler('listing.publish_requested', async () => {
       throw new Error('LPA:1$smdp.example.com$hide-me');
     });
     // An error nothing catches, as from a stray callback.

@@ -89,6 +89,27 @@ export function webhookSecret(): string {
   return required('PROVIDER_WEBHOOK_SECRET');
 }
 
+/** What every call to a marketplace needs. Its tokens are stored under `tokenKey`. */
+export function marketplaceConfig() {
+  return {
+    tokenKey: tokenEncryptionKey(),
+    timeoutMs: positive('MARKETPLACE_TIMEOUT_MS', '10000'),
+  };
+}
+
+export function shopeeConfig() {
+  return {
+    baseUrl: required('SHOPEE_BASE_URL').replace(/\/+$/, ''),
+    partnerId: required('SHOPEE_PARTNER_ID'),
+    partnerKey: required('SHOPEE_PARTNER_KEY'),
+    shopId: required('SHOPEE_SHOP_ID'),
+    /** From the seller's authorisation. Used once, when no tokens are stored yet. */
+    refreshToken: required('SHOPEE_REFRESH_TOKEN'),
+    /** Exactly as registered with Shopee, because pushes are signed with it. */
+    pushUrl: required('SHOPEE_PUSH_URL'),
+  };
+}
+
 /** What the provider client needs. Only processes that use it have to set these. */
 export function providerConfig() {
   return {

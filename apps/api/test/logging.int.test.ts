@@ -187,11 +187,11 @@ describe('the worker log', () => {
 
   it('puts the job on every line logged while it runs, and ends with "Stopped"', async () => {
     await add('inbound.received', ['entity-a', 'entity-b']);
-    await add('order.fetch', ['entity-c']);
+    await add('listing.publish_requested', ['entity-c']);
     const events = await testApp.db.outboxEvent.findMany();
     const worker = await start('worker', {}, './test/fixtures/logging-handlers.ts');
 
-    const failure = 'order.fetch entity-c failed, will try again: [redacted]';
+    const failure = 'listing.publish_requested entity-c failed, will try again: [redacted]';
     await worker.waitFor('service used for entity-a');
     await worker.waitFor('service used for entity-b');
     await worker.waitFor(failure);
@@ -199,7 +199,7 @@ describe('the worker log', () => {
     for (const { id, type, entityId } of events) {
       const job = { jobId: id, eventType: type, entityId };
       const messages =
-        type === 'order.fetch'
+        type === 'listing.publish_requested'
           ? [failure]
           : [`handling ${entityId}`, `service used for ${entityId}`];
       for (const msg of messages) {

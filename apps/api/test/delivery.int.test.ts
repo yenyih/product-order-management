@@ -5,6 +5,7 @@ import { Redis } from 'ioredis';
 import { UnrecoverableError } from 'bullmq';
 import request from 'supertest';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { FulfilledHandler } from '../src/channels/fulfilled.handler.js';
 import { Clock } from '../src/clock.js';
 import { PrismaService } from '../src/db/prisma.service.js';
 import { DeliveryService } from '../src/fulfilment/delivery.service.js';
@@ -52,7 +53,7 @@ beforeEach(async () => {
   await mocks.reset();
   await db.$executeRaw`TRUNCATE "Order", "OutboxEvent" CASCADE`;
   await valkey.flushdb();
-  worker = await startTestWorker();
+  worker = await startTestWorker({ without: [FulfilledHandler] });
   delivery = worker.app.get(DeliveryService);
   now = Date.now();
   vi.spyOn(worker.app.get(Clock), 'now').mockImplementation(async () => new Date(now));
@@ -272,7 +273,7 @@ describe('deliver', () => {
     const order = await sold();
     const url = process.env.MAIL_URL!;
     vi.stubEnv('MAIL_URL', 'http://127.0.0.1:1/mail');
-    const other = await startTestWorker();
+    const other = await startTestWorker({ without: [FulfilledHandler] });
     try {
       await expect(other.app.get(DeliveryService).deliver(order.unitId)).rejects.toThrow(
         /^MAIL_UNREACHABLE$/,

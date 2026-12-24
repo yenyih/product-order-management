@@ -1,0 +1,344 @@
+import { randomBytes, randomInt } from 'node:crypto';
+import {
+  type ApiReply,
+  type ApiRequest,
+  type Item,
+  type MarketOrder,
+  type MarketRefund,
+  MarketplaceMock,
+  type MarketplaceOptions,
+  hmac,
+  isSame,
+  parseObject,
+} from './marketplace.js';
+import type { Scenarios } from './scenarios.js';
+
+export interface ShopeeOptions extends MarketplaceOptions {
+  partnerId: string;
+  partnerKey: string;
+  shopId: string;
+}
+
+const ORDER_STATUS: Record<string, string> = {
+  unpaid: 'UNPAID',
+  paid: 'READY_TO_SHIP',
+  cancelling: 'IN_CANCEL',
+  cancelled: 'CANCELLED',
+  completed: 'COMPLETED',
+};
+const RETURN_STATUS: Record<string, string> = {
+  requested: 'REQUESTED',
+  refunded: 'ACCEPTED',
+  rejected: 'CLOSED',
+  withdrawn: 'CANCELLED',
+};
+const MAX_WINDOW_S = 15 * 24 * 3600;
+const SIGN_TTL_S = 5 * 60;
+
+type Params = Record<string, unknown>;
+const ok = (response: unknown): ApiReply => ({
+  status: 200,
+  body: { error: '', message: '', request_id: 'mock', response },
+});
+const failed = (error: string, message = 'mock error', status = 200): ApiReply => ({
+  status,
+  body: { error, message, request_id: 'mock' },
+});
+
+/** The Shopee Open Platform's API v2 (https://open.shopee.com/documents), kept in memory. */
+export class ShopeeMock extends MarketplaceMock {
+  constructor(
+    products: unknown[],
+    protected override readonly options: ShopeeOptions,
+    scenarios: Scenarios,
+  ) {
+    super('SHOPEE', products, options, scenarios);
+  }
+
+  /** The target in `Scenarios` and what answers, by path. */
+  private readonly endpoints: Record<string, [string, (params: Params) => ApiReply]> = {
+    'GET /api/v2/order/get_order_list': ['orders', (params) => this.listOrders(params)],
+    'GET /api/v2/order/get_order_detail': ['orders', (params) => this.orderDetail(params)],
+    'GET /api/v2/returns/get_return_list': ['refunds', (params) => this.listReturns(params)],
+    'GET /api/v2/returns/get_return_detail': ['refunds', (params) => this.returnDetail(params)],
+    'POST /api/v2/product/add_item': ['products', (params) => this.addItem(params)],
+    'POST /api/v2/product/init_tier_variation': ['products', (params) => this.addModels(params)],
+    'POST /api/v2/product/update_price': ['products', (params) => this.updatePrice(params)],
+    'GET /api/v2/payment/get_escrow_detail': ['finance', (params) => this.escrow(params)],
+  };
+
+  protected respond({ method, path, query, text }: ApiRequest): ApiReply {
+    const { partnerId, partnerKey, shopId } = this.options;
+    const isRefresh = path === '/api/v2/auth/access_token/get';
+    const endpoint = this.endpoints[`${method} ${path}`];
+    if (!isRefresh && !endpoint) return undefined;
+
+    const timestamp = query.get('timestamp') ?? '';
+    const token = query.get('access_token');
+    const base = isRefresh
+      ? `${partnerId}${path}${timestamp}`
+      : `${partnerId}${path}${timestamp}${token}${shopId}`;
+    if (query.get('partner_id') !== partnerId) return failed('error_auth', 'partner_id is invalid');
+    if (Math.abs(Date.now() / 1000 - Number(timestamp)) > SIGN_TTL_S) {
+      return failed('error_param', 'Timestamp is expired.');
+    }
+    if (!isSame(query.get('sign') ?? '', hmac(partnerKey, base))) {
+      return failed('error_sign', 'Wrong sign.', 403);
+    }
+
+    const target = isRefresh ? 'token' : endpoint![0];
+    const behaviour = this.scenarios.take(`shopee.${target}`);
+    if (behaviour === 'fail') return { status: 500, body: { error: 'error_server' } };
+    if (behaviour === 'rate_limited') return failed('error_rate_limit', 'Too many requests.', 429);
+    if (behaviour === 'token_expired') this.expire(token);
+
+    let reply: ApiReply;
+    if (isRefresh) {
+      reply = this.refreshToken(parseObject(text));
+    } else {
+      if (!this.isAccessToken(token)) {
+        return failed('invalid_acceess_token', 'Invalid access_token, please have a check.', 403);
+      }
+      if (query.get('shop_id') !== shopId) return failed('error_shop', 'shopid is invalid');
+      reply = endpoint![1]({ ...Object.fromEntries(query), ...parseObject(text) });
+    }
+    return behaviour === 'timeout_after_accept' ? 'hang' : reply;
+  }
+
+  protected newOrderId(): string {
+    const day = new Date().toISOString().slice(2, 10).replaceAll('-', '');
+    return day + randomBytes(4).toString('hex').toUpperCase();
+  }
+
+  protected newRefundId(): string {
+    return `R${this.newOrderId()}`;
+  }
+
+  protected orderPush(order: MarketOrder): object {
+    return this.push(3, {
+      items: [],
+      ordersn: order.id,
+      status: ORDER_STATUS[order.state] ?? order.state,
+      completed_scenario: '',
+      update_time: order.updatedAt,
+    });
+  }
+
+  protected refundPush(refund: MarketRefund): object {
+    const update = {
+      update_field: 'return_status',
+      old_value: '',
+      new_value: RETURN_STATUS[refund.state] ?? refund.state,
+      update_time: refund.updatedAt,
+    };
+    return this.push(29, {
+      order_sn: refund.orderId,
+      return_sn: refund.id,
+      updated_values: [update],
+    });
+  }
+
+  private push(code: number, data: object): object {
+    const timestamp = Math.floor(Date.now() / 1000);
+    return { data, shop_id: Number(this.options.shopId), code, timestamp };
+  }
+
+  protected signPush(body: string): string {
+    return hmac(this.options.partnerKey, `${this.options.pushUrl}|${body}`);
+  }
+
+  protected isTaken(status: number, body: string): boolean {
+    return status >= 200 && status < 300 && body === '';
+  }
+
+  private refreshToken({ refresh_token, partner_id, shop_id }: Params): ApiReply {
+    const { partnerId, shopId } = this.options;
+    if (String(partner_id) !== partnerId || String(shop_id) !== shopId) {
+      return failed('error_auth', 'Invalid partner_id or shopid.');
+    }
+    const tokens = this.refresh(refresh_token);
+    if (!tokens) return failed('error_auth', 'Invalid refresh_token.');
+    return {
+      status: 200,
+      body: {
+        error: '',
+        message: '',
+        partner_id: Number(partnerId),
+        shop_id: Number(shopId),
+        access_token: tokens.accessToken,
+        refresh_token: tokens.refreshToken,
+        expire_in: tokens.seconds,
+      },
+    };
+  }
+
+  private listOrders(params: Params): ApiReply {
+    const [from, to] = [Number(params.time_from), Number(params.time_to)];
+    const size = Number(params.page_size);
+    const start = Number(params.cursor || 0);
+    if (!(from < to) || to - from > MAX_WINDOW_S) {
+      return failed(
+        'order.order_list_invalid_time',
+        'Start time must be earlier than end time and diff in 15days.',
+      );
+    }
+    if (params.time_range_field !== 'update_time' || !(size >= 1 && size <= 100)) {
+      return failed('error_param', 'Wrong parameters');
+    }
+    const found = [...this.orders.values()].filter(
+      ({ updatedAt }) => updatedAt >= from && updatedAt <= to,
+    );
+    const more = found.length > start + size;
+    return ok({
+      more,
+      next_cursor: more ? String(start + size) : '',
+      order_list: found.slice(start, start + size).map(({ id }) => ({ order_sn: id })),
+    });
+  }
+
+  private orderDetail({ order_sn_list, response_optional_fields = '' }: Params): ApiReply {
+    const ids = String(order_sn_list).split(',');
+    const wanted = String(response_optional_fields).split(',');
+    const found = ids.flatMap((id) => this.orders.get(id) ?? []);
+    return ok({
+      order_list: found.map((order) => {
+        const optional: Record<string, unknown> = {
+          buyer_username: order.buyerName,
+          pay_time: order.paidAt ?? null,
+          item_list: order.items.map(shopeeItem),
+          ...order.extra,
+        };
+        return {
+          order_sn: order.id,
+          region: 'MY',
+          currency: order.currency,
+          order_status: ORDER_STATUS[order.state] ?? order.state,
+          create_time: order.createdAt,
+          update_time: order.updatedAt,
+          ...Object.fromEntries(Object.entries(optional).filter(([name]) => wanted.includes(name))),
+        };
+      }),
+    });
+  }
+
+  private listReturns(params: Params): ApiReply {
+    const [from, to] = [Number(params.update_time_from), Number(params.update_time_to)];
+    const size = Number(params.page_size);
+    const start = Number(params.page_no) * size;
+    if (!(from < to) || to - from > MAX_WINDOW_S || !(size >= 1 && size <= 100) || !(start >= 0)) {
+      return failed('error_param', 'Wrong parameters');
+    }
+    const found = [...this.refunds.values()].filter(
+      ({ updatedAt }) => updatedAt >= from && updatedAt <= to,
+    );
+    return ok({
+      more: found.length > start + size,
+      return: found.slice(start, start + size).map((refund) => this.shopeeReturn(refund)),
+    });
+  }
+
+  private returnDetail({ return_sn }: Params): ApiReply {
+    const refund = this.refunds.get(String(return_sn));
+    return refund
+      ? ok(this.shopeeReturn(refund))
+      : failed('error_data', "The return you queried doesn't exist.");
+  }
+
+  private shopeeReturn(refund: MarketRefund) {
+    const order = this.orders.get(refund.orderId)!;
+    const item = order.items.find(({ sku }) => sku === refund.sku)!;
+    return {
+      return_sn: refund.id,
+      order_sn: refund.orderId,
+      status: RETURN_STATUS[refund.state] ?? refund.state,
+      refund_amount: Number(refund.amount),
+      currency: order.currency,
+      create_time: refund.updatedAt,
+      update_time: refund.updatedAt,
+      user: { username: order.buyerName, email: '***********r1@shopee.com' },
+      item: [
+        {
+          item_id: item.itemId,
+          model_id: item.skuId,
+          name: item.title,
+          item_sku: '',
+          variation_sku: item.sku,
+          amount: refund.quantity,
+          item_price: Number(item.price),
+          add_on_deal_id: 0,
+        },
+      ],
+    };
+  }
+
+  private addItem({ item_name, original_price }: Params): ApiReply {
+    if (!item_name || typeof original_price !== 'number') {
+      return failed('error_param', 'Wrong parameters');
+    }
+    const itemId = randomInt(1e9, 1e10);
+    this.published.set(String(itemId), { title: item_name, models: [] });
+    return ok({ item_id: itemId });
+  }
+
+  private addModels({ item_id, tier_variation, model }: Params): ApiReply {
+    const published = this.published.get(String(item_id));
+    if (!published || !Array.isArray(model) || model.length > 50) {
+      return failed('error_param', 'Wrong parameters');
+    }
+    const models = (model as Params[]).map((each) => ({
+      tier_index: each.tier_index,
+      model_id: randomInt(1e9, 1e10),
+      model_sku: each.model_sku,
+      price_info: [{ original_price: each.original_price }],
+    }));
+    this.published.set(String(item_id), { ...published, tiers: tier_variation, models });
+    return ok({ item_id, tier_variation, model: models });
+  }
+
+  private updatePrice({ item_id, price_list }: Params): ApiReply {
+    const list = Array.isArray(price_list) ? (price_list as Params[]) : [];
+    if (list.length < 1 || list.length > 50) return failed('error_param', 'Wrong parameters');
+    const known = new Set(
+      [...this.listed().values()].flatMap(({ itemId, skuId }) => (itemId === item_id ? [skuId] : [])),
+    );
+    if (known.size === 0) return failed('error_item_not_found', 'Item_id is not found.');
+    const isGood = ({ model_id, original_price }: Params) =>
+      known.has(String(model_id)) && typeof original_price === 'number' && original_price > 0;
+    const good = list.filter(isGood);
+    good.forEach((each) => this.prices.set(String(each.model_id), String(each.original_price)));
+    return ok({
+      success_list: good.map(({ model_id, original_price }) => ({ model_id, original_price })),
+      failure_list: list
+        .filter((each) => !isGood(each))
+        .map(({ model_id }) => ({ model_id, failed_reason: 'Wrong model_id.' })),
+    });
+  }
+
+  private escrow({ order_sn }: Params): ApiReply {
+    const order = this.orders.get(String(order_sn));
+    if (!order) return failed('error_not_found', 'Wrong parameters');
+    const gross = order.items.reduce((sum, { price, quantity }) => sum + Number(price) * quantity, 0);
+    return ok({
+      order_sn: order.id,
+      order_income: { escrow_amount: Math.round(gross * 90) / 100 },
+    });
+  }
+}
+
+/** An item outside a promotion: its `order_item_id` is the item's id, so two variations share it. */
+const shopeeItem = (item: Item) => ({
+  item_id: item.itemId,
+  item_name: item.title,
+  item_sku: '',
+  model_id: item.skuId,
+  model_name: item.variation,
+  model_sku: item.sku,
+  model_quantity_purchased: item.quantity,
+  model_original_price: Number(item.price),
+  model_discounted_price: Number(item.price),
+  promotion_type: '',
+  add_on_deal_id: 0,
+  order_item_id: item.itemId,
+  line_item_id: item.itemId,
+  ...item.extra,
+});

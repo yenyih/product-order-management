@@ -1,9 +1,9 @@
-import { createHash } from 'node:crypto';
 import { verifyProvider } from '@esim/domain/signature';
 import { Body, Controller, HttpCode, HttpStatus, Module, Post } from '@nestjs/common';
 import { webhookSecret } from '../config.js';
 import { ApiError } from '../http/api-error.js';
 import { OutboxModule } from '../outbox/outbox.module.js';
+import { digestOf } from './digest.js';
 import { InboundService } from './inbound.service.js';
 
 interface ProviderEvent {
@@ -34,19 +34,10 @@ export class ProviderWebhookController {
     }
     // Without the timestamp and signature, which differ between repeats of one event.
     const event = { code: body.code ?? null, data: body.data ?? null };
-    const dedupeKey = createHash('sha256').update(canonicalJson(event)).digest('hex');
-    await this.inbound.record('PROVIDER', dedupeKey, event);
+    await this.inbound.record('PROVIDER', digestOf(event), event);
     return { code: '0000', msg: 'success' };
   }
 }
-
-/** The same text for the same JSON value, whatever the order of its keys. */
-const canonicalJson = (value: unknown): string =>
-  JSON.stringify(value, (_, item: unknown) =>
-    typeof item === 'object' && item !== null && !Array.isArray(item)
-      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : 1)))
-      : item,
-  );
 
 /** For the API only: it needs the webhook secret. */
 @Module({

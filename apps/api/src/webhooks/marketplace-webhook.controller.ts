@@ -1,0 +1,57 @@
+import { createHash } from 'node:crypto';
+import { Body, Controller, Headers, HttpCode, HttpStatus, Module, Post } from '@nestjs/common';
+import type { Marketplace } from '../channels/channel-adapter.js';
+import { ChannelAdapters, ChannelsModule } from '../channels/channels.module.js';
+import { ApiError } from '../http/api-error.js';
+import { OutboxModule } from '../outbox/outbox.module.js';
+import { InboundService } from './inbound.service.js';
+
+/**
+ * Takes the marketplaces' pushes. It only stores them: Shopee waits 3 seconds for the reply, and
+ * wants it empty (https://open.shopee.com/developer-guide/18, https://open.shopee.com/push-mechanism/1).
+ */
+@Controller('webhooks')
+export class MarketplaceWebhookController {
+  constructor(
+    private readonly inbound: InboundService,
+    private readonly adapters: ChannelAdapters,
+  ) {}
+
+  @Post('shopee')
+  @HttpCode(HttpStatus.OK)
+  shopee(@Body() body: unknown, @Headers() headers: Record<string, string>): Promise<void> {
+    return this.receive('SHOPEE', body, headers);
+  }
+
+  /** `body` is a Buffer (see limitBodies), or nothing usable if none was sent. */
+  private async receive(
+    marketplace: Marketplace,
+    body: unknown,
+    headers: Record<string, string>,
+  ): Promise<void> {
+    const adapter = this.adapters.of(marketplace);
+    if (!Buffer.isBuffer(body) || !adapter.verifyPush(body, headers)) {
+      throw new ApiError(HttpStatus.UNAUTHORIZED, {
+        code: 'UNAUTHORIZED',
+        message: 'Missing or wrong signature',
+      });
+    }
+    let payload: unknown = null;
+    let dedupeKey: string;
+    try {
+      payload = JSON.parse(body.toString('utf8'));
+      ({ dedupeKey } = adapter.parsePush(payload));
+    } catch {
+      // Accepted all the same, or it would be sent again. The worker marks it as malformed.
+      dedupeKey = createHash('sha256').update(body).digest('hex');
+    }
+    await this.inbound.record(marketplace, dedupeKey, payload);
+  }
+}
+
+@Module({
+  imports: [OutboxModule, ChannelsModule],
+  controllers: [MarketplaceWebhookController],
+  providers: [InboundService],
+})
+export class MarketplaceWebhookModule {}

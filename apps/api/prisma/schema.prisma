@@ -618,17 +618,24 @@ model IntegrationToken {
   accessTokenEncrypted  String
   refreshTokenEncrypted String?
   expiresAt             DateTime          @db.Timestamptz(3)
+  /// One worker renews at a time: a marketplace's refresh token works only once.
+  renewingUntil         DateTime?         @db.Timestamptz(3)
+  /// Set when the marketplace refuses the refresh token. Only a new authorisation helps then.
+  renewalError          String?
   createdAt             DateTime          @default(now()) @db.Timestamptz(3)
   updatedAt             DateTime          @default(now()) @updatedAt @db.Timestamptz(3)
 }
 
 model SyncCursor {
-  id           String   @id @default(dbgenerated("uuid_v7()")) @db.Uuid
+  id           String    @id @default(dbgenerated("uuid_v7()")) @db.Uuid
   /// Text, so one marketplace can have a cursor each for orders and refunds.
-  source       String   @unique
-  lastPolledAt DateTime @db.Timestamptz(3)
-  createdAt    DateTime @default(now()) @db.Timestamptz(3)
-  updatedAt    DateTime @default(now()) @updatedAt @db.Timestamptz(3)
+  source       String    @unique
+  /// Everything that changed up to then was found and queued.
+  lastPolledAt DateTime  @db.Timestamptz(3)
+  /// One worker polls a source at a time, and only it may move the cursor.
+  leasedUntil  DateTime? @db.Timestamptz(3)
+  createdAt    DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime  @default(now()) @updatedAt @db.Timestamptz(3)
 }
 
 enum Role {

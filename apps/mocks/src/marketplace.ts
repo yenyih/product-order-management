@@ -1,0 +1,363 @@
+import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { type Marketplace, type MockSku, seededSkus } from './listings.js';
+import type { Scenarios } from './scenarios.js';
+
+export interface MarketplaceOptions {
+  /** Where pushes go. Without it, none are sent. */
+  pushUrl?: string;
+  /** Before each further try of a push that wasn't taken. */
+  pushRetryDelaysMs: number[];
+  accessTokenTtlSeconds: number;
+  /** The refresh token of the seller's first authorisation. */
+  refreshToken: string;
+}
+
+export interface Line {
+  /** One per unit. Only Lazada shows them. */
+  id: string;
+  state: string;
+}
+
+export interface Item extends MockSku {
+  quantity: number;
+  lines: Line[];
+  /** Anything else the marketplace should say about the item. */
+  extra: Record<string, unknown>;
+}
+
+export interface MarketOrder {
+  id: string;
+  /** `unpaid`, `paid`, `cancelling`, `cancelled`, `completed`, or the marketplace's own word. */
+  state: string;
+  currency: string;
+  buyerName: string;
+  buyerEmail: string;
+  createdAt: number;
+  updatedAt: number;
+  paidAt?: number;
+  items: Item[];
+  /** Anything else the marketplace should say about the order. */
+  extra: Record<string, unknown>;
+}
+
+export interface MarketRefund {
+  id: string;
+  orderId: string;
+  /** `requested`, `refunded`, `rejected`, `withdrawn`, or the marketplace's own word. */
+  state: string;
+  sku: string;
+  quantity: number;
+  amount: string;
+  updatedAt: number;
+}
+
+export interface ApiRequest {
+  method: string;
+  /** Without the marketplace's own prefix or the query. */
+  path: string;
+  query: URLSearchParams;
+  text: string;
+}
+export type ApiReply = { status: number; body: unknown } | 'hang' | undefined;
+
+/** The control calls answer with this. */
+export type ControlReply = { error: string } | Record<string, unknown>;
+
+const PUSH_TIMEOUT_MS = 10_000;
+/** Shows that a mock issued a token. Not a secret: the mock guards nothing. */
+const TOKEN_KEY = 'mock-token-key';
+
+const now = () => Math.floor(Date.now() / 1000);
+const isText = (value: unknown): value is string => typeof value === 'string' && value !== '';
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+export function parseObject(text: string): Record<string, unknown> {
+  try {
+    const json: unknown = JSON.parse(text || '{}');
+    return isObject(json) ? json : {};
+  } catch {
+    return {};
+  }
+}
+
+export const hmac = (key: string, base: string) =>
+  createHmac('sha256', key).update(base, 'utf8').digest('hex');
+
+export function isSame(a: string, b: string): boolean {
+  return a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+}
+
+/** What the mocks of both marketplaces share: orders, refunds, tokens, pushes and controls. */
+export abstract class MarketplaceMock {
+  protected orders = new Map<string, MarketOrder>();
+  protected refunds = new Map<string, MarketRefund>();
+  /** By item id, then SKU id. */
+  protected prices = new Map<string, string>();
+  protected published = new Map<string, unknown>();
+  protected confirmed: string[] = [];
+  /** The paths called, oldest first. */
+  private calls: string[] = [];
+  private usedRefreshTokens = new Set<string>();
+  private refusedAccessTokens = new Set<string>();
+  private skus?: Map<string, MockSku>;
+  private readonly timers = new Set<NodeJS.Timeout>();
+  private running = new AbortController();
+  private pushes: { status: number | null; body: string }[] = [];
+
+  constructor(
+    private readonly marketplace: Marketplace,
+    private readonly products: unknown[],
+    protected readonly options: MarketplaceOptions,
+    protected readonly scenarios: Scenarios,
+  ) {}
+
+  protected abstract newOrderId(): string;
+  protected abstract newRefundId(): string;
+  protected abstract respond(request: ApiRequest): ApiReply;
+  /** What a push says, and the signature over exactly that text. */
+  protected abstract orderPush(order: MarketOrder): object;
+  protected abstract refundPush(refund: MarketRefund, order: MarketOrder): object;
+  protected abstract signPush(body: string): string;
+  /** Whether the marketplace takes this answer to a push as success. */
+  protected abstract isTaken(status: number, body: string): boolean;
+
+  call(request: ApiRequest): ApiReply {
+    this.calls.push(request.path);
+    return this.respond(request);
+  }
+
+  /** `create`, `change`, `refund` or `push`, as posted to the mock's control address. */
+  control(action: string, body: Record<string, unknown>): ControlReply | undefined {
+    switch (action) {
+      case 'create':
+        return this.create(body);
+      case 'change':
+        return this.change(body);
+      case 'refund':
+        return this.refund(body);
+      case 'push':
+        return this.pushAgain(body);
+    }
+  }
+
+  state() {
+    return {
+      orders: [...this.orders.values()],
+      refunds: [...this.refunds.values()],
+      calls: this.calls,
+      pushes: this.pushes,
+      prices: Object.fromEntries(this.prices),
+      published: Object.fromEntries(this.published),
+      confirmed: this.confirmed,
+      listings: [...this.listed().values()],
+    };
+  }
+
+  reset(): void {
+    this.running.abort();
+    this.running = new AbortController();
+    this.timers.forEach(clearTimeout);
+    this.timers.clear();
+    this.orders.clear();
+    this.refunds.clear();
+    this.prices.clear();
+    this.published.clear();
+    this.confirmed = [];
+    this.calls = [];
+    this.pushes = [];
+    this.usedRefreshTokens.clear();
+    this.refusedAccessTokens.clear();
+  }
+
+  protected listed(): Map<string, MockSku> {
+    return (this.skus ??= seededSkus(this.marketplace, this.products));
+  }
+
+  // ---------------------------------------------------------------- Tokens
+
+  /**
+   * Tokens prove themselves, so that restarting the mock doesn't lock out a client whose database
+   * kept them. A refresh token works once.
+   */
+  protected refresh(refreshToken: unknown) {
+    if (
+      !isText(refreshToken) ||
+      this.usedRefreshTokens.has(refreshToken) ||
+      !(refreshToken === this.options.refreshToken || this.isGenuine(refreshToken, 'refresh'))
+    ) {
+      return undefined;
+    }
+    this.usedRefreshTokens.add(refreshToken);
+    const seconds = this.options.accessTokenTtlSeconds;
+    return {
+      accessToken: this.issue('access', Date.now() + seconds * 1000),
+      refreshToken: this.issue('refresh', Date.now() + 30 * 24 * 3600 * 1000),
+      seconds,
+    };
+  }
+
+  protected isAccessToken(token: string | null): boolean {
+    return token !== null && !this.refusedAccessTokens.has(token) && this.isGenuine(token, 'access');
+  }
+
+  protected expire(token: string | null): void {
+    if (token) this.refusedAccessTokens.add(token);
+  }
+
+  private issue(kind: string, expiresAt: number): string {
+    const text = `${this.marketplace}.${kind}.${expiresAt}.${randomBytes(6).toString('hex')}`;
+    return `${text}.${hmac(TOKEN_KEY, text).slice(0, 16)}`;
+  }
+
+  private isGenuine(token: string, kind: string): boolean {
+    const [marketplace, tokenKind, expiresAt, random, mark = ''] = token.split('.');
+    const text = `${marketplace}.${tokenKind}.${expiresAt}.${random}`;
+    return (
+      marketplace === this.marketplace &&
+      tokenKind === kind &&
+      Number(expiresAt) > Date.now() &&
+      isSame(mark, hmac(TOKEN_KEY, text).slice(0, 16))
+    );
+  }
+
+  // ---------------------------------------------------------------- Controls
+
+  private create({
+    items,
+    state = 'paid',
+    currency = 'MYR',
+    buyerName = 'Aina Rahman',
+    buyerEmail = '',
+    extra = {},
+  }: Record<string, unknown>): ControlReply {
+    if (!Array.isArray(items) || items.length === 0) return { error: 'items must be a list' };
+    const made = items.map((item) => this.newItem(isObject(item) ? item : {}, String(state)));
+    if (made.includes(undefined)) return { error: 'an item needs a listed sku, or a price' };
+    const at = now();
+    const order: MarketOrder = {
+      id: this.newOrderId(),
+      state: String(state),
+      currency: String(currency),
+      buyerName: String(buyerName),
+      buyerEmail: String(buyerEmail),
+      createdAt: at,
+      updatedAt: at,
+      paidAt: state === 'unpaid' ? undefined : at,
+      items: made as Item[],
+      extra: isObject(extra) ? extra : {},
+    };
+    this.orders.set(order.id, order);
+    this.pushOrder(order);
+    return { id: order.id };
+  }
+
+  private newItem(
+    { sku, price, quantity = 1, extra = {} }: Record<string, unknown>,
+    state: string,
+  ): Item | undefined {
+    if (!isText(sku)) return undefined;
+    const listed = this.listed().get(sku);
+    if (!listed && !isText(price)) return undefined;
+    return {
+      ...(listed ?? { itemId: '900001', skuId: String(randomInt(1e9)), sku, title: sku, variation: '' }),
+      price: isText(price) ? price : listed!.price,
+      quantity: Number(quantity),
+      lines: Array.from({ length: Number(quantity) }, () => ({ id: this.newOrderId(), state })),
+      extra: isObject(extra) ? extra : {},
+    } as Item;
+  }
+
+  /** Changes a whole order, or with `lineId` one of its lines. */
+  private change(body: Record<string, unknown>): ControlReply {
+    const { id, lineId, state, buyerEmail, buyerName, updatedAt, extra } = body;
+    const order = this.orders.get(String(id));
+    if (!order) return { error: 'unknown order' };
+    if (isText(state)) {
+      const lines = order.items.flatMap((item) => item.lines);
+      if (lineId !== undefined) {
+        const line = lines.find((each) => each.id === lineId);
+        if (!line) return { error: 'unknown line' };
+        line.state = state;
+      } else {
+        lines.filter((line) => line.state !== 'cancelled').forEach((line) => (line.state = state));
+        order.state = state;
+      }
+      if (state === 'paid') order.paidAt ??= now();
+    }
+    if (isText(buyerEmail)) order.buyerEmail = buyerEmail;
+    if (isText(buyerName)) order.buyerName = buyerName;
+    if (isObject(extra)) order.extra = extra;
+    order.updatedAt = typeof updatedAt === 'number' ? updatedAt : now();
+    this.pushOrder(order);
+    return {};
+  }
+
+  private refund(body: Record<string, unknown>): ControlReply {
+    const { id, orderId, state = 'requested', sku, quantity = 1, amount } = body;
+    const known = this.refunds.get(String(id));
+    const order = this.orders.get(known?.orderId ?? String(orderId));
+    const item = order?.items.find((each) => each.sku === (known?.sku ?? sku ?? each.sku));
+    if (!order || !item) return { error: 'unknown refund, order or sku' };
+    const refund: MarketRefund = {
+      ...(known ?? {
+        id: this.newRefundId(),
+        orderId: order.id,
+        sku: item.sku,
+        quantity: Number(quantity),
+        amount: isText(amount) ? amount : item.price,
+      }),
+      state: String(state),
+      updatedAt: now(),
+    };
+    this.refunds.set(refund.id, refund);
+    this.send(this.refundPush(refund, order));
+    return { id: refund.id };
+  }
+
+  /** Sends the push of an order once more, whatever the scenarios say. */
+  private pushAgain({ id }: Record<string, unknown>): ControlReply {
+    const order = this.orders.get(String(id));
+    if (!order) return { error: 'unknown order' };
+    void this.deliver(JSON.stringify(this.orderPush(order)), [], this.running.signal);
+    return {};
+  }
+
+  // ---------------------------------------------------------------- Pushes
+
+  private pushOrder(order: MarketOrder): void {
+    this.send(this.orderPush(order));
+  }
+
+  private send(push: object): void {
+    const behaviour = this.scenarios.take(`${this.marketplace.toLowerCase()}.push`);
+    if (behaviour === 'no_webhook') return;
+    const body = JSON.stringify(push);
+    const { signal } = this.running;
+    void this.deliver(body, [...this.options.pushRetryDelaysMs], signal);
+    if (behaviour === 'duplicate_webhook') void this.deliver(body, [], signal);
+  }
+
+  private async deliver(body: string, retryDelays: number[], signal: AbortSignal): Promise<void> {
+    const { pushUrl } = this.options;
+    if (!pushUrl || signal.aborted) return;
+    const reply = await fetch(pushUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: this.signPush(body) },
+      body,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(PUSH_TIMEOUT_MS)]),
+    })
+      .then(async (response) => ({ status: response.status, body: await response.text() }))
+      .catch(() => ({ status: null, body: '' }));
+    if (signal.aborted) return;
+    this.pushes.push(reply);
+    if (reply.status !== null && this.isTaken(reply.status, reply.body)) return;
+    const delay = retryDelays.shift();
+    if (delay === undefined) return;
+    const timer = setTimeout(() => {
+      this.timers.delete(timer);
+      void this.deliver(body, retryDelays, signal);
+    }, delay);
+    this.timers.add(timer);
+  }
+}

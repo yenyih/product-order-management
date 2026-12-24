@@ -13,6 +13,7 @@ import { Sweeper } from '../src/outbox/sweeper.js';
 import { ProviderClient } from '../src/provider/provider.client.js';
 import { startTestApp, type TestApp } from './helpers/containers.js';
 import { createListing, createOrder, createProduct, createPurchase } from './helpers/factories.js';
+import { countQueries } from './helpers/count-queries.js';
 import { startTestProvider, type TestProviderMock } from './helpers/mocks.js';
 import { startTestWorker, type TestWorker } from './helpers/worker.js';
 
@@ -856,6 +857,166 @@ describe('an order found after its purchase was marked as failed', () => {
     expect(createOrder).not.toHaveBeenCalled();
     expect((await state(second)).purchase.status).toBe('CANCELLED');
     await expectReopened(sold);
+  });
+
+  it('leaves an unsent attempt alone if the proof was withdrawn before the cancellation', async () => {
+    const sold = await failFirst();
+    const second = await purchases.retryFailed(sold.unitId, STAFF);
+    await db.esimPurchase.update({
+      where: { id: sold.purchase.id },
+      data: { boughtLateAt: new Date(now), providerOrderNo: 'PV-1' },
+    });
+    const workerDb = worker.app.get(PrismaService);
+    const runInTransaction = workerDb.runInTransaction.bind(workerDb);
+    vi.spyOn(workerDb, 'runInTransaction')
+      .mockImplementationOnce(runInTransaction)
+      .mockImplementationOnce(async (work) => {
+        await db.esimPurchase.update({
+          where: { id: sold.purchase.id },
+          data: { boughtLateAt: null },
+        });
+        return runInTransaction(work);
+      });
+    await submitAgainIn(second);
+    const after = await state(second);
+    expect([after.purchase.status, after.unit.status]).toEqual(['CREATED', 'PENDING']);
+
+    await purchases.submit(second);
+    expect(Object.keys(await orderNos())).toEqual([after.purchase.channelOrderNo]);
+  });
+
+  it('allows a new attempt when the reopened one fails after a second was cancelled', async () => {
+    const sold = await sellWithLateReply(({ unitId }) => purchases.retryFailed(unitId, STAFF));
+    await expectReopened(sold);
+    // As the webhook will save it.
+    await db.esimPurchase.update({
+      where: { id: sold.purchase.id },
+      data: { status: 'FAILED', failureCode: '5044' },
+    });
+    await db.esimUnit.update({ where: { id: sold.unitId }, data: { status: 'FAILED' } });
+    vi.spyOn(client, 'findOrder').mockResolvedValueOnce({
+      orderNo: 'PV-1',
+      channelOrderNo: sold.purchase.channelOrderNo,
+      orderStatus: 'NOTACTIVE',
+      profileStatus: 'failed',
+    });
+
+    const third = await purchases.retryFailed(sold.unitId, STAFF);
+    const { channelOrderNo } = (await state(third)).purchase;
+    expect(channelOrderNo).toBe(sold.purchase.channelOrderNo.replace(/-A1$/, '-A3'));
+    expect((await attempts(sold.unitId)).map(({ attemptNo, status }) => [attemptNo, status])).toEqual([
+      [1, 'FAILED'],
+      [2, 'CANCELLED'],
+      [3, 'CREATED'],
+    ]);
+    await purchases.submit(third);
+    expect(await orderNos()).toHaveProperty(channelOrderNo);
+  });
+
+  describe('on an earlier attempt, when a later one has failed too', () => {
+    /** Adds failed attempts, as far as `count`. */
+    const failTimes = async (count: number) => {
+      const sold = await failFirst();
+      await db.$executeRaw`
+        INSERT INTO "EsimPurchase" ("unitId", "attemptNo", "idempotencyKey", "channelOrderNo",
+                                    status, "failureCode", "costUsd", "sendCount")
+        SELECT "unitId", n, gen_random_uuid(), replace("channelOrderNo", '-A1', '-A' || n),
+               status, "failureCode", "costUsd", 1
+        FROM "EsimPurchase" CROSS JOIN generate_series(2, ${count}::int) n
+        WHERE id = ${sold.purchase.id}::uuid`;
+      return sold;
+    };
+    const numberOf = ({ purchase }: Sold, attemptNo: number) =>
+      purchase.channelOrderNo.replace(/-A1$/, `-A${attemptNo}`);
+
+    it('reopens the earlier one and creates no other', async () => {
+      const sold = await failTimes(2);
+      await register(sold.purchase);
+      await expect(purchases.retryFailed(sold.unitId, STAFF)).rejects.toMatchObject({
+        code: 'ALREADY_BOUGHT',
+      });
+      await expectReopened(sold);
+      expect(await attempts(sold.unitId)).toHaveLength(2);
+      expect(await provider.orders()).toHaveLength(1);
+    });
+
+    it('uses the first and flags the other when both were sold', async () => {
+      const sold = await failTimes(2);
+      const [first, second] = await attempts(sold.unitId);
+      await register(first!);
+      await register(second!);
+      await expect(purchases.retryFailed(sold.unitId, STAFF)).rejects.toMatchObject({
+        code: 'ALREADY_BOUGHT',
+      });
+      await expectReopened(sold, undefined, {
+        status: 'NEEDS_ATTENTION',
+        attentionReason: 'LATE_PURCHASE',
+      });
+      expect((await state(second!.id)).purchase).toMatchObject({
+        status: 'FAILED',
+        boughtLateAt: new Date(now),
+        providerOrderNo: (await orderNos())[second!.channelOrderNo],
+      });
+      expect(error).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([1, 2])('waits when the lookup of attempt %i fails', async (attemptNo) => {
+      const sold = await failTimes(2);
+      const findOrder = client.findOrder.bind(client);
+      vi.spyOn(client, 'findOrder').mockImplementation(async (channelOrderNo) => {
+        if (channelOrderNo === numberOf(sold, attemptNo)) {
+          await provider.scenario('orders', 'fail:2000');
+        }
+        return findOrder(channelOrderNo);
+      });
+      await expect(purchases.retryFailed(sold.unitId, STAFF)).rejects.toMatchObject({
+        code: 'TRY_AGAIN_LATER',
+      });
+      expect(await attempts(sold.unitId)).toHaveLength(2);
+    });
+
+    it('keeps what one lookup found when the next one fails', async () => {
+      const sold = await failTimes(2);
+      await register(sold.purchase);
+      const findOrder = client.findOrder.bind(client);
+      vi.spyOn(client, 'findOrder').mockImplementation(async (channelOrderNo) => {
+        if (channelOrderNo === numberOf(sold, 2)) await provider.scenario('orders', 'fail:2000');
+        return findOrder(channelOrderNo);
+      });
+      await expect(purchases.retryFailed(sold.unitId, STAFF)).rejects.toMatchObject({
+        code: 'ALREADY_BOUGHT',
+      });
+      await expectReopened(sold);
+    });
+
+    it('asks nothing about an earlier one that the provider has reported as failed', async () => {
+      const sold = await failTimes(3);
+      await db.esimPurchase.update({
+        where: { id: sold.purchase.id },
+        data: { failureCode: '5044', providerOrderNo: 'PV-1' },
+      });
+      const findOrder = vi.spyOn(client, 'findOrder');
+      await purchases.retryFailed(sold.unitId, STAFF);
+      expect(findOrder.mock.calls).toEqual([[numberOf(sold, 2)], [numberOf(sold, 3)]]);
+    });
+
+    it('asks about one after another, with the same number of statements for 2 and 6', async () => {
+      const [two, six] = [await failTimes(2), await failTimes(6)];
+      const findOrder = client.findOrder.bind(client);
+      let open = 0;
+      let most = 0;
+      vi.spyOn(client, 'findOrder').mockImplementation(async (channelOrderNo) => {
+        most = Math.max(most, ++open);
+        const found = await findOrder(channelOrderNo);
+        open -= 1;
+        return found;
+      });
+      const few = await countQueries(() => purchases.retryFailed(two.unitId, STAFF));
+      const many = await countQueries(() => purchases.retryFailed(six.unitId, STAFF));
+      expect(many.count).toBe(few.count);
+      expect(client.findOrder).toHaveBeenCalledTimes(8);
+      expect(most).toBe(1);
+    });
   });
 
   it('is cleared when the provider then reports the order as failed', async () => {

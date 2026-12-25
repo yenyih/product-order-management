@@ -107,7 +107,7 @@ function priceBadges({
   const there = channelName(channel);
   const { refused, pending } = pushes;
   return [
-    ...(refused > 0 ? [[`${there} refused ${count(refused, 'price')}`, 'bad'] as Label] : []),
+    ...(refused > 0 ? [[`${there} did not take ${count(refused, 'price')}`, 'bad'] as Label] : []),
     // Over a limit they are held back instead, which has a text of its own.
     ...(pending > 0 && !limitBreach
       ? [[`${count(pending, 'price')} on ${pending === 1 ? 'its' : 'their'} way`, 'busy'] as Label]
@@ -136,8 +136,12 @@ export const isMoving = ({ marketplace, limitBreach, pushes }: AtMarketplace): b
 const nameOfPlace = (channel: Channel) =>
   channel === 'WEBSITE' ? 'the website' : channelName(channel);
 
+/** Only prices that are sent to a marketplace can be held back. */
 export const breachText = (channel: Channel) =>
-  `Over a limit of ${nameOfPlace(channel)} since a new cost: its new prices are held back`;
+  `Over a limit of ${nameOfPlace(channel)} since a new cost: ` +
+  (channel === 'WEBSITE'
+    ? 'buyers see its new prices at once all the same'
+    : 'its new prices are held back');
 
 /** What is in the way of publishing, and what to do about it. `nameOf`: what a product is called. */
 export function violationText(

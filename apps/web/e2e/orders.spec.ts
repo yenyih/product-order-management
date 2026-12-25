@@ -168,6 +168,10 @@ test('while the provider contradicts itself, nothing says to buy again', async (
   await expect(page.getByRole('table')).not.toContainText('Buy again');
 
   await page.goto(`/orders/${order.id}`);
+  // The API allows it all the same, so the dialog has to say what comes first.
+  await page.getByRole('button', { name: 'Buy again' }).click();
+  await expect(page.getByRole('dialog')).toContainText('Ask the provider first');
+  await page.keyboard.press('Escape');
   await page.getByRole('button', { name: 'Mark as settled' }).click();
   const dialog = page.getByRole('dialog', { name: askFirst });
   await dialog.getByRole('button', { name: 'Mark as settled' }).click();

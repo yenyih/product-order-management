@@ -67,7 +67,7 @@ describe('the prices of a live listing', () => {
     ...change,
   });
   const IN_SYNC = ['In sync with Shopee', 'good'];
-  const REFUSED = ['Shopee refused 2 prices', 'bad'];
+  const REFUSED = ['Shopee did not take 2 prices', 'bad'];
 
   it.each<[string, Partial<ListingRow>, unknown[]]>([
     ['all taken', {}, [IN_SYNC]],
@@ -101,6 +101,12 @@ describe('the prices of a live listing', () => {
     const marketplace = { status: 'PENDING' as const, error: null, itemId: null };
     expect(texts.isMoving(live({ marketplace }))).toBe(true);
   });
+});
+
+it('never says that the website holds prices back, as it shows them at once', () => {
+  expect(texts.breachText('SHOPEE')).toMatch(/Shopee.*held back/);
+  expect(texts.breachText('WEBSITE')).toMatch(/the website.*at once/);
+  expect(texts.breachText('WEBSITE')).not.toMatch(/held back/);
 });
 
 describe('what is in the way of publishing', () => {

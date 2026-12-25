@@ -12,15 +12,27 @@ export interface ApiData<T> {
   reload: () => Promise<T | undefined>;
 }
 
+const LOOK_EVERY_MS = 50;
+
+/** Every reading ends, as apiFetch gives up in the end. */
+async function untilRead(isReading: () => boolean | undefined): Promise<void> {
+  if (!isReading()) return;
+  await new Promise((resolve) => setTimeout(resolve, LOOK_EVERY_MS));
+  return untilRead(isReading);
+}
+
 /**
  * Reads `path` again for whoever uses it. Resolves to nothing if that failed: SWR itself would
- * resolve to what it had before.
+ * resolve to what it had before. If another reading was started meanwhile, SWR drops the answer to
+ * this one, so then it is that one that is waited for.
  */
 export function useReload<T>(path: string): () => Promise<T | undefined> {
   const { mutate, cache } = useSWRConfig();
   return useCallback(async () => {
-    const data = await mutate<T>(path);
-    return cache.get(path)?.error === undefined ? data : undefined;
+    await mutate<T>(path);
+    await untilRead(() => cache.get(path)?.isValidating);
+    const now = cache.get(path);
+    return now?.error === undefined ? (now?.data as T | undefined) : undefined;
   }, [mutate, cache, path]);
 }
 

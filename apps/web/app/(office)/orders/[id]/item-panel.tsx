@@ -83,7 +83,7 @@ function UnitRow({ order, unit }: { order: Order; unit: Unit }) {
         )}
         {unit.refundId && <Link href={`/refunds/${unit.refundId}`}>Refund</Link>}
         {unit.actions.includes('retry-purchase') && (
-          <Button onClick={() => open(<RetryPurchaseDialog unit={unit} />)}>Buy again</Button>
+          <Button onClick={() => open(<RetryPurchaseDialog order={order} unit={unit} />)}>Buy again</Button>
         )}
       </div>
       {termination?.result && <p className="mt-1">{terminationText(termination.result)}</p>}

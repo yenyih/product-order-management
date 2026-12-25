@@ -12,6 +12,9 @@ const config: NextConfig = {
   typescript: { tsconfigPath: 'tsconfig.build.json' },
   // `next dev` would otherwise write an AGENTS.md here.
   agentRules: false,
+  // A check of the provider's catalogue takes long. The browser itself gives up on anything else
+  // after 30 seconds, see lib/api.ts.
+  experimental: { proxyTimeout: 190_000 },
   headers: () =>
     Promise.resolve([
       headers('/:path*', {

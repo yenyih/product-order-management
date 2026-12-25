@@ -1,4 +1,5 @@
 import { ApiError, withQuery } from './api.ts';
+import { errorText } from './codes.ts';
 import type { Contents, Listing, ListingStatus } from './endpoints/listings.ts';
 import type { Channel } from './endpoints/orders.ts';
 import { keyOf, storedContents } from './listing-grid.ts';
@@ -105,8 +106,8 @@ const movedOn = () =>
   new ApiError(
     409,
     'LISTING_MOVED_ON',
-    'Your last try did reach the server, and the listing has moved on since. Reload to see how it ' +
-      'stands now. What you entered stays here',
+    'The listing has moved on since your last try. Reload to see how it stands now. What you ' +
+      'entered stays here',
   );
 
 /** Saves `contents` if that is needed. `status`: the one that this person sees. */
@@ -164,8 +165,20 @@ export function perhapsCreated(problem: unknown, channel: Channel, title: string
   return new ApiError(
     problem.status,
     'PERHAPS_CREATED',
-    'There was no answer, so the draft may have been saved. Look for it in the list first. If it ' +
-      'is there, go on with that one: saving here again would make a second one',
+    'It isn’t certain whether the draft was saved. Look for it in the list first. If it is there, ' +
+      'go on with that one: saving here again would make a second one',
     withQuery('/listings', { channel, status: 'DRAFT', search: title.slice(0, 100).trim() }),
   );
+}
+
+/** What to say of a new draft that was saved, if publishing it then ended with `problem`. */
+export function savedOnly(problem: unknown): string {
+  if (isUnanswered(problem)) {
+    return 'Saved as a draft. It isn’t certain whether it was published: this page shows how it stands.';
+  }
+  const why =
+    problem instanceof ApiError && problem.code === 'LISTING_INVALID'
+      ? 'See below what is in the way.'
+      : errorText(problem).text;
+  return `Saved as a draft, but not published. ${why}`;
 }

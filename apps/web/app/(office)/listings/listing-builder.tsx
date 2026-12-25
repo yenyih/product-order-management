@@ -12,7 +12,7 @@ import { OptionPicker } from '@/components/option-picker';
 import { Note } from '@/components/panel';
 import { UnsavedChanges } from '@/components/unsaved-changes';
 import { ApiError } from '@/lib/api';
-import { channelName, errorText } from '@/lib/codes';
+import { channelName } from '@/lib/codes';
 import {
   createListing,
   type Destination,
@@ -28,7 +28,7 @@ import {
   type ProductType,
   readOffered,
 } from '@/lib/endpoints/products';
-import { perhapsCreated } from '@/lib/listing-draft';
+import { perhapsCreated, savedOnly } from '@/lib/listing-draft';
 import {
   addOptions,
   type Cell,
@@ -184,10 +184,7 @@ function Editor({
       .then(
         ({ status }) => textFor(status),
         // The draft exists by now, so another try must not make a second one.
-        (problem: unknown) => {
-          const why = isRefusal(problem) ? 'See below what is in the way.' : errorText(problem).text;
-          return `Saved as a draft, but not published. ${why}`;
-        },
+        savedOnly,
       );
     return openIt(id, text);
   };

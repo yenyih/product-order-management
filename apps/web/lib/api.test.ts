@@ -38,7 +38,36 @@ describe('apiFetch', () => {
       body: '{"a":"1"}',
       headers: { 'Content-Type': 'application/json' },
       cache: 'no-store',
+      signal: expect.any(AbortSignal) as AbortSignal,
     });
+  });
+
+  it.each([
+    ['30 seconds', undefined, 30_000],
+    ['as long as it was told', 120_000, 120_000],
+  ])('gives up after %s', async (_, given, expected) => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        (_path: string, { signal }: { signal: AbortSignal }) =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason as Error));
+          }),
+      ),
+    );
+    const failed = vi.fn();
+    const asking = apiFetch('/admin/x', {}, given).catch(failed);
+    await vi.advanceTimersByTimeAsync(expected - 1);
+    expect(failed).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await asking;
+    expect(failed.mock.calls[0]![0]).toMatchObject({
+      status: 0,
+      code: 'TIMEOUT',
+      message: expect.stringMatching(/did not answer in time.*whether it was saved/) as string,
+    });
+    vi.useRealTimers();
   });
 
   it.each([400, 403, 404, 409, 429, 503])('throws the error of the API with %i', async (status) => {

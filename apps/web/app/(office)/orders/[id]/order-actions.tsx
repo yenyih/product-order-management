@@ -21,7 +21,7 @@ import {
   type Unit,
 } from '@/lib/endpoints/orders';
 import { count } from '@/lib/format';
-import { attentionText } from '@/lib/purchase-note';
+import { attentionText, hasConflict } from '@/lib/purchase-note';
 import { useAction } from '@/lib/use-action';
 import { useReload } from '@/lib/use-api';
 
@@ -295,7 +295,7 @@ function LinkDialog({ order }: { order: Order }) {
   );
 }
 
-export function RetryPurchaseDialog({ unit }: { unit: Unit }) {
+export function RetryPurchaseDialog({ order, unit }: { order: Order; unit: Unit }) {
   return (
     <ActionDialog
       title={`Buy eSIM ${unit.number} again?`}
@@ -305,6 +305,12 @@ export function RetryPurchaseDialog({ unit }: { unit: Unit }) {
         return `Another attempt for eSIM ${unit.number} is on its way to the provider.`;
       }}
     >
+      {hasConflict(order) && (
+        <Note look="warning">
+          <strong>Ask the provider first.</strong> It has reported two different eSIMs, and one of
+          them may be the one for this purchase. Buying again may pay for the same eSIM twice.
+        </Note>
+      )}
       <p>
         We first ask the provider whether an earlier attempt worked after all, so the same eSIM is
         not bought twice. If it did not, we buy a new one.

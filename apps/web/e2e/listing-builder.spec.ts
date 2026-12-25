@@ -471,12 +471,12 @@ test('prices that Shopee refused, or has yet to take, are never called in sync',
   const row = page.getByRole('row').filter({ hasText: title });
   await expect(async () => {
     await page.goto('/listings?channel=SHOPEE&status=LIVE&search=Vietnam+Unlimited');
-    await expect(row).toContainText('Shopee refused 2 prices', { timeout: 2_000 });
+    await expect(row).toContainText('Shopee did not take 2 prices', { timeout: 2_000 });
   }).toPass({ timeout: 30_000 });
   await expect(row).not.toContainText('In sync');
 
   await row.getByRole('link', { name: title }).click();
-  await expect(page.getByText('Shopee refused 2 prices')).toBeVisible();
+  await expect(page.getByText('Shopee did not take 2 prices')).toBeVisible();
   await expect(page.getByText('not sent again by themselves')).toBeVisible();
   await expect(page.getByText('In sync')).toHaveCount(0);
 
@@ -573,7 +573,7 @@ test('the builder goes on after a publish that could not be read again', async (
   // It is no draft any more, and nobody else did that.
   await page.getByRole('button', { name: 'Save draft' }).click();
   // The page itself has one too, about what it could not read.
-  const alert = mainAlert(page).filter({ hasText: 'Your last try did reach the server' });
+  const alert = mainAlert(page).filter({ hasText: 'The listing has moved on since your last try.' });
   await expect(alert).toBeVisible();
   await expect(page.getByText('Someone else')).toHaveCount(0);
   await alert.getByRole('button', { name: 'Reload' }).click();
@@ -618,7 +618,7 @@ test('a new listing whose answer was lost is looked for before it is saved again
   await title.fill('Perhaps saved');
   const findAnswers = await loseAnswer(page, 'POST', '/admin/listings');
   await page.getByRole('button', { name: 'Save draft' }).click();
-  await expect(mainAlert(page)).toContainText('may have been saved');
+  await expect(mainAlert(page)).toContainText('It isn’t certain whether the draft was saved');
   await expect(mainAlert(page).getByRole('button', { name: 'Reload' })).toHaveCount(0);
   await findAnswers();
   const opened = page.waitForEvent('popup');
@@ -699,18 +699,52 @@ test('a page that has stopped looking says so, and looks on when asked', async (
   await expect(page.getByText('In sync with Shopee')).toBeVisible();
 });
 
-test('the list is filtered by whether prices are held back', async ({ page }) => {
+test('the list is filtered by whether it is over a limit', async ({ page }) => {
   await logIn(page, 'finance');
   const { id, title } = await find(page, 'SHOPEE', 'Singapore Daily 1GB/2GB/3GB, 15–30 Days');
   await sql(`UPDATE "Listing" SET "limitBreach" = true WHERE id = '${id}'`);
   await page.goto('/listings?channel=SHOPEE&search=Singapore+Daily');
   const link = page.getByRole('link', { name: title });
   await expect(page.getByRole('row').filter({ hasText: title })).toContainText('held back');
-  await page.getByLabel('Prices held back').selectOption({ label: 'No' });
+  await page.getByLabel('Over a limit').selectOption({ label: 'No' });
   await expect(link).toHaveCount(0);
   await expect(page.getByRole('row').nth(1)).toBeVisible();
-  await page.getByLabel('Prices held back').selectOption({ label: 'Yes' });
+  await page.getByLabel('Over a limit').selectOption({ label: 'Yes' });
   await expect(link).toBeVisible();
   await expect(page.getByRole('row')).toHaveCount(2);
   await sql(`UPDATE "Listing" SET "limitBreach" = false WHERE id = '${id}'`);
+});
+
+test('the focus goes to what was done, also if a later look overtakes the reading after it', async ({
+  page,
+}) => {
+  await logIn(page, 'operations');
+  const { id } = await find(page, 'SHOPEE', 'Singapore Data Plan 10–50GB, 3–30 Days');
+  // The page looks again by itself because of the prices, and has a form that goes away.
+  await sql(`UPDATE "ListingVariation" SET "pushStatus" = 'PENDING' WHERE "listingId" = '${id}'`);
+  await sql(`UPDATE "Listing" SET "marketplaceStatus" = 'FAILED' WHERE id = '${id}'`);
+  await page.goto(`/listings/${id}`);
+  const again = page.getByRole('button', { name: 'Tell Shopee again' });
+  await expect(again).toBeVisible();
+
+  const held: (() => Promise<void>)[] = [];
+  const isReading = (url: URL) => url.pathname === `/admin/listings/${id}`;
+  await page.route(isReading, async (route) => {
+    const response = await route.fetch();
+    held.push(() => route.fulfill({ response }));
+  });
+  const told = page.waitForResponse((response) => response.url().endsWith('/sync'));
+  await again.press('Enter');
+  await told;
+  // The reading after it, and a look that started before or after that one.
+  await expect.poll(() => held.length, { timeout: 20_000 }).toBeGreaterThan(1);
+  await held[0]!();
+  // Long enough for the page to have taken the first in, and dropped it.
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 500)));
+  await Promise.all(held.slice(1).map((answer) => answer()));
+  await expect(again).toHaveCount(0);
+  const message = page.getByRole('status').filter({ hasText: 'We are telling Shopee again' });
+  await expect(message).toBeVisible();
+  await expect(message).toBeFocused();
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
 });

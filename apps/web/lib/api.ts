@@ -30,22 +30,38 @@ function errorOf(status: number, text: string): ApiError {
   return new ApiError(status, 'NO_ANSWER', `The server is not working right now. ${UNSURE}`);
 }
 
+const GIVE_UP_AFTER_MS = 30_000;
+
 /**
  * Calls the API under /admin, through this app. Throws ApiError. Without a session it goes to the
  * login, which comes back to this page, and never resolves: whoever waits is about to be left.
+ * `giveUpAfterMs` is for what takes long. next.config.ts has the longest that this app waits.
  */
-export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function apiFetch<T>(
+  path: string,
+  init: RequestInit = {},
+  giveUpAfterMs = GIVE_UP_AFTER_MS,
+): Promise<T> {
   let response: Response;
   let text: string;
+  const waiting = new AbortController();
+  // Until the whole answer is here.
+  const timer = setTimeout(() => waiting.abort(), giveUpAfterMs);
   try {
     response = await fetch(path, {
       ...init,
       headers: { ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...init.headers },
       cache: 'no-store',
+      signal: waiting.signal,
     });
     text = await response.text();
   } catch {
+    if (waiting.signal.aborted) {
+      throw new ApiError(0, 'TIMEOUT', `The server did not answer in time. ${UNSURE}`);
+    }
     throw new ApiError(0, 'NO_CONNECTION', `The server could not be reached. ${UNSURE}`);
+  } finally {
+    clearTimeout(timer);
   }
   if (response.ok) return (text === '' ? undefined : JSON.parse(text)) as T;
   const error = errorOf(response.status, text);

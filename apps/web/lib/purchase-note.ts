@@ -42,7 +42,8 @@ export function attentionText(order: Order, { code, explanation }: Attention) {
 /** Every code that is open on the order. */
 export const codesOf = ({ attention }: Order) => attention.map(({ code }) => code);
 
-const hasConflict = (order: Order) => codesOf(order).includes('ESIM_CONFLICT');
+/** The provider has reported two different eSIMs. */
+export const hasConflict = (order: Order) => codesOf(order).includes('ESIM_CONFLICT');
 
 function isSafeToAdvise(order: Order, unit: Unit, purchase: Purchase): boolean {
   // The API gives the latest first. A cancelled attempt was never sent, and says nothing.

@@ -238,7 +238,31 @@ describe('a new listing without an answer', () => {
     expect(problem.details).toBe('/listings?channel=SHOPEE&status=DRAFT&search=A+%26+B');
   });
 
+  it.each([0, 500, 503])('says that it isn’t certain, also with %i', (status) => {
+    const problem = new ApiError(status, 'NO_ANSWER', 'The server is not working right now.');
+    expect(work.perhapsCreated(problem, 'SHOPEE', 'A')).toMatchObject({
+      message: expect.stringMatching(/^It isn’t certain whether the draft was saved/) as string,
+    });
+  });
+
   it('keeps any other error', () => {
     expect(work.perhapsCreated(OLD, 'SHOPEE', 'A')).toBe(OLD);
+  });
+});
+
+describe('a draft that was saved, and then published with it', () => {
+  it('is only called not published if that was refused', () => {
+    const refused = new ApiError(409, 'LISTING_INVALID', 'Not valid');
+    expect(work.savedOnly(refused)).toBe(
+      'Saved as a draft, but not published. See below what is in the way.',
+    );
+    const taken = new ApiError(409, 'SOMETHING', 'In words');
+    expect(work.savedOnly(taken)).toBe('Saved as a draft, but not published. In words.');
+  });
+
+  it.each([0, 500])('may be published if the answer was lost: %i', (status) => {
+    const text = work.savedOnly(new ApiError(status, 'NO_ANSWER', 'No answer.'));
+    expect(text).toMatch(/^Saved as a draft\. It isn’t certain whether it was published/);
+    expect(text).not.toContain('not published');
   });
 });

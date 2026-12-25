@@ -69,8 +69,8 @@ const COLUMNS: Column<ListingRow>[] = [
   { head: 'Changed (MYT)', cell: ({ updatedAt }) => <Time value={updatedAt} bare /> },
 ];
 
-// "No" is every other listing: also drafts, and those whose prices were refused.
-const HELD_BACK = { true: 'Yes', false: 'No' };
+// "No" is every other listing: also drafts.
+const OVER_LIMIT = { true: 'Yes', false: 'No' };
 
 export function ListingList() {
   const { get, set, isFiltered } = useFilters();
@@ -126,7 +126,7 @@ export function ListingList() {
         )}
         {select('productType', 'Type', optionsOf(PRODUCT_TYPES, 'All'))}
         {select('status', 'Status', optionsOf(LISTING_STATUS, 'All'))}
-        {select('breach', 'Prices held back', optionsOf(HELD_BACK, 'All'))}
+        {select('breach', 'Over a limit', optionsOf(OVER_LIMIT, 'All'))}
       </FilterBar>
       <DataTable
         title="Listings"

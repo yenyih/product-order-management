@@ -10,6 +10,7 @@ const row = (overrideMyr: string | null, change: Partial<PriceRow> = {}) =>
     name: 'One',
     defaultMyr: '17.28',
     overrideMyr,
+    readAt: 1,
     ...change,
   }) as PriceRow;
 const typed = (from: PriceRow, text: string) => edits.typeIn({}, from, text);
@@ -50,31 +51,102 @@ describe('what counts as a change', () => {
 describe('what cannot be saved', () => {
   it.each(['x', '1.234', '-1', '0', '0.00', '100000', '1,000', '1e3', ' '])('%j', (text) => {
     const all = typed(row(null), text);
-    expect(edits.problemOf(all.p1!)).toMatch(/0\.01 to 99999\.99/);
+    expect(edits.standingOf(all.p1!).problem).toMatch(/0\.01 to 99999\.99/);
     expect(edits.isPending(all)).toBe(true);
     expect(edits.changesOf(all)).toEqual([]);
-    expect(edits.problems(all)).toHaveLength(1);
+    expect(edits.pendingOf(all)).toHaveLength(1);
   });
 
   it('is an empty field where there is an override, as that is removed with a button', () => {
-    expect(edits.problemOf(typed(row('18.00'), '').p1!)).toMatch(/Remove/);
+    expect(edits.standingOf(typed(row('18.00'), '').p1!).problem).toMatch(/Remove/);
   });
 
   it.each(['0.01', '99999.99', '17.2'])('but not %s', (text) => {
-    expect(edits.problemOf(typed(row(null), text).p1!)).toBeUndefined();
+    expect(edits.standingOf(typed(row(null), text).p1!).problem).toBeUndefined();
+  });
+});
+
+/** The same product, read again later. */
+const later = (overrideMyr: string | null, readAt = 2) => row(overrideMyr, { readAt });
+
+describe('what counts as a change once the row was read again', () => {
+  it('an override is removed that was saved, though the answer was lost', () => {
+    const saved = edits.withRead(typed(row(null), '61'), [later('61.00')]);
+    expect(edits.changesOf(saved)).toEqual([]);
+    expect(edits.isPending(saved)).toBe(false);
+    const removed = edits.remove(saved, later('61.00'));
+    expect(edits.changesOf(removed)).toEqual([{ productId: 'p1', overrideMyr: null }]);
+    expect(edits.pendingOf(removed)).toHaveLength(1);
+    // It was their own.
+    expect(edits.standingOf(removed.p1!).isOvertaken).toBe(false);
+  });
+
+  it('the price from before is typed to keep it, after a colleague has set another', () => {
+    const read = edits.withRead(typed(row('18.00'), '20'), [later('19.00')]);
+    const kept = edits.typeIn(read, later('19.00'), '18');
+    expect(edits.changesOf(kept)).toEqual([{ productId: 'p1', overrideMyr: '18' }]);
+    expect(edits.standingOf(kept.p1!)).toMatchObject({ price: '18.00', isOvertaken: true });
+  });
+
+  it('nor is anything lost if it was typed before the colleague’s was read', () => {
+    const all = edits.withRead(typed(row('18.00'), '18'), [later('19.00')]);
+    expect(edits.changesOf(all)).toEqual([{ productId: 'p1', overrideMyr: '18' }]);
+  });
+
+  it('nothing is left to remove once someone else has done it', () => {
+    const all = edits.withRead(edits.remove({}, row('18.00')), [later(null)]);
+    expect(edits.pendingOf(all)).toEqual([]);
+    expect(edits.changesOf(all)).toEqual([]);
+    expect(edits.standingOf(all.p1!).isOvertaken).toBe(false);
+  });
+
+  it('a field that was typed in and emptied again says nothing', () => {
+    const all = edits.typeIn(typed(row(null), '18'), row(null), '');
+    expect(edits.pendingOf(edits.withRead(all, [later('19.00')]))).toEqual([]);
+  });
+
+  it('only what was read later counts, and other products stay as they are', () => {
+    const all = edits.withRead(typed(row(null), '19'), [later('19.00', 5)]);
+    expect(edits.changesOf(edits.withRead(all, [later(null, 4)]))).toEqual([]);
+    expect(edits.changesOf(edits.typeIn(all, later(null, 4), '19'))).toEqual([]);
+    expect(edits.rowOf(all, later(null, 4)).overrideMyr).toBe('19.00');
+    expect(edits.withRead(all, [row(null, { productId: 'p2', readAt: 9 })])).toEqual(all);
+  });
+
+  it('the price without an override is the newest default', () => {
+    const all = edits.withRead(edits.remove({}, row('18.00')), [
+      row('18.00', { defaultMyr: '17.99', readAt: 2 }),
+    ]);
+    expect(edits.standingOf(all.p1!).price).toBe('17.99');
   });
 });
 
 describe('what someone else did meanwhile', () => {
-  const mine = typed(row('18.00'), '20').p1!;
+  const mine = typed(row('18.00'), '20');
+  const isOvertaken = (now: string | null) =>
+    edits.standingOf(edits.withRead(mine, [later(now)]).p1!).isOvertaken;
   it('is said if the override is another one now', () => {
-    expect(edits.isOvertaken(mine, row('19.00'))).toBe(true);
-    expect(edits.isOvertaken(mine, row(null))).toBe(true);
+    expect(isOvertaken('19.00')).toBe(true);
+    expect(isOvertaken(null)).toBe(true);
   });
   it('is not if it is as before, or what was sent', () => {
-    expect(edits.isOvertaken(mine, row('18.00'))).toBe(false);
-    expect(edits.isOvertaken(mine, row('20.00'))).toBe(false);
+    expect(isOvertaken('18.00')).toBe(false);
+    expect(isOvertaken('20.00')).toBe(false);
   });
+});
+
+it.each([
+  ['a change', null, '18'],
+  ['a removal', '18.00', null],
+  ['nothing', '18.00', '18'],
+  ['what can’t be saved', null, 'x'],
+])('the row, the count and what is sent agree: %s', (_, before, next) => {
+  const from = row(before);
+  const all = next === null ? edits.remove({}, from) : edits.typeIn({}, from, next);
+  const { change, problem, isPending } = edits.standingOf(all.p1!);
+  expect(edits.pendingOf(all)).toHaveLength(isPending ? 1 : 0);
+  expect(isPending).toBe(change !== undefined || problem !== undefined);
+  expect(edits.changesOf(all)).toEqual(change ? [change] : []);
 });
 
 it.each([
@@ -90,7 +162,7 @@ it.each([
 });
 
 it('the price that buyers will see', () => {
-  expect(edits.nextPrice(typed(row(null), '18.5').p1!)).toBe('18.50');
-  expect(edits.nextPrice(edits.remove({}, row('18.00')).p1!)).toBe('17.28');
-  expect(edits.nextPrice(typed(row(null), 'x').p1!)).toBeUndefined();
+  expect(edits.standingOf(typed(row(null), '18.5').p1!).price).toBe('18.50');
+  expect(edits.standingOf(edits.remove({}, row('18.00')).p1!).price).toBe('17.28');
+  expect(edits.standingOf(typed(row(null), 'x').p1!).price).toBeUndefined();
 });

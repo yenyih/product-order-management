@@ -29,19 +29,18 @@ export function ProductCell({ row: { name, productCode, onSale } }: { row: Price
 /** Our own price in place of the default. Nothing is sent before "Save prices". */
 export function Override({
   row,
-  edits,
+  edit,
   isFrozen,
   onChange,
 }: {
   row: PriceRow;
-  edits: prices.Edits;
+  edit: prices.Edit | undefined;
   isFrozen: boolean;
-  onChange: (edits: prices.Edits) => void;
+  onChange: (update: prices.Update) => void;
 }) {
   const { productId, name, overrideMyr } = row;
-  const edit = edits[productId];
-  const hasEdit = edit !== undefined && prices.isPending({ [productId]: edit });
-  const isRemoved = edit?.next === null;
+  const standing = edit && prices.standingOf(edit);
+  const isRemoved = standing?.change?.overrideMyr === null;
   return (
     <div className="w-32 space-y-1 sm:w-40">
       <TextField
@@ -52,31 +51,31 @@ export function Override({
         placeholder="None"
         disabled={isFrozen}
         value={edit ? (edit.next ?? '') : (overrideMyr ?? '')}
-        error={edit && prices.problemOf(edit)}
-        onChange={(text) => onChange(prices.typeIn(edits, row, text))}
+        error={standing?.problem}
+        onChange={(text) => onChange((edits) => prices.typeIn(edits, row, text))}
       />
       <div className="flex flex-wrap gap-x-3 text-xs">
         {overrideMyr !== null && !isRemoved && (
           <TextButton
             isDisabled={isFrozen}
             label={`Remove override of ${name}`}
-            onClick={() => onChange(prices.remove(edits, row))}
+            onClick={() => onChange((edits) => prices.remove(edits, row))}
           >
             Remove override
           </TextButton>
         )}
-        {hasEdit && (
+        {standing?.isPending && (
           <TextButton
             isDisabled={isFrozen}
             label={`Undo ${name}`}
-            onClick={() => onChange(prices.undo(edits, productId))}
+            onClick={() => onChange((edits) => prices.undo(edits, productId))}
           >
             Undo
           </TextButton>
         )}
       </div>
       {isRemoved && <p className="text-xs">The override is removed when you save.</p>}
-      {edit && prices.isOvertaken(edit, row) && (
+      {standing?.isOvertaken && (
         <p className="text-xs font-medium text-amber-900">
           Someone else has{' '}
           {overrideMyr === null ? (
@@ -131,7 +130,7 @@ export function PriceCell({
   const { priceMyr, isBelowCost, push, listing } = row;
   const { open } = useActions();
   const canEdit = useCan('prices.edit');
-  const next = edit && prices.isPending({ '': edit }) ? prices.nextPrice(edit) : undefined;
+  const next = edit && prices.standingOf(edit).price;
   const there = channelName(channel);
   const isHeldBack = push?.status === 'PENDING' && listing?.limitBreach;
   return (
@@ -168,7 +167,8 @@ export function PriceCell({
           )}
         </div>
       )}
-      {push?.status === 'FAILED' && listing && canEdit && !listing.limitBreach && (
+      {/* The API sends them for no other listing. */}
+      {push?.status === 'FAILED' && listing?.status === 'LIVE' && !listing.limitBreach && canEdit && (
         <Button onClick={() => open(<SendAgainDialog listing={listing} there={there} />)}>
           Send again
         </Button>

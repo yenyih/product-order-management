@@ -24,39 +24,50 @@ const savedText = (channel: Channel, changed: number): string => {
   return `${count(changed, 'price')} saved. ${next}`;
 };
 
+/** How the last save of a channel stands, if it has not worked yet. */
+export type Saving = 'sending' | 'failed';
+
 /** Everything that was changed on one channel, wherever in the list. It is saved together. */
 export function SaveBar({
   channel,
+  isShown,
   edits,
   onChange,
-  onSending,
+  onSaving,
   others,
 }: {
   channel: Channel;
+  isShown: boolean;
   edits: prices.Edits;
-  onChange: (edits: prices.Edits) => void;
-  onSending: (isSending: boolean) => void;
+  onChange: (update: prices.Update) => void;
+  onSaving: (state: Saving | undefined) => void;
   /** Channels with changes of their own. */
-  others: { channel: Channel; changes: number }[];
+  others: { channel: Channel; changes: number; saving: Saving | undefined }[];
 }) {
   const { keepFocus } = useActions();
-  // What the API wants to have confirmed, for exactly these edits.
-  const [asked, setAsked] = useState<{ of: prices.Edits; losses: Loss[] }>();
-  const [isConfirmed, setIsConfirmed] = useState(false);
-  const losses = asked?.of === edits ? asked.losses : undefined;
   const pending = prices.pendingOf(edits);
   const changes = prices.changesOf(edits);
-  const wrong = prices.problems(edits).length;
+  const wrong = pending.length - changes.length;
+  // What the API wants to have confirmed, for exactly what was sent. Once that changes, both the
+  // list and the tick are gone, also if it is changed back.
+  const sent = JSON.stringify(changes);
+  const [asked, setAsked] = useState<{ of: string; losses: Loss[] }>();
+  const [isConfirmed, setIsConfirmed] = useState(false);
+  if (asked && asked.of !== sent) {
+    setAsked(undefined);
+    setIsConfirmed(false);
+  }
+  const losses = asked?.losses;
   const save = async () => {
-    onSending(true);
+    onSaving('sending');
     try {
       const { changed } = await setPrices(channel, changes, losses !== undefined && isConfirmed);
       return savedText(channel, changed);
     } catch (error) {
-      onSending(false);
+      onSaving('failed');
       const found = lossesOf(error);
       if (found) {
-        setAsked({ of: edits, losses: found });
+        setAsked({ of: sent, losses: found });
         setIsConfirmed(false);
       }
       throw error;
@@ -64,6 +75,7 @@ export function SaveBar({
   };
   return (
     <section
+      hidden={!isShown}
       aria-label="Unsaved prices"
       className="sticky bottom-2 z-10 mt-4 max-h-[70dvh] overflow-y-auto rounded-lg border border-slate-300 bg-white p-3 shadow-lg"
     >
@@ -72,8 +84,8 @@ export function SaveBar({
         isDisabled={changes.length === 0 || wrong > 0 || (losses !== undefined && !isConfirmed)}
         onSubmit={save}
         onDone={() => {
-          onChange({});
-          onSending(false);
+          onChange(() => ({}));
+          onSaving(undefined);
           keepFocus();
         }}
       >
@@ -88,17 +100,27 @@ export function SaveBar({
               {wrong} of them can’t be saved as {wrong === 1 ? 'it is' : 'they are'}.
             </p>
           )}
-          {pending.length > 0 && <Button onClick={() => onChange({})}>Undo all</Button>}
-          {others.map(({ channel: other, changes: number }) => (
+          {pending.length > 0 && <Button onClick={() => onChange(() => ({}))}>Undo all</Button>}
+          {others.map(({ channel: other, changes: number, saving }) => (
             <p key={other}>
               <FilterLink
                 changes={{ view: other === 'WEBSITE' ? undefined : other, cursor: undefined }}
               >
-                Not saved yet on {CHANNELS[other]}: {count(number, 'price')}
+                {saving === 'sending' ? 'Still saving' : 'Not saved yet'} on {CHANNELS[other]}:{' '}
+                {count(number, 'price')}
               </FilterLink>
             </p>
           ))}
         </div>
+        {others.map(
+          ({ channel: other, saving }) =>
+            isShown &&
+            saving === 'failed' && (
+              <p key={other} role="alert" className="font-medium text-red-800">
+                Saving on {CHANNELS[other]} has stopped. Open that channel to see why.
+              </p>
+            ),
+        )}
         {pending.length > 0 && (
           <details>
             <summary className="cursor-pointer text-accent">Show the changes</summary>
@@ -107,7 +129,7 @@ export function SaveBar({
                 <Change
                   key={edit.row.productId}
                   edit={edit}
-                  onUndo={() => onChange(prices.undo(edits, edit.row.productId))}
+                  onUndo={() => onChange((now) => prices.undo(now, edit.row.productId))}
                 />
               ))}
             </ul>
@@ -121,7 +143,7 @@ export function SaveBar({
 
 function Change({ edit, onUndo }: { edit: prices.Edit; onUndo: () => void }) {
   const { row, next } = edit;
-  const price = prices.nextPrice(edit);
+  const { price } = prices.standingOf(edit);
   return (
     <li className="flex flex-wrap items-baseline gap-x-3 py-1">
       <span>{row.name}</span>

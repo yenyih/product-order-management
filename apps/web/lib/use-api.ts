@@ -14,11 +14,21 @@ export interface ApiData<T> {
 
 const LOOK_EVERY_MS = 50;
 
-/** Every reading ends, as apiFetch gives up in the end. */
-async function untilRead(isReading: () => boolean | undefined): Promise<void> {
-  if (!isReading()) return;
+/** Longer than apiFetch waits for an answer. */
+const GIVE_UP_AFTER_MS = 35_000;
+
+/**
+ * Resolves to whether the reading has ended. SWR never says so if its answer came when a newer one
+ * was wanted and nothing on the page used the path any more, so this doesn't wait for ever.
+ */
+export async function untilRead(
+  isReading: () => boolean | undefined,
+  giveUpAt = Date.now() + GIVE_UP_AFTER_MS,
+): Promise<boolean> {
+  if (!isReading()) return true;
+  if (Date.now() >= giveUpAt) return false;
   await new Promise((resolve) => setTimeout(resolve, LOOK_EVERY_MS));
-  return untilRead(isReading);
+  return untilRead(isReading, giveUpAt);
 }
 
 /**
@@ -30,7 +40,7 @@ export function useReload<T>(path: string): () => Promise<T | undefined> {
   const { mutate, cache } = useSWRConfig();
   return useCallback(async () => {
     await mutate<T>(path);
-    await untilRead(() => cache.get(path)?.isValidating);
+    if (!(await untilRead(() => cache.get(path)?.isValidating))) return undefined;
     const now = cache.get(path);
     return now?.error === undefined ? (now?.data as T | undefined) : undefined;
   }, [mutate, cache, path]);

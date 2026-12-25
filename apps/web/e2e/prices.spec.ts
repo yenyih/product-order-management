@@ -144,6 +144,9 @@ for (const role of ['operations', 'admin'] as const) {
     await confirm.check();
     await input(page, second!).fill('0.03');
     await expect(confirm).toHaveCount(0);
+    await input(page, second!).fill('0.02');
+    await expect(confirm).toHaveCount(0);
+    await input(page, second!).fill('0.03');
     await save(page).click();
     await confirm.check();
     await save(page).click();
@@ -275,4 +278,195 @@ test('prices are filtered by what needs someone', async ({ page }) => {
   await page.getByLabel('Listing over a limit').selectOption({ label: 'All' });
   await page.getByLabel('Below cost').selectOption({ label: 'Yes' });
   await expect(page.getByText('No price fits these filters.')).toBeVisible();
+});
+
+/** The server takes the prices once, but its answer is lost. */
+async function loseNextAnswer(page: Page) {
+  await page.route(
+    '**/admin/prices',
+    async (route) => {
+      await route.fetch();
+      await route.abort();
+    },
+    { times: 1 },
+  );
+}
+const reload = (page: Page) => bar(page).getByRole('button', { name: 'Reload' }).click();
+const undoRow = (page: Page, price: Price) =>
+  row(page, price).getByRole('button', { name: `Undo ${price.name}` });
+
+test('an override that was saved though the answer was lost can be removed', async ({ page }) => {
+  await logIn(page, 'operations');
+  const price = (await pricesOf(page, { channel: 'WEBSITE', search: 'Singapore' }))[10]!;
+  await page.goto(`/prices?view=WEBSITE&search=${price.productCode}`);
+  await input(page, price).fill(near(price, '77'));
+  await loseNextAnswer(page);
+  await save(page).click();
+  await expect(bar(page).getByRole('alert')).toContainText('could not be reached');
+  await reload(page);
+  // It is saved, so there is nothing left to do.
+  await expect(bar(page)).toContainText('No changes');
+  await expect(undoRow(page, price)).toHaveCount(0);
+
+  await row(page, price).getByRole('button', { name: 'Remove override' }).click();
+  await expect(row(page, price)).toContainText('The override is removed when you save.');
+  await expect(row(page, price)).not.toContainText('Someone else');
+  await expect(undoRow(page, price)).toBeVisible();
+  await expect(bar(page)).toContainText('1 price changed on Website');
+  await save(page).click();
+  await said(page, '1 price saved');
+  const [now] = await pricesOf(page, { channel: 'WEBSITE', search: price.productCode });
+  expect(now!.overrideMyr).toBeNull();
+});
+
+test('the old price typed again replaces the one that a colleague has set since', async ({
+  page,
+  browser,
+}) => {
+  await logIn(page, 'operations');
+  const price = (await pricesOf(page, { channel: 'WEBSITE', search: 'Singapore' }))[11]!;
+  await setPrices(page, 'WEBSITE', [[price.productId, '90.00']]);
+  await page.goto(`/prices?view=WEBSITE&search=${price.productCode}`);
+  await input(page, price).fill('95');
+  await asSomeoneElse(browser, 'admin', (other) =>
+    setPrices(other, 'WEBSITE', [[price.productId, '92.00']]).then(() => undefined),
+  );
+  // Nothing arrives, and the page reads again.
+  await page.route('**/admin/prices', (route) => route.abort(), { times: 1 });
+  await save(page).click();
+  await reload(page);
+  await expect(row(page, price)).toContainText('Someone else has set it to MYR 92.00');
+  await input(page, price).fill('90');
+  await expect(row(page, price)).toContainText('Saving yours replaces that');
+  await expect(bar(page)).toContainText('1 price changed on Website');
+  await expect(undoRow(page, price)).toBeVisible();
+  await save(page).click();
+  await said(page, '1 price saved');
+  const [now] = await pricesOf(page, { channel: 'WEBSITE', search: price.productCode });
+  expect(now!.overrideMyr).toBe('90.00');
+  await setPrices(page, 'WEBSITE', [[price.productId, null]]);
+});
+
+/** Keeps the saving of a channel waiting until `go` is told how it ends. */
+async function holdSaving(page: Page, channel: string) {
+  let go!: (how: 'send' | 'fail') => void;
+  const how = new Promise<'send' | 'fail'>((resolve) => (go = resolve));
+  await page.route('**/admin/prices', async (route) => {
+    const body = route.request().postDataJSON() as { channel: string } | null;
+    if (body?.channel !== channel) return route.fallback();
+    if ((await how) === 'send') await route.continue();
+    else await route.abort();
+  });
+  return go;
+}
+const tab = (page: Page, name: string) =>
+  page.getByRole('navigation', { name: 'Channel' }).getByRole('link', { name });
+/** Near what it is, so that no limit of a listing is in the way. */
+const near = ({ priceMyr }: Price, cents: string) => `${priceMyr.split('.')[0]}.${cents}`;
+
+/** Changes the same product on Lazada and on Shopee, and saves it slowly on Lazada. */
+async function startTwoChannels(page: Page, index: number, cents: string) {
+  await logIn(page, 'operations');
+  const lazada = (await pricesOf(page, { channel: 'LAZADA', search: 'Vietnam' }))[index]!;
+  const search = lazada.productCode;
+  const shopee = (await pricesOf(page, { channel: 'SHOPEE', search }))[0]!;
+  await page.goto(`/prices?view=SHOPEE&search=${search}`);
+  await input(page, shopee).fill(near(shopee, cents));
+  await tab(page, 'Lazada').click();
+  await expect(input(page, lazada)).toHaveValue('');
+  await input(page, lazada).fill(near(lazada, cents));
+  const go = await holdSaving(page, 'LAZADA');
+  await save(page).click();
+  await expect(input(page, lazada)).toBeDisabled();
+  await tab(page, 'Shopee').click();
+  await expect(bar(page)).toContainText('1 price changed on Shopee');
+  return { lazada, shopee, go, search };
+}
+
+test('what is undone on one channel while another is saved stays undone', async ({ page }) => {
+  const { lazada, shopee, go, search } = await startTwoChannels(page, 0, '77');
+  await expect(bar(page)).toContainText('Still saving on Lazada: 1 price');
+  await bar(page).getByRole('button', { name: 'Undo all' }).click();
+  await expect(bar(page)).toContainText('No changes');
+  go('send');
+  await said(page, 'we are sending it to Lazada');
+  await expect(bar(page)).toContainText('No changes');
+  await expect(bar(page)).not.toContainText('Lazada');
+  await expect(input(page, shopee)).toHaveValue('');
+  await tab(page, 'Lazada').click();
+  await expect(input(page, lazada)).toHaveValue(near(lazada, '77'));
+  await expect(bar(page)).toContainText('No changes');
+  await setPrices(page, 'LAZADA', [[lazada.productId, null]]);
+  expect((await pricesOf(page, { channel: 'SHOPEE', search }))[0]!.overrideMyr).toBeNull();
+});
+
+test('two channels are saved at once, and neither brings the other’s back', async ({ page }) => {
+  const { lazada, shopee, go, search } = await startTwoChannels(page, 1, '66');
+  const goShopee = await holdSaving(page, 'SHOPEE');
+  await save(page).click();
+  await expect(input(page, shopee)).toBeDisabled();
+  go('send');
+  await said(page, 'we are sending it to Lazada');
+  // That one is done, and this one isn't.
+  await expect(bar(page)).not.toContainText('Lazada');
+  await expect(input(page, shopee)).toBeDisabled();
+  await expect(bar(page)).toContainText('1 price changed on Shopee');
+  goShopee('send');
+  await said(page, 'we are sending it to Shopee');
+  await expect(bar(page)).toContainText('No changes');
+  await expect(bar(page)).not.toContainText('Lazada');
+  await expect(input(page, shopee)).toBeEnabled();
+  const [onLazada] = await pricesOf(page, { channel: 'LAZADA', search });
+  const [onShopee] = await pricesOf(page, { channel: 'SHOPEE', search });
+  expect(onLazada!.overrideMyr).toBe(near(lazada, '66'));
+  expect(onShopee!.overrideMyr).toBe(near(shopee, '66'));
+  await setPrices(page, 'LAZADA', [[lazada.productId, null]]);
+  await setPrices(page, 'SHOPEE', [[shopee.productId, null]]);
+});
+
+test('a save that fails on a channel no longer shown is said, and explained there', async ({ page }) => {
+  const { lazada, go } = await startTwoChannels(page, 2, '55');
+  go('fail');
+  await expect(bar(page).getByRole('alert')).toContainText('Saving on Lazada has stopped');
+  await expect(bar(page)).toContainText('1 price changed on Shopee');
+  await bar(page).getByRole('link', { name: 'Not saved yet on Lazada: 1 price' }).click();
+  await expect(bar(page).getByRole('alert')).toContainText('could not be reached');
+  await expect(input(page, lazada)).toBeEnabled();
+  await expect(input(page, lazada)).toHaveValue(near(lazada, '55'));
+});
+
+test('a list that was opened during a save shows what was saved', async ({ page }) => {
+  await logIn(page, 'operations');
+  const price = (await pricesOf(page, { channel: 'WEBSITE', search: 'Vietnam' }))[10]!;
+  await page.goto('/prices?view=WEBSITE&search=Vietnam');
+  await input(page, price).fill(near(price, '77'));
+  const go = await holdSaving(page, 'WEBSITE');
+  await save(page).click();
+  await page.getByLabel('Part of the code or name').fill(price.productCode);
+  await page.getByRole('button', { name: 'Search' }).click();
+  await expect(page.getByRole('row')).toHaveCount(2);
+  go('send');
+  await said(page, '1 price saved');
+  await expect(input(page, price)).toHaveValue(near(price, '77'));
+  await expect(row(page, price)).toContainText(`MYR ${near(price, '77')}`);
+  await setPrices(page, 'WEBSITE', [[price.productId, null]]);
+});
+
+test('prices are only sent again for a listing that is live', async ({ page }) => {
+  await logIn(page, 'operations');
+  const price = (await pricesOf(page, { channel: 'LAZADA', search: 'Singapore' }))[0]!;
+  const { id } = price.listing!;
+  const set = (status: string, push: string) =>
+    sql(`BEGIN; UPDATE "Listing" SET status = '${status}' WHERE id = '${id}';
+      UPDATE "ListingVariation" SET "pushStatus" = '${push}'
+        WHERE "listingId" = '${id}' AND "productId" = '${price.productId}'; COMMIT`);
+  await set('PUBLISHING', 'FAILED');
+  await page.goto(`/prices?view=LAZADA&search=${price.productCode}`);
+  await expect(row(page, price)).toContainText('Not taken');
+  await expect(row(page, price)).toContainText('Being published');
+  await expect(row(page, price).getByRole('button', { name: 'Send again' })).toHaveCount(0);
+  await set('LIVE', 'FAILED');
+  await page.reload();
+  await expect(row(page, price).getByRole('button', { name: 'Send again' })).toBeVisible();
+  await set('LIVE', 'SYNCED');
 });

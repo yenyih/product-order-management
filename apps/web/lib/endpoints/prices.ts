@@ -29,6 +29,8 @@ export interface PriceRow {
   /** Before the channel's fee. */
   marginMyr?: string;
   marginPct?: string | null;
+  /** When this page asked for it, to tell which of two answers about a product is the newer one. */
+  readAt: number;
 }
 
 export interface PriceFilters {
@@ -45,11 +47,16 @@ export interface PriceFilters {
 
 const PRICES = '/admin/prices';
 
+/** Whether it is what some page of the prices reads. */
+export const isPricesPath = (path: unknown) =>
+  typeof path === 'string' && path.startsWith(`${PRICES}?`);
+
 export const pricesPath = (filters: PriceFilters) => withQuery(PRICES, { ...filters });
 
 export async function readPrices(path: string): Promise<Page<PriceRow>> {
-  const { items, nextCursor } = await apiFetch<Page<Omit<PriceRow, 'id'>>>(path);
-  return { items: items.map((row) => ({ ...row, id: row.productId })), nextCursor };
+  const readAt = Date.now();
+  const { items, nextCursor } = await apiFetch<Page<Omit<PriceRow, 'id' | 'readAt'>>>(path);
+  return { items: items.map((row) => ({ ...row, id: row.productId, readAt })), nextCursor };
 }
 
 /** Null removes the override. */

@@ -1,6 +1,7 @@
 'use client';
 
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useSWRConfig } from 'swr';
 import { ActionArea } from '@/components/actions';
 import { type Column, DataTable } from '@/components/data-table';
 import { SelectField } from '@/components/field';
@@ -14,14 +15,14 @@ import type { Page } from '@/lib/api';
 import { CHANNELS, fieldErrors, optionsOf } from '@/lib/codes';
 import { type Choices, CHOICES } from '@/lib/endpoints/listings';
 import type { Channel } from '@/lib/endpoints/orders';
-import { type PriceRow, pricesPath, readPrices } from '@/lib/endpoints/prices';
+import { isPricesPath, type PriceRow, pricesPath, readPrices } from '@/lib/endpoints/prices';
 import { useCan } from '@/lib/permissions';
 import * as prices from '@/lib/price-edits';
 import { PUSH_STATUS } from '@/lib/price-texts';
 import { useApi } from '@/lib/use-api';
 import { useFilters } from '@/lib/use-filters';
 import { ListingCell, Override, PriceCell, ProductCell } from './price-cells';
-import { SaveBar } from './save-bar';
+import { SaveBar, type Saving } from './save-bar';
 
 const ALL_CHANNELS = Object.keys(CHANNELS) as Channel[];
 const NOTHING: Record<Channel, prices.Edits> = { WEBSITE: {}, SHOPEE: {}, LAZADA: {} };
@@ -38,26 +39,31 @@ export function PriceList() {
   const channel = ALL_CHANNELS.find((each) => each === get('view')) ?? 'WEBSITE';
   const search = get('search') ?? '';
   const choices = useApi<Choices>(CHOICES);
-  const page = useApi<Page<PriceRow>>(
-    pricesPath({
-      channel,
-      destination: get('destination'),
-      pushStatus: get('pushStatus'),
-      overridden: get('overridden'),
-      belowCost: get('belowCost'),
-      breach: get('breach'),
-      search,
-      cursor: get('cursor'),
-    }),
-    undefined,
-    readPrices,
-  );
+  const path = pricesPath({
+    channel,
+    destination: get('destination'),
+    pushStatus: get('pushStatus'),
+    overridden: get('overridden'),
+    belowCost: get('belowCost'),
+    breach: get('breach'),
+    search,
+    cursor: get('cursor'),
+  });
+  const page = useApi<Page<PriceRow>>(path, undefined, readPrices);
+  const reload = useReloadPrices(path, page.reload);
   // Kept here for every channel, so that neither a page, a filter nor a tab drops any.
   const [allEdits, setAllEdits] = useState(NOTHING);
-  // What is being sent must not change under it.
-  const [isSending, setIsSending] = useState(false);
+  const [saving, setSaving] = useState<Partial<Record<Channel, Saving>>>({});
   const edits = allEdits[channel];
-  const change = (next: prices.Edits) => setAllEdits({ ...allEdits, [channel]: next });
+  // From what is there by then: another channel may have changed meanwhile.
+  const change = (of: Channel, update: prices.Update) =>
+    setAllEdits((all) => ({ ...all, [of]: update(all[of]) }));
+  const [seen, setSeen] = useState<Page<PriceRow>>();
+  if (page.data !== seen) {
+    setSeen(page.data);
+    const rows = page.data?.items;
+    if (rows) change(channel, (now) => prices.withRead(now, rows));
+  }
 
   const columns: Column<PriceRow>[] = [
     { head: 'Product', cell: (row) => <ProductCell row={row} /> },
@@ -65,14 +71,20 @@ export function PriceList() {
       head: 'Override (MYR)',
       cell: (row) =>
         canEdit ? (
-          <Override row={row} edits={edits} isFrozen={isSending} onChange={change} />
+          <Override
+            row={prices.rowOf(edits, row)}
+            edit={edits[row.productId]}
+            // What is being sent must not change under it.
+            isFrozen={saving[channel] === 'sending'}
+            onChange={(update) => change(channel, update)}
+          />
         ) : (
           row.overrideMyr && <Money value={row.overrideMyr} currency="MYR" />
         ),
     },
     {
       head: 'Price',
-      cell: (row) => <PriceCell row={row} edit={edits[row.productId]} channel={channel} />,
+      cell: (row) => <PriceCell row={prices.rowOf(edits, row)} edit={edits[row.productId]} channel={channel} />,
     },
     {
       head: 'Default',
@@ -92,7 +104,7 @@ export function PriceList() {
     />
   );
   return (
-    <ActionArea reload={page.reload}>
+    <ActionArea reload={reload}>
       <PageHead title="Prices">
         <Tabs
           label="Channel"
@@ -142,22 +154,42 @@ export function PriceList() {
             // The edits are kept above the page, the filters and the channel.
             staysWithQuery
           />
-          <SaveBar
-            // Its errors are about one channel.
-            key={channel}
-            channel={channel}
-            edits={edits}
-            onChange={change}
-            onSending={setIsSending}
-            others={ALL_CHANNELS.filter((each) => each !== channel).flatMap((each) => {
-              const { length } = prices.pendingOf(allEdits[each]);
-              return length > 0 ? [{ channel: each, changes: length }] : [];
-            })}
-          />
+          {/* One for each channel, as each saves by itself, also while another one is shown. */}
+          {ALL_CHANNELS.map((own) => (
+            <SaveBar
+              key={own}
+              channel={own}
+              isShown={own === channel}
+              edits={allEdits[own]}
+              onChange={(update) => change(own, update)}
+              onSaving={(state) => setSaving((all) => ({ ...all, [own]: state }))}
+              others={ALL_CHANNELS.filter((each) => each !== own).flatMap((each) => {
+                const { length } = prices.pendingOf(allEdits[each]);
+                return length > 0 ? [{ channel: each, changes: length, saving: saving[each] }] : [];
+              })}
+            />
+          ))}
         </>
       )}
     </ActionArea>
   );
+}
+
+/**
+ * Reads the list again that is shown by then, which can be another one than when a save began. All
+ * others that were read before are forgotten, as they may have prices from before it.
+ */
+function useReloadPrices<T>(path: string, reload: () => Promise<T>): () => Promise<T> {
+  const { mutate } = useSWRConfig();
+  const shown = useRef({ path, reload });
+  useEffect(() => {
+    shown.current = { path, reload };
+  }, [path, reload]);
+  return useCallback(async () => {
+    const now = shown.current;
+    await mutate((key) => isPricesPath(key) && key !== now.path, undefined, { revalidate: true });
+    return shown.current.reload();
+  }, [mutate]);
 }
 
 /** Only if the API sends them. */

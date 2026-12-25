@@ -1,19 +1,24 @@
 'use client';
 
 import Link from 'next/link';
-import { useState } from 'react';
-import { ActionArea } from '@/components/actions';
+import { useCallback, useState } from 'react';
+import { ActionArea, ActionForm } from '@/components/actions';
 import { LimitMeters } from '@/components/limit-meters';
 import { ListingTable } from '@/components/listing-grid';
 import { Loaded } from '@/components/loaded';
 import { LookAgain } from '@/components/look-again';
-import { PageHead, Panel } from '@/components/panel';
-import { StatusBadge } from '@/components/values';
+import { Facts, PageHead, Panel } from '@/components/panel';
+import { StatusBadge, Time } from '@/components/values';
 import { channelName } from '@/lib/codes';
-import { type Listing, listingPath } from '@/lib/endpoints/listings';
-import { LISTING_STATUS, PRODUCT_TYPES } from '@/lib/listing-texts';
+import { type Listing, listingCalls, listingPath } from '@/lib/endpoints/listings';
+import { LISTING_STATUS, marketplaceState, PRODUCT_TYPES } from '@/lib/listing-texts';
+import { useCan } from '@/lib/permissions';
 import { useApi } from '@/lib/use-api';
 import { ListingBuilder } from '../listing-builder';
+import { ListingState } from '../listing-state';
+import { PriceTroubles } from './price-troubles';
+import { TitleForm } from './title-form';
+import { WholeListing } from './whole-listing';
 
 export function ListingPage({ id }: { id: string }) {
   const listing = useApi<Listing>(listingPath(id));
@@ -28,11 +33,18 @@ export function ListingPage({ id }: { id: string }) {
   );
 }
 
+type Mode = 'EVERYTHING' | 'TITLE' | 'NOTHING';
+const modeOf = ({ actions }: Listing): Mode =>
+  actions.includes('EDIT') ? 'EVERYTHING' : actions.includes('EDIT_TITLE') ? 'TITLE' : 'NOTHING';
+
 function ListingView({ listing }: { listing: Listing }) {
   const { title, status, channel, destination, productType, limits } = listing;
   const [isUnsaved, setIsUnsaved] = useState(false);
   // If someone else publishes or archives it meanwhile, what was entered here stays to be seen.
-  const canEdit = listing.actions.includes('EDIT') || isUnsaved;
+  const now = modeOf(listing);
+  const [mode, setMode] = useState(now);
+  if (mode !== now && !isUnsaved) setMode(now);
+  const drop = useCallback(() => setIsUnsaved(false), []);
   return (
     <>
       <PageHead title={title}>
@@ -42,8 +54,9 @@ function ListingView({ listing }: { listing: Listing }) {
         </span>
       </PageHead>
       <div className="space-y-4">
+        {(listing.marketplace !== null || listing.limitBreach) && <Standing listing={listing} />}
         <Panel title={status === 'DRAFT' ? 'Draft' : 'Products and limits'}>
-          {canEdit ? (
+          {mode === 'EVERYTHING' ? (
             <ListingBuilder
               about={{ channel, destination, productType }}
               limits={limits}
@@ -52,15 +65,66 @@ function ListingView({ listing }: { listing: Listing }) {
             />
           ) : (
             <div className="space-y-4">
+              {mode === 'TITLE' && <TitleForm listing={listing} onUnsaved={setIsUnsaved} />}
               <Contents listing={listing} />
             </div>
           )}
         </Panel>
+        <WholeListing listing={listing} isUnsaved={isUnsaved} onArchived={drop} />
         <Panel title={status === 'DRAFT' ? 'What buyers will read' : 'What buyers read'}>
           <p className="max-w-3xl whitespace-pre-line">{listing.description}</p>
         </Panel>
       </div>
     </>
+  );
+}
+
+/** How it stands at the marketplace, and what can be done about that. */
+function Standing({ listing }: { listing: Listing }) {
+  const { id, channel, status, marketplace, actions } = listing;
+  const canEdit = useCan('listings.edit');
+  const state = marketplaceState(listing);
+  const there = channelName(channel);
+  return (
+    <Panel title={channel === 'WEBSITE' ? 'On the website' : `At ${there}`}>
+      <div className="space-y-3">
+        <ListingState
+          listing={listing}
+          hasOldPrices={listing.variations.some(({ push }) => push && push.status !== 'SYNCED')}
+        />
+        {listing.limitBreach && (
+          <p className="max-w-3xl">
+            Its prices have to come back within the limit. Or sell its products in a new listing.
+          </p>
+        )}
+        {state?.advice && (
+          <p className="max-w-3xl">
+            {state.needsStaff && !canEdit && marketplace?.status === 'FAILED'
+              ? 'Operations or an admin settles this.'
+              : state.advice}
+          </p>
+        )}
+        {marketplace?.status === 'PENDING' && (
+          <p className="text-muted">This page looks again every few seconds, for 10 minutes.</p>
+        )}
+        <PriceTroubles listing={listing} />
+        <Facts
+          facts={[
+            [`Item at ${there}`, marketplace?.itemId],
+            ['Changed', <Time key="changed" value={listing.updatedAt} />],
+          ]}
+        />
+        {actions.includes('SYNC') && (
+          <ActionForm
+            submit={status === 'PUBLISHING' ? 'Try again' : `Tell ${there} again`}
+            onSubmit={async () => {
+              await listingCalls(id).sync();
+              return `We are telling ${there} again. This page shows how it went.`;
+            }}
+          />
+        )}
+      </div>
+    </Panel>
   );
 }
 

@@ -119,6 +119,8 @@ export interface ListingFilters {
   /** A part of the title. */
   search?: string;
   breach?: string;
+  /** How it stands at its marketplace. */
+  marketplace?: string;
   cursor?: string;
 }
 

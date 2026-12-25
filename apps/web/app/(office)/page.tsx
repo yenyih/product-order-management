@@ -1,6 +1,8 @@
-import { redirect } from 'next/navigation';
+import type { Metadata } from 'next';
+import { Dashboard } from './dashboard';
 
-/** The dashboard comes here. Until then the orders are the start page. */
+export const metadata: Metadata = { title: 'Dashboard' };
+
 export default function StartPage() {
-  redirect('/orders');
+  return <Dashboard />;
 }

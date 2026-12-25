@@ -14,6 +14,7 @@ test('Operations buys again after a purchase failed', async ({ page }) => {
   const order = await placeOrder({ status: 'NEEDS_ATTENTION' });
 
   await logIn(page, 'operations');
+  await page.getByRole('link', { name: 'Orders' }).click();
   await page.getByLabel('Full order number or email').fill(order.orderNumber);
   await page.getByRole('button', { name: 'Search' }).click();
   // Other tests have failed purchases too.

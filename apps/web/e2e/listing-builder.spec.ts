@@ -713,6 +713,14 @@ test('the list is filtered by whether it is over a limit', async ({ page }) => {
   await expect(link).toBeVisible();
   await expect(page.getByRole('row')).toHaveCount(2);
   await sql(`UPDATE "Listing" SET "limitBreach" = false WHERE id = '${id}'`);
+
+  // As the dashboard leads to it.
+  await sql(`UPDATE "Listing" SET "marketplaceStatus" = 'FAILED' WHERE id = '${id}'`);
+  await page.getByLabel('Over a limit').selectOption({ label: 'All' });
+  await page.getByLabel('At its marketplace').selectOption({ label: 'Has a problem' });
+  await expect(page.getByRole('row')).toHaveCount(2);
+  await expect(link).toBeVisible();
+  await sql(`UPDATE "Listing" SET "marketplaceStatus" = 'SYNCED' WHERE id = '${id}'`);
 });
 
 test('the focus goes to what was done, also if a later look overtakes the reading after it', async ({

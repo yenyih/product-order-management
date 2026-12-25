@@ -1,5 +1,11 @@
 import { expect, type Page, test } from '@playwright/test';
-import { admin, logIn, mock, placeOrder, requestRefund } from './helpers.ts';
+import { admin, logIn as logInFirst, mock, placeOrder, requestRefund, type Role } from './helpers.ts';
+
+/** Most of these are about the orders, whose list has every kind of filter. */
+async function logIn(page: Page, role: Role): Promise<void> {
+  await logInFirst(page, role);
+  await page.goto('/orders');
+}
 
 // What every list, dialog and form has in common: filters, focus and what went wrong.
 

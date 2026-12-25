@@ -221,9 +221,11 @@ test('leaving with unsaved prices asks first, but not for another page of the li
   await logIn(page, 'operations');
   await page.getByRole('link', { name: 'Prices' }).click();
   await page.getByRole('link', { name: 'Lazada' }).click();
-  await expect(page.getByRole('row').nth(1)).toBeVisible();
+  // Until then the prices of the website are still there.
+  await expect(page.getByLabel('At Lazada')).toBeVisible();
   const field = page.getByRole('row').nth(1).getByRole('textbox');
   await field.fill('321');
+  await expect(bar(page)).toContainText('1 price changed on Lazada');
   const dialog = page.getByRole('dialog', { name: 'Leave without saving?' });
   await page.getByRole('link', { name: 'Next page' }).click();
   await expect(page.getByRole('link', { name: 'First page' })).toBeVisible();

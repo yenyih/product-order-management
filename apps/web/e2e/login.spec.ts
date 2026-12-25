@@ -36,7 +36,7 @@ for (const next of ['//evil.example/orders', '/\\evil.example', 'https://evil.ex
     await page.getByLabel('Email').fill(loginOf('finance').email);
     await page.getByLabel('Password').fill(loginOf('finance').password);
     await page.getByRole('button', { name: 'Log in' }).click();
-    await expect(page.getByRole('heading', { name: 'Orders' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Dashboard' })).toBeVisible();
     expect(new URL(page.url()).origin).toBe(process.env.E2E_WEB_URL);
     expect(left.filter((host) => host.includes('evil'))).toEqual([]);
   });
@@ -64,12 +64,14 @@ test('too many failed logins say when to try again', async ({ page }) => {
 test('the menu shows who is logged in', async ({ page }) => {
   await logIn(page, 'admin');
   await expect(page.getByRole('navigation', { name: 'Main' }).getByRole('link')).toHaveText([
+    'Dashboard',
     'Orders',
+    'Refunds',
+    'Failed imports',
     'Listings',
     'Prices',
     'Catalogue',
-    'Refunds',
-    'Failed imports',
+    'Reports',
     'Settings',
     'Users',
     'Audit log',

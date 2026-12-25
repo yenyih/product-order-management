@@ -69,6 +69,8 @@ const COLUMNS: Column<ListingRow>[] = [
   { head: 'Changed (MYT)', cell: ({ updatedAt }) => <Time value={updatedAt} bare /> },
 ];
 
+/** What we last told the marketplace about the listing. Its prices have a state of their own. */
+const MARKETPLACE = { FAILED: 'Has a problem', PENDING: 'Being told', SYNCED: 'Told' };
 // "No" is every other listing: also drafts.
 const OVER_LIMIT = { true: 'Yes', false: 'No' };
 
@@ -84,6 +86,7 @@ export function ListingList() {
       productType: get('productType'),
       status: get('status'),
       breach: get('breach'),
+      marketplace: get('marketplace'),
       search,
       cursor: get('cursor'),
     }),
@@ -126,6 +129,7 @@ export function ListingList() {
         )}
         {select('productType', 'Type', optionsOf(PRODUCT_TYPES, 'All'))}
         {select('status', 'Status', optionsOf(LISTING_STATUS, 'All'))}
+        {select('marketplace', 'At its marketplace', optionsOf(MARKETPLACE, 'All'))}
         {select('breach', 'Over a limit', optionsOf(OVER_LIMIT, 'All'))}
       </FilterBar>
       <DataTable

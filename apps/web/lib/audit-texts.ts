@@ -162,6 +162,10 @@ const partsText = (value: object, names: Names): string =>
     })
     .join(', ');
 
+const ORDER = Object.keys(FIELDS);
+/** As in FIELDS, after those that need no text there: the database keeps no order. */
+const byField = (a: string, b: string) => ORDER.indexOf(a) - ORDER.indexOf(b);
+
 export interface Change {
   label: string;
   before?: string;
@@ -175,7 +179,7 @@ export interface Change {
 export function changesOf(before: unknown, after: unknown, names: Names): Change[] {
   const old = Object(before) as Record<string, unknown>;
   const now = Object(after) as Record<string, unknown>;
-  return [...new Set([...Object.keys(old), ...Object.keys(now)])].flatMap((name) => {
+  return [...new Set([...Object.keys(old), ...Object.keys(now)])].sort(byField).flatMap((name) => {
     const texts = {
       before: valueText(name, old[name], names),
       after: valueText(name, now[name], names),

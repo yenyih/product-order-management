@@ -1,11 +1,15 @@
 /** The API sends money as text, such as "1234.50". It stays text: this only sets it in type. */
-export function formatMoney(value: string, currency: 'MYR' | 'USD'): string {
+export const formatMoney = (value: string, currency: 'MYR' | 'USD'): string =>
+  `${currency} ${formatAmount(value)}`;
+
+/** As `formatMoney`, for a table whose headings have the currency. */
+export function formatAmount(value: string): string {
   const match = /^(-?)(\d+)(\.\d+)?$/.exec(value);
   // Shown as it is rather than wrong.
-  if (!match) return `${currency} ${value}`;
+  if (!match) return value;
   const [, sign, whole, decimals = ''] = match;
   const grouped = whole!.replace(/\B(?=(\d{3})+$)/g, ',');
-  return `${currency} ${sign ? '−' : ''}${grouped}${decimals}`;
+  return `${sign ? '−' : ''}${grouped}${decimals}`;
 }
 
 const MALAYSIA = new Intl.DateTimeFormat('en-GB', {

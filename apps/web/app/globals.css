@@ -7,6 +7,9 @@
   --color-accent-soft: var(--color-blue-50);
   --color-line: var(--color-slate-200);
   --color-muted: var(--color-slate-600);
+  /* Charts: one hue, as an estimate is the same thing as a final figure, only less certain. */
+  --color-chart: #257de0;
+  --color-chart-soft: #84b9f3;
   --font-sans:
     ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
 }

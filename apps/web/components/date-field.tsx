@@ -15,10 +15,16 @@ const problemWith = (day: string) =>
 export function DateField({
   label,
   value,
+  error,
+  isRequired = false,
   onChange,
 }: {
   label: string;
   value: string;
+  /** What the API found wrong with it. */
+  error?: string;
+  /** There always is one: emptying the field gives nothing out, and Escape brings `value` back. */
+  isRequired?: boolean;
   onChange: (day: string) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
@@ -38,18 +44,21 @@ export function DateField({
     isTyping.current = false;
     const { value: day, validity } = input.current!;
     // Something is in it, but it is no date: it says nothing to filter by.
-    const wrong = validity.badInput ? 'Enter the whole date, or clear it.' : problemWith(day);
+    const isPart = validity.badInput || (isRequired && !day);
+    const howOn = isRequired ? 'Enter the whole date.' : 'Enter the whole date, or clear it.';
+    const wrong = isPart ? howOn : problemWith(day);
     setProblem(wrong);
     if (!wrong && day !== value) onChange(day);
   };
   const clear = () => {
     isTyping.current = false;
+    const next = isRequired ? value : '';
     // Also empties a half typed date, for which the input has no value yet.
-    input.current!.value = '';
+    input.current!.value = next;
     input.current!.focus();
-    setDraft('');
+    setDraft(next);
     setProblem(undefined);
-    if (value) onChange('');
+    if (value !== next) onChange(next);
   };
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key === 'Enter') {
@@ -71,7 +80,7 @@ export function DateField({
         min="2000-01-01"
         max="2099-12-31"
         value={draft}
-        error={problem}
+        error={problem ?? error}
         onChange={(day) => {
           setDraft(day);
           setProblem(undefined);
@@ -82,7 +91,7 @@ export function DateField({
         onBlur={apply}
       />
       {/* On the label's line, so that nothing moves when it comes and goes. */}
-      {(draft || value || problem) && (
+      {!isRequired && (draft || value || problem) && (
         <button
           type="button"
           aria-label={`Clear ${label}`}

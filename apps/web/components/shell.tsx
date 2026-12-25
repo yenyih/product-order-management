@@ -70,7 +70,7 @@ function SideBar() {
           <ul className="space-y-0.5">
             {NAVIGATION.filter(({ permission }) => staff.permissions.includes(permission)).map(
               ({ href, text }) => {
-                const isHere = pathname === href || pathname.startsWith(`${href}/`);
+                const isHere = pathname === href || (href !== '/' && pathname.startsWith(`${href}/`));
                 return (
                   <li key={href}>
                     <Link

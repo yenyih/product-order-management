@@ -310,6 +310,8 @@ const PLAIN: [message: RegExp, plain: string][] = [
   [/^Use text with at most 6 decimals.*/, 'Enter a number such as 4.05'],
   [/^Too small: expected string to have >=(\d+) characters$/, 'Use at least $1 characters'],
   [/^Too big: expected \w+ to be <=?([\d.]+)$/, 'Use $1 or less'],
+  [/^Is before from$/, 'This day is before the first one'],
+  [/^The period has more than (\d+) days$/, 'A report covers at most $1 days'],
 ];
 
 const inPlainWords = (message: string): string => {

@@ -6,7 +6,7 @@ import { admin, logIn, placeOrder, placeShopeeOrder, PRODUCT } from './helpers.t
 
 test('a price that breaks 7× names both variations, and is sent once it fits', async ({ page }) => {
   await logIn(page, 'operations');
-  await page.getByRole('link', { name: 'Prices' }).click();
+  await page.getByRole('link', { name: 'Prices', exact: true }).click();
   await page.getByRole('link', { name: 'Shopee' }).click();
   // The dearest of its listing, which sells from MYR 17.28 to MYR 113.88.
   await page.getByLabel('Destination').selectOption({ label: 'China' });
@@ -70,7 +70,7 @@ test('the profit of Shopee, and a CSV with the same total', async ({ page }) => 
       { timeout: 30_000 },
     )
     .toBeGreaterThan(0);
-  await page.getByRole('link', { name: 'Reports' }).click();
+  await page.getByRole('link', { name: 'Reports', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Profit by day' })).toBeVisible();
   await page.getByLabel('A row for each').selectOption({ label: 'Channel' });
   await expect(page.getByRole('row').filter({ hasText: 'Website' })).toBeVisible();
@@ -156,7 +156,7 @@ test('best sellers and refund rates, and the figures of a day by keyboard', asyn
 
 test('Finance can’t open the settings, and Operations not the reports', async ({ page, browser }) => {
   await logIn(page, 'finance');
-  await expect(page.getByRole('link', { name: 'Settings' })).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Settings', exact: true })).toHaveCount(0);
   await page.goto('/settings');
   await expect(page.getByText('Only admins see and change the settings.')).toBeVisible();
   await expect(admin(page, '/admin/settings')).rejects.toThrow('answered 403');
@@ -164,7 +164,7 @@ test('Finance can’t open the settings, and Operations not the reports', async 
   const context = await browser.newContext();
   const other = await context.newPage();
   await logIn(other, 'operations');
-  await expect(other.getByRole('link', { name: 'Reports' })).toHaveCount(0);
+  await expect(other.getByRole('link', { name: 'Reports', exact: true })).toHaveCount(0);
   await other.goto('/reports');
   await expect(other.getByText('Only Finance and admins see the reports.')).toBeVisible();
   await context.close();

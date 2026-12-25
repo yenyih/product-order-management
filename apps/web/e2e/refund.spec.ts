@@ -9,7 +9,7 @@ test('an admin settles a website refund, and the buyer can no longer see its QR 
   await requestRefund(order, [order.unitIds[0]!]);
 
   await logIn(page, 'admin');
-  await page.getByRole('link', { name: 'Refunds' }).click();
+  await page.getByRole('link', { name: 'Refunds', exact: true }).click();
   // The list of orders has a link with this number too.
   await expect(page.getByRole('heading', { name: 'Refunds' })).toBeVisible();
   await page.getByRole('link', { name: order.orderNumber }).click();

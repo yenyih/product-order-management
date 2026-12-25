@@ -75,7 +75,7 @@ const publish = (page: Page) => page.getByRole('button', { name: 'Publish', exac
 
 test('a listing is archived, built anew within the limits, and published', async ({ page }) => {
   await logIn(page, 'operations');
-  await page.getByRole('link', { name: 'Listings' }).click();
+  await page.getByRole('link', { name: 'Listings', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Listings' })).toBeVisible();
   await page.getByLabel('Channel').selectOption('SHOPEE');
   await page.getByLabel('Destination').selectOption({ label: 'Thailand' });
@@ -351,7 +351,7 @@ test('an archived listing that may still sell stands out until Shopee took it of
 
 test('Finance sees listings, and changes nothing', async ({ page }) => {
   await logIn(page, 'finance');
-  await page.getByRole('link', { name: 'Listings' }).click();
+  await page.getByRole('link', { name: 'Listings', exact: true }).click();
   await expect(page.getByRole('row').nth(1)).toBeVisible();
   await expect(page.getByRole('link', { name: 'New listing' })).toHaveCount(0);
   const { id } = await find(page, 'WEBSITE', 'China Daily eSIM, 1–30 Days');
@@ -368,13 +368,13 @@ test('leaving with unsaved changes asks first', async ({ page }) => {
   await logIn(page, 'operations');
   const from = await detail(page, (await find(page, 'LAZADA', 'China Data Plan 1–50GB, 3–30 Days')).id);
   const id = await copyOf(page, from, 'LAZADA', `Draft ${randomUUID().slice(0, 8)}`);
-  await page.getByRole('link', { name: 'Listings' }).click();
+  await page.getByRole('link', { name: 'Listings', exact: true }).click();
   await page.getByRole('link', { name: (await detail(page, id)).title }).click();
   const title = page.getByLabel('Title', { exact: true });
   await title.fill('Not saved');
   const dialog = page.getByRole('dialog', { name: 'Leave without saving?' });
 
-  await page.getByRole('link', { name: 'Orders' }).click();
+  await page.getByRole('link', { name: 'Orders', exact: true }).click();
   await dialog.getByRole('button', { name: 'Stay' }).click();
   await expect(title).toHaveValue('Not saved');
   await page.goBack();
@@ -398,7 +398,7 @@ test('leaving with unsaved changes asks first', async ({ page }) => {
   const before = await title.inputValue();
   await title.fill('Changed');
   await title.fill(before);
-  await page.getByRole('link', { name: 'Orders' }).click();
+  await page.getByRole('link', { name: 'Orders', exact: true }).click();
   await expect(page).toHaveURL(/\/orders$/);
 });
 

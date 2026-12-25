@@ -37,7 +37,7 @@ test('a new rate shows what it would change, and a colleague’s newer one is no
   browser,
 }) => {
   await logIn(page, 'admin');
-  await page.getByRole('link', { name: 'Settings' }).click();
+  await page.getByRole('link', { name: 'Settings', exact: true }).click();
   await expect(save(page)).toBeDisabled();
   await rate(page).fill('4.1');
   // At least all but the few overrides that other tests have made.
@@ -62,7 +62,7 @@ test('a new rate shows what it would change, and a colleague’s newer one is no
   await said(page, 'Saved. The website has the new prices');
   expect((await settingsOf(page)).pricing).toMatchObject({ markup: '1.5', usdMyrRate: '4.1' });
   // Nothing is left to be asked about.
-  await page.getByRole('link', { name: 'Orders' }).click();
+  await page.getByRole('link', { name: 'Orders', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Orders' })).toBeVisible();
 });
 

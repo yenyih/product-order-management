@@ -21,7 +21,7 @@ test('a user is added, changed, and logged out at once when disabled; the audit 
   const name = `Aisyah ${id}`;
   const email = `${id}@example.com`;
   await logIn(page, 'admin');
-  await page.getByRole('link', { name: 'Users' }).click();
+  await page.getByRole('link', { name: 'Users', exact: true }).click();
   await page.getByRole('button', { name: 'New user' }).click();
   await dialog(page).getByLabel('Name').fill(name);
   await dialog(page).getByLabel('Email').fill('admin@example.com');
@@ -38,8 +38,8 @@ test('a user is added, changed, and logged out at once when disabled; the audit 
   const context = await browser.newContext();
   const theirs = await context.newPage();
   await logInAs(theirs, email, 'a first password');
-  await expect(theirs.getByRole('link', { name: 'Orders' })).toBeVisible();
-  await expect(theirs.getByRole('link', { name: 'Users' })).toHaveCount(0);
+  await expect(theirs.getByRole('link', { name: 'Orders', exact: true })).toBeVisible();
+  await expect(theirs.getByRole('link', { name: 'Users', exact: true })).toHaveCount(0);
 
   const row = page.getByRole('row').filter({ hasText: email });
   await row.getByRole('button', { name: `Disable ${name}` }).click();
@@ -47,7 +47,7 @@ test('a user is added, changed, and logged out at once when disabled; the audit 
   await said(page, `${name} can no longer log in.`);
   await expect(row).toContainText('Disabled');
   // Whatever they do next leads to the login, which does not let them in.
-  await theirs.getByRole('link', { name: 'Listings' }).click();
+  await theirs.getByRole('link', { name: 'Listings', exact: true }).click();
   await expect(theirs).toHaveURL(/\/login\?next=%2Flistings$/);
   await logInAs(theirs, email, 'a first password');
   await expect(theirs.getByRole('main').getByRole('alert')).toBeVisible();
@@ -95,7 +95,7 @@ test('the audit log is filtered, and names the system', async ({ page }) => {
   await sql(`INSERT INTO "AuditLog" (action, entity, "entityId", after)
     SELECT 'listing.refused', 'Listing', id, '{"reason": "The title is too long"}' FROM "Listing" LIMIT 1`);
   await logIn(page, 'admin');
-  await page.getByRole('link', { name: 'Audit log' }).click();
+  await page.getByRole('link', { name: 'Audit log', exact: true }).click();
   await page.getByLabel('About').selectOption({ label: 'Listing' });
   const row = page.getByRole('row').filter({ hasText: 'The title is too long' });
   await expect(row).toContainText('System');

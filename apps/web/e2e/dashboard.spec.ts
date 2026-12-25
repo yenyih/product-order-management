@@ -8,7 +8,7 @@ for (const role of ['admin', 'operations', 'finance'] as const) {
     await sql(`UPDATE "Listing" SET "limitBreach" = true WHERE id =
       (SELECT id FROM "Listing" WHERE channel = 'LAZADA' AND status = 'LIVE' ORDER BY id LIMIT 1)`);
     await logIn(page, role);
-    await page.getByRole('link', { name: 'Dashboard' }).click();
+    await page.getByRole('link', { name: 'Dashboard', exact: true }).click();
     const waiting = page
       .locator('section')
       .filter({ has: page.getByRole('heading', { name: 'Waiting for someone' }) });

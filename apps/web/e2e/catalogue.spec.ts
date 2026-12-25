@@ -8,7 +8,7 @@ test('an admin checks the catalogue, and sees the cost that has changed', async 
   ).trim();
   await sql(`UPDATE "ProviderProduct" SET "netPriceUsd" = "netPriceUsd" + 0.01 WHERE "productCode" = '${code}'`);
   await logIn(page, 'admin');
-  await page.getByRole('link', { name: 'Catalogue' }).click();
+  await page.getByRole('link', { name: 'Catalogue', exact: true }).click();
   // The worker has read it when it started.
   await expect(page.getByText(/Last checked with the provider: \d/)).toBeVisible();
   await page.getByRole('button', { name: 'Check now' }).click();

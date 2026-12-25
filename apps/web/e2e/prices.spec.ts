@@ -47,7 +47,7 @@ test('prices of two pages are changed, one is undone, and the rest is saved as o
   page,
 }) => {
   await logIn(page, 'operations');
-  await page.getByRole('link', { name: 'Prices' }).click();
+  await page.getByRole('link', { name: 'Prices', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Prices' })).toBeVisible();
   await page.getByRole('link', { name: 'Lazada' }).click();
   await page.getByLabel('Destination').selectOption({ label: 'China' });
@@ -219,7 +219,7 @@ test('a lost connection and a colleague leave what was typed, and are named', as
 
 test('leaving with unsaved prices asks first, but not for another page of the list', async ({ page }) => {
   await logIn(page, 'operations');
-  await page.getByRole('link', { name: 'Prices' }).click();
+  await page.getByRole('link', { name: 'Prices', exact: true }).click();
   await page.getByRole('link', { name: 'Lazada' }).click();
   // Until then the prices of the website are still there.
   await expect(page.getByLabel('At Lazada')).toBeVisible();
@@ -241,7 +241,7 @@ test('leaving with unsaved prices asks first, but not for another page of the li
   await dialog.getByRole('button', { name: 'Stay' }).click();
   await expect(page).toHaveURL(/\/prices$/);
   await expect(bar(page)).toContainText('Not saved yet on Lazada: 1 price');
-  await page.getByRole('link', { name: 'Orders' }).click();
+  await page.getByRole('link', { name: 'Orders', exact: true }).click();
   await dialog.getByRole('button', { name: 'Leave' }).click();
   await expect(page.getByRole('heading', { name: 'Orders' })).toBeVisible();
 });

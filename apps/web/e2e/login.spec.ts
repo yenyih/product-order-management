@@ -67,6 +67,7 @@ test('the menu shows who is logged in', async ({ page }) => {
     'Orders',
     'Listings',
     'Prices',
+    'Catalogue',
     'Refunds',
     'Failed imports',
   ]);

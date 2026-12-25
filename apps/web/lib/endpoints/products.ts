@@ -18,8 +18,17 @@ export interface Product {
   costUsd?: string;
 }
 
-export const productsPath = (query: { search?: string; onSale?: string; limit?: string }) =>
-  withQuery('/admin/products', query);
+export const productsPath = (query: {
+  search?: string;
+  onSale?: string;
+  destination?: string;
+  productType?: string;
+  channel?: string;
+  /** Whether no listing of the channel sells it. */
+  unlisted?: string;
+  cursor?: string;
+  limit?: string;
+}) => withQuery('/admin/products', query);
 
 /** As one channel sells it. */
 export interface OfferedProduct extends Product {
@@ -27,6 +36,9 @@ export interface OfferedProduct extends Product {
   /** Which listing sells it there now, or is being published with it. */
   listing: { id: string; title: string; status: string } | null;
 }
+
+/** The rest only if a channel was asked for. */
+export type ProductRow = Product & Partial<OfferedProduct>;
 
 /** For `readOffered`: every product of one destination and type. */
 export const offeredPath = (query: {

@@ -5,6 +5,7 @@ export const NAVIGATION: { href: string; text: string; permission: Permission }[
   { href: '/orders', text: 'Orders', permission: 'orders.view' },
   { href: '/listings', text: 'Listings', permission: 'listings.view' },
   { href: '/prices', text: 'Prices', permission: 'listings.view' },
+  { href: '/catalogue', text: 'Catalogue', permission: 'listings.view' },
   { href: '/refunds', text: 'Refunds', permission: 'orders.view' },
   { href: '/failed-imports', text: 'Failed imports', permission: 'orders.view' },
 ];

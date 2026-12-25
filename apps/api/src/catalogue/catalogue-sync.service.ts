@@ -66,6 +66,18 @@ export class CatalogueSync {
     return this.run(now, until!, actorId);
   }
 
+  /** `checkedAt` is about the last run that worked, and `failedAt` about a later one that didn't. */
+  async state(): Promise<{ checkedAt: Date | null; failedAt: Date | null; isChecking: boolean }> {
+    const now = await this.clock.now(this.db);
+    const row = await this.db.syncCursor.findUnique({ where: { source: SOURCE } });
+    return {
+      // Before the first one it is the beginning of time.
+      checkedAt: row && row.lastPolledAt.getTime() > 0 ? row.lastPolledAt : null,
+      failedAt: row?.failedAt ?? null,
+      isChecking: row?.leasedUntil ? row.leasedUntil > now : false,
+    };
+  }
+
   /** Null if another run is going on, or `due` doesn't match. */
   private async lease(now: Date, due: Prisma.SyncCursorWhereInput): Promise<Date | null> {
     await this.db.syncCursor.createMany({

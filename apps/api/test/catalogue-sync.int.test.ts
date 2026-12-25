@@ -405,3 +405,76 @@ describe('POST /admin/catalogue/sync', () => {
     expect((await start(await signIn(testApp.app, db, 'FINANCE'))).status).toBe(403);
   });
 });
+
+describe('GET /admin/catalogue', () => {
+  const read = async (staff = admin) => {
+    const { status, body } = await staff.get('/admin/catalogue');
+    expect(status).toBe(200);
+    return body as { checkedAt: string | null; failedAt: string | null; isChecking: boolean };
+  };
+
+  it('says when the provider was last asked, and how that went', async () => {
+    expect(await read()).toEqual({ checkedAt: null, failedAt: null, isChecking: false });
+    await runAt(0);
+    const { lastPolledAt } = (await cursor())!;
+    const operations = await signIn(testApp.app, db, 'OPERATIONS');
+    expect(await read(operations)).toEqual({
+      checkedAt: lastPolledAt.toISOString(),
+      failedAt: null,
+      isChecking: false,
+    });
+
+    listed.splice(0);
+    vi.spyOn(Logger.prototype, 'error').mockImplementation(() => {});
+    await runAt(25 * HOUR);
+    const { failedAt } = (await cursor())!;
+    expect(await read()).toEqual({
+      checkedAt: lastPolledAt.toISOString(),
+      failedAt: failedAt!.toISOString(),
+      isChecking: false,
+    });
+  });
+
+  it('has no time for a first run that failed or is still going on', async () => {
+    const start = (data: object) =>
+      db.syncCursor.create({ data: { source: SOURCE, lastPolledAt: new Date(0), ...data } });
+    await start({ leasedUntil: new Date(Date.now() + HOUR) });
+    expect(await read()).toEqual({ checkedAt: null, failedAt: null, isChecking: true });
+  });
+});
+
+describe('GET /admin/catalogue/cost-changes', () => {
+  it('lists the newest first, by pages, for those who may see costs', async () => {
+    setCost('1GB/4d', 3);
+    await runAt(0);
+    setCost('1GB/4d', 3.5);
+    await runAt(25 * HOUR);
+    const finance = await signIn(testApp.app, db, 'FINANCE');
+    const page = async (query: object) =>
+      (await finance.get('/admin/catalogue/cost-changes', query)).body as {
+        items: { product: { productCode: string }; oldUsd: string; newUsd: string }[];
+        nextCursor: string | null;
+      };
+    const first = await page({ limit: 1 });
+    expect(first.items).toEqual([
+      {
+        id: expect.any(String) as string,
+        detectedAt: expect.any(String) as string,
+        product: {
+          id: prices.productId('1GB/4d'),
+          productCode: codeOf('1GB/4d'),
+          name: expect.stringContaining('1GB') as string,
+        },
+        oldUsd: '3.00',
+        newUsd: '3.50',
+      },
+    ]);
+    const second = await page({ limit: 1, cursor: first.nextCursor });
+    expect(second.items).toMatchObject([{ oldUsd: '2.88', newUsd: '3.00' }]);
+    expect(second.nextCursor).toBeNull();
+
+    const operations = await signIn(testApp.app, db, 'OPERATIONS');
+    expect((await operations.get('/admin/catalogue/cost-changes')).status).toBe(403);
+    expect((await finance.get('/admin/catalogue/cost-changes', { limit: 101 })).status).toBe(400);
+  });
+});

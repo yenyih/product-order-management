@@ -39,6 +39,10 @@ export function problemOf({ row, next }: Edit): string | undefined {
   return 'Enter an amount from 0.01 to 99999.99, such as 17.28.';
 }
 
+/** Whether both texts are the same number, such as "4.1" and "4.10". Others have to be equal. */
+export const isSameNumber = (a: string, b: string): boolean =>
+  [a, b].every((text) => /^\d+(\.\d+)?$/.test(text)) ? money(a).equals(money(b)) : a === b;
+
 const isSame = (a: string | null, b: string | null) =>
   a === null || b === null ? a === b : money(a).equals(money(b));
 

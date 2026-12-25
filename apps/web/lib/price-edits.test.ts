@@ -77,6 +77,18 @@ describe('what someone else did meanwhile', () => {
   });
 });
 
+it.each([
+  ['4.1', '4.10', true],
+  ['4', '4.0', true],
+  ['4.1', '4.2', false],
+  ['', '', true],
+  ['', '4', false],
+  ['x', 'x', true],
+  ['4.', '4', false],
+])('%j and %j are the same number: %s', (a, b, isSame) => {
+  expect(edits.isSameNumber(a, b)).toBe(isSame);
+});
+
 it('the price that buyers will see', () => {
   expect(edits.nextPrice(typed(row(null), '18.5').p1!)).toBe('18.50');
   expect(edits.nextPrice(edits.remove({}, row('18.00')).p1!)).toBe('17.28');

@@ -8,4 +8,7 @@ export const NAVIGATION: { href: string; text: string; permission: Permission }[
   { href: '/catalogue', text: 'Catalogue', permission: 'listings.view' },
   { href: '/refunds', text: 'Refunds', permission: 'orders.view' },
   { href: '/failed-imports', text: 'Failed imports', permission: 'orders.view' },
+  { href: '/settings', text: 'Settings', permission: 'settings.edit' },
+  { href: '/users', text: 'Users', permission: 'users.edit' },
+  { href: '/audit', text: 'Audit log', permission: 'audit.view' },
 ];

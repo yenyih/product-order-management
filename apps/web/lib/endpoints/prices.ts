@@ -58,6 +58,15 @@ export interface PriceChange {
   overrideMyr: string | null;
 }
 
+/** A price under what the eSIM costs us, as errors and previews name it. */
+export interface Loss {
+  channel: Channel;
+  productCode: string;
+  priceMyr: string;
+  /** Only for those who may see costs. */
+  costMyr?: string;
+}
+
 /** All of `changes` or none. `changed` are those that differ from before. */
 export const setPrices = (channel: Channel, changes: PriceChange[], confirmBelowCost: boolean) =>
   apiPut<{ changed: number }>(PRICES, { channel, changes, confirmBelowCost });

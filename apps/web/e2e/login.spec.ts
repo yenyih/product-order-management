@@ -70,5 +70,8 @@ test('the menu shows who is logged in', async ({ page }) => {
     'Catalogue',
     'Refunds',
     'Failed imports',
+    'Settings',
+    'Users',
+    'Audit log',
   ]);
 });

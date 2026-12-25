@@ -307,6 +307,8 @@ const PLAIN: [message: RegExp, plain: string][] = [
   [/^Invalid input: expected \w+, received undefined$/, 'Fill this in'],
   [/^Too big: expected string to have <=(\d+) characters$/, 'Use at most $1 characters'],
   [/^Use text with at most 2 decimals.*/, 'Enter an amount such as 17.28'],
+  [/^Use text with at most 6 decimals.*/, 'Enter a number such as 4.05'],
+  [/^Too small: expected string to have >=(\d+) characters$/, 'Use at least $1 characters'],
   [/^Too big: expected \w+ to be <=?([\d.]+)$/, 'Use $1 or less'],
 ];
 
@@ -379,7 +381,7 @@ export function errorText(
     case 'TOO_MANY_VARIATIONS':
       return {
         text: 'Nothing is saved, as this would break a limit:',
-        lines: parts.map(brokenLimit),
+        lines: parts.map(brokenLimitText),
       };
     // What lists the products also asks to confirm them: see components/below-cost.tsx.
     case 'BELOW_COST':
@@ -414,7 +416,7 @@ function attentionIn(details: unknown[], open: readonly string[]): string[] {
 }
 
 /** A listing that would break a limit of its channel, as the API describes it. */
-function brokenLimit(detail: unknown): string {
+export function brokenLimitText(detail: unknown): string {
   const { channel, title, violation, highest, lowest } = detail as {
     channel: string;
     title: string;

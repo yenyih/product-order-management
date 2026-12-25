@@ -2,13 +2,13 @@
 
 import { useState } from 'react';
 import { ActionForm, useActions } from '@/components/actions';
-import { BelowCost, type Loss, lossesOf } from '@/components/below-cost';
+import { BelowCost, lossesOf } from '@/components/below-cost';
 import { Button } from '@/components/button';
 import { FilterLink } from '@/components/filter-link';
 import { Money } from '@/components/values';
 import { CHANNELS } from '@/lib/codes';
 import type { Channel } from '@/lib/endpoints/orders';
-import { setPrices } from '@/lib/endpoints/prices';
+import { type Loss, setPrices } from '@/lib/endpoints/prices';
 import { count } from '@/lib/format';
 import * as prices from '@/lib/price-edits';
 import { TextButton } from './price-cells';

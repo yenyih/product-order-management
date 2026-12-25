@@ -2,18 +2,9 @@
 
 import { ApiError } from '@/lib/api';
 import { channelName } from '@/lib/codes';
-import type { Channel } from '@/lib/endpoints/orders';
+import type { Loss } from '@/lib/endpoints/prices';
 import { count } from '@/lib/format';
 import { Money } from './values';
-
-/** A price under what the eSIM costs us. */
-export interface Loss {
-  channel: Channel;
-  productCode: string;
-  priceMyr: string;
-  /** Only for those who may see costs. */
-  costMyr?: string;
-}
 
 /** What has to be confirmed after `error`, if it is about that. */
 export const lossesOf = (error: unknown): Loss[] | undefined =>

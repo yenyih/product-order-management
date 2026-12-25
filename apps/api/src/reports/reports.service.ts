@@ -22,7 +22,7 @@ export type BestSellerSort = 'units' | 'profit';
 const STATEMENT_TIMEOUT_MS = 30_000;
 
 /**
- * A report of a year takes most of a second, and longer beside others. Ten at once had all 10
+ * A report of a year takes about half a second, and longer beside others. Ten at once had all 10
  * connections of the API, so that every other request failed. These leave seven.
  *
  * A report runs to its end and keeps its place even if whoever asked has left. So one person who
@@ -100,7 +100,8 @@ const ORDER_COUNTS = Prisma.sql`
 /**
  * How many orders each group has, and all of them. An order counts once in each group in which units
  * of it were sold, and once in the totals. Grouping the items by order is quicker than
- * count(DISTINCT), which sorts all of them for each number.
+ * count(DISTINCT), which sorts all of them for each number. An order has one day: with that in
+ * front, the items come from the index in the order in which they are grouped.
  */
 function orderCounts(groupBy: GroupBy, where: Prisma.Sql): Prisma.Sql {
   const key = KEYS[groupBy];
@@ -110,13 +111,13 @@ function orderCounts(groupBy: GroupBy, where: Prisma.Sql): Prisma.Sql {
     return Prisma.sql`
       SELECT "isTotal", key, ${ORDER_COUNTS} FROM (
         SELECT GROUPING(${key}) = 1 AS "isTotal", ${key} AS key, ${STATES_SOLD} ${sold}
-        GROUP BY GROUPING SETS (("orderId", ${key}), ("orderId"))) o
+        GROUP BY GROUPING SETS (("orderDate", "orderId", ${key}), ("orderDate", "orderId"))) o
       GROUP BY "isTotal", key`;
   }
   // It has only one day and one channel, so the groups add up.
   return Prisma.sql`
     SELECT GROUPING(key) = 1 AS "isTotal", key, ${ORDER_COUNTS} FROM (
-      SELECT ${key} AS key, ${STATES_SOLD} ${sold} GROUP BY "orderId", ${key}) o
+      SELECT ${key} AS key, ${STATES_SOLD} ${sold} GROUP BY "orderDate", "orderId", ${key}) o
     GROUP BY GROUPING SETS ((key), ())`;
 }
 

@@ -726,6 +726,8 @@ model OrderItemFinance {
 
   @@index([orderId])
   @@index([orderDate, channel, destinationId])
+  /// The orders of the profit report, in the order of its groups. The last three are only carried.
+  @@index([orderDate, orderId, destinationId, channel, state, unitsSold], map: "OrderItemFinance_profit_report_idx")
   @@index([productId, orderDate])
 }
 

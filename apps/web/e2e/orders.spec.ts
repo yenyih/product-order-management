@@ -152,7 +152,9 @@ test('while the provider contradicts itself, nothing says to buy again', async (
   await page.route(`**/admin/orders/${order.id}`, async (route) => {
     const response = await route.fetch();
     const { attention, ...rest } = (await response.json()) as { attention: object[] };
-    await route.fulfill({ response, json: { ...rest, attention: [...attention, conflict] } });
+    // As once its item is cancelled: a failed purchase can't be settled before that.
+    const failed = attention.map((each) => ({ ...each, actions: ['acknowledge'] }));
+    await route.fulfill({ response, json: { ...rest, attention: [...failed, conflict] } });
   });
   await page.route(`**/admin/orders/${order.id}/acknowledge`, (route) =>
     route.fulfill({

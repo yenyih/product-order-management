@@ -3,6 +3,7 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import pg from 'pg';
 import { databaseUrl } from '../config.js';
 import { PrismaClient } from '../generated/prisma/client.js';
+import { TimedClient } from './timed-client.js';
 import { type Tx, runInTransaction } from './transaction.js';
 
 export interface DbOptions {
@@ -16,14 +17,16 @@ export class PrismaService extends PrismaClient implements OnModuleDestroy {
 
   constructor({ statementTimeoutMs }: DbOptions) {
     const pool = new pg.Pool({
+      Client: TimedClient,
       connectionString: databaseUrl(),
       connectionTimeoutMillis: 2000,
       // Session settings are part of the connection, so every pooled connection has them.
       statement_timeout: statementTimeoutMs,
       lock_timeout: 3000,
       idle_in_transaction_session_timeout: 10_000,
-      // The adapter reads and writes timestamps as UTC without checking the session's zone.
-      options: '-c TimeZone=UTC',
+      // The adapter reads and writes timestamps as UTC without checking the session's zone. Compiling
+      // a query (jit) took 0.3 s for sweeps that then run in 15 ms, and made no report faster.
+      options: '-c TimeZone=UTC -c jit=off',
     });
     // The pool replaces an idle connection that breaks, but unheard errors would end the process.
     pool.on('error', (error: Error & { code?: string }) =>

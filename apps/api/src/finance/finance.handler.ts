@@ -5,7 +5,7 @@ import { Prisma } from '../generated/prisma/client.js';
 import { OutboxHandlers } from '../outbox/handlers.js';
 import { hasNewerEvent } from '../outbox/newer-event.js';
 import { OutboxModule } from '../outbox/outbox.module.js';
-import { Sweeper } from '../outbox/sweeper.js';
+import { SWEEP_ROWS, Sweeper } from '../outbox/sweeper.js';
 import { FinanceModule, FinanceService } from './finance.service.js';
 import { SettlementModule, SettlementService } from './settlement.service.js';
 
@@ -51,13 +51,17 @@ export class FinanceHandler implements OnModuleInit {
 
 const sweptBefore = (now: Date) => new Date(now.getTime() - SWEEP_AFTER_MS);
 
-/** Orders whose settlement is due, without an event since then. */
+/**
+ * Orders whose settlement is due, without an event since then. The longest due first, so that a sweep
+ * reads no more than it needs when very many are. None can stay in front: a read moves its order on.
+ */
 const dueSettlements = (now: Date) => Prisma.sql`
   SELECT s."orderId"::text AS "entityId" FROM "OrderSettlement" s
   WHERE s."nextReadAt" <= ${now}::timestamptz AND NOT EXISTS (
     SELECT 1 FROM "OutboxEvent" recent
     WHERE recent."entityId" = s."orderId"::text AND recent.type = 'finance.stale'
-      AND recent."createdAt" > ${sweptBefore(now)}::timestamptz)`;
+      AND recent."createdAt" > ${sweptBefore(now)}::timestamptz)
+  ORDER BY s."nextReadAt" LIMIT ${SWEEP_ROWS}`;
 
 /**
  * Orders with an event that no calculation has taken care of, though its job was sent, and without

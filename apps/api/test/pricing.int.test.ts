@@ -1,3 +1,4 @@
+import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PrismaService } from '../src/db/prisma.service.js';
 import type { Channel } from '../src/generated/prisma/client.js';
@@ -661,5 +662,30 @@ describe('locks', () => {
     // None had to be run again.
     expect(sent.mock.calls.length).toBe(results.length);
     sent.mockRestore();
+  });
+
+  it('many changes wait without a connection each, and too many are refused', async () => {
+    const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await client.connect();
+    try {
+      await client.query(`BEGIN; SELECT pg_advisory_xact_lock(hashtext('pricing'))`);
+      const jobs = Array.from({ length: 25 }, (_, index) =>
+        admin.put('/admin/settings/channels/LAZADA', {
+          estimatedFeePct: String(index % 5),
+          maxVariations: null,
+          maxPriceRatio: null,
+        }),
+      ).map((job) => job.then((reply) => reply));
+      const refused = await Promise.race(jobs);
+      expect(refused).toMatchObject({ status: 503, body: { code: 'BUSY' } });
+      const others = await Promise.all(Array.from({ length: 8 }, () => admin.get('/admin/orders')));
+      expect(new Set(others.map(({ status }) => status))).toEqual(new Set([200]));
+      await client.query('ROLLBACK');
+      const statuses = (await Promise.all(jobs)).map(({ status }) => status);
+      expect(statuses.filter((status) => status === 503)).toHaveLength(3);
+      expect(statuses.filter((status) => status === 200)).toHaveLength(22);
+    } finally {
+      await client.end();
+    }
   });
 });

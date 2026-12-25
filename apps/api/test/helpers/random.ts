@@ -5,6 +5,11 @@
 export function seeded(onTestFailed: (listener: () => void) => void) {
   const seed = Number(process.env.TEST_SEED ?? Date.now() % 2 ** 32);
   onTestFailed(() => console.error(`TEST_SEED=${seed}`));
+  return randomFrom(seed);
+}
+
+/** The same numbers for the same seed. */
+export function randomFrom(seed: number) {
   let state = seed;
   const random = () => {
     state = (state + 0x6d2b79f5) | 0;

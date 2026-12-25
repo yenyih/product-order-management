@@ -1086,3 +1086,30 @@ describe('the migration for cancelled orders', () => {
     expect(events.map(({ entityId }) => entityId).sort()).toEqual([early.id, old.id].sort());
   });
 });
+
+it('the sweep takes the settlements that are due the longest, and the rest the next time', async () => {
+  await db.$executeRaw`
+    WITH orders AS (
+      INSERT INTO "Order" (channel, "externalOrderId", "grossMyr", "usdMyrRate", "orderedAt")
+      SELECT 'SHOPEE', 'DUE' || n, 1, 4, now() FROM generate_series(1, 1002) n
+      RETURNING id, "externalOrderId")
+    INSERT INTO "OrderSettlement" ("orderId", "nextReadAt")
+    SELECT id, now() - interval '1 minute' * substr("externalOrderId", 4)::int FROM orders`;
+  const sweeper = worker.app.get(Sweeper);
+  const queued = async () => {
+    const rows = await db.$queryRaw<{ number: string }[]>`
+      SELECT o."externalOrderId" AS number FROM "OutboxEvent" e JOIN "Order" o ON o.id::text = e."entityId"
+      WHERE e.type = 'finance.stale' AND o."externalOrderId" LIKE 'DUE%'`;
+    return new Set(rows.map(({ number }) => number));
+  };
+  expect((await sweeper.runOnce()).settlements).toBe(1000);
+  const first = await queued();
+  expect(['DUE1', 'DUE2', 'DUE3', 'DUE1002'].map((number) => first.has(number))).toEqual([
+    false,
+    false,
+    true,
+    true,
+  ]);
+  expect((await sweeper.runOnce()).settlements).toBe(2);
+  expect((await queued()).size).toBe(1002);
+});

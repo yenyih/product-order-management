@@ -36,7 +36,8 @@ export class DeliveryHandler implements OnModuleInit {
 
 /**
  * Ready units whose buyer can be emailed, or else written to in the marketplace's chat. Without
- * either, or once it was refused or given up, they wait for staff and not for a job.
+ * either, or once it was refused or given up, they wait for staff and not for a job. The last try is
+ * looked up for each unit: NOT EXISTS would read the whole table.
  */
 const undelivered = (idleSince: Date) => Prisma.sql`
   SELECT u.id::text AS "entityId" FROM "EsimUnit" u
@@ -46,6 +47,6 @@ const undelivered = (idleSince: Date) => Prisma.sql`
     AND (COALESCE(o."correctedEmail", o."buyerEmail") IS NOT NULL
       OR (o."buyerExternalId" IS NOT NULL AND 'NO_BUYER_EMAIL' <> ALL(reasons)))
     AND u."updatedAt" < ${idleSince}::timestamptz
-    AND NOT EXISTS (
-      SELECT 1 FROM "DeliveryAttempt" a
-      WHERE a."unitId" = u.id AND a."updatedAt" > ${idleSince}::timestamptz)`;
+    AND COALESCE((
+      SELECT max(a."updatedAt") FROM "DeliveryAttempt" a WHERE a."unitId" = u.id
+    ), '-infinity') <= ${idleSince}::timestamptz`;

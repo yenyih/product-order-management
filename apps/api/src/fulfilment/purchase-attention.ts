@@ -19,11 +19,15 @@ const DELAYED_AFTER_MS = 30 * 60_000;
 const delayedOrders = (now: Date) => {
   const before = new Date(now.getTime() - DELAYED_AFTER_MS);
   return Prisma.sql`
-    SELECT i."orderId" FROM "EsimPurchase" p
-    JOIN "EsimUnit" u ON u.id = p."unitId" JOIN "OrderItem" i ON i.id = u."orderItemId"
-    WHERE (p.status = 'SUBMITTED' AND p."submittedAt" <= ${before}::timestamptz)
-       OR (p.status = 'CREATED' AND p."createdAt" <= ${before}::timestamptz
-           AND u.status = 'PENDING' AND NOT u."deliveryHold")`;
+    SELECT i."orderId" FROM (
+      SELECT "unitId" FROM "EsimPurchase"
+      WHERE status = 'SUBMITTED' AND "submittedAt" <= ${before}::timestamptz
+      UNION ALL
+      SELECT p."unitId" FROM "EsimPurchase" p JOIN "EsimUnit" u ON u.id = p."unitId"
+      WHERE p.status = 'CREATED' AND p."createdAt" <= ${before}::timestamptz
+        AND u.status = 'PENDING' AND NOT u."deliveryHold"
+    ) late
+    JOIN "EsimUnit" u ON u.id = late."unitId" JOIN "OrderItem" i ON i.id = u."orderItemId"`;
 };
 
 /** Whether a purchase of this order waits too long. */

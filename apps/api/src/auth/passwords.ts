@@ -1,8 +1,8 @@
 import { argon2, randomBytes, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
-import { HttpStatus } from '@nestjs/common';
 import { z } from 'zod';
-import { ApiError } from '../http/api-error.js';
+import { busy } from '../http/api-error.js';
+import { atMost } from '../http/at-most.js';
 
 const runArgon2 = promisify(argon2);
 
@@ -14,30 +14,11 @@ const KEY_BYTES = 32;
 const MAX_RUNNING = 4;
 /** About 200 ms of work. */
 const MAX_WAITING = 16;
-let running = 0;
-const waiting: (() => void)[] = [];
+const limited = atMost(MAX_RUNNING, MAX_WAITING, () => busy('logins', 1));
 
 /** Throws 503 at once if too many are waiting. */
-async function derive(...args: Parameters<typeof runArgon2>): Promise<Buffer> {
-  if (running < MAX_RUNNING) running += 1;
-  else if (waiting.length < MAX_WAITING) {
-    // Whoever ends hands its place over, so `running` stays the same.
-    await new Promise<void>((resolve) => waiting.push(resolve));
-  } else {
-    throw new ApiError(
-      HttpStatus.SERVICE_UNAVAILABLE,
-      { code: 'BUSY', message: 'Too many logins at once. Try again in a moment' },
-      { 'Retry-After': '1' },
-    );
-  }
-  try {
-    return await runArgon2(...args);
-  } finally {
-    const next = waiting.shift();
-    if (next) next();
-    else running -= 1;
-  }
-}
+const derive = (...args: Parameters<typeof runArgon2>): Promise<Buffer> =>
+  limited(() => runArgon2(...args));
 
 export const MIN_PASSWORD_LENGTH = 12;
 export const newPassword = z.string().min(MIN_PASSWORD_LENGTH).max(200);

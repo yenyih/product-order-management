@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
 import request from 'supertest';
 import pg from 'pg';
 import { pino } from 'pino';
@@ -176,6 +177,51 @@ describe('the API log', () => {
     );
     api.child.kill('SIGTERM');
     expect(await api.exited, api.output()).toEqual([null, 'SIGTERM']);
+  });
+});
+
+describe('the log of slow queries', () => {
+  const VALUE = 'WEB-hide-me-42';
+  /** Asks for an order while its table is locked for `ms`. Every query on it waits for that. */
+  async function askWhileLocked(ms: number) {
+    const api = await start('main', { WEBSITE_API_KEY: 'test-website-key' });
+    await api.waitFor(STARTED);
+    const ask = () => request(api.url).get(`/v1/orders/${VALUE}`).set('x-api-key', 'test-website-key');
+    expect((await ask()).status).toBe(404);
+    const slow = () => api.lines().filter(({ msg }) => msg === 'Slow query');
+    expect(slow()).toEqual([]);
+
+    const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await client.connect();
+    try {
+      await client.query('BEGIN; LOCK TABLE "Order" IN ACCESS EXCLUSIVE MODE');
+      const reply = ask().then(({ status }) => status);
+      await sleep(ms);
+      await client.query('ROLLBACK');
+      return { status: await reply, slow };
+    } finally {
+      await client.end();
+    }
+  }
+
+  it('has the SQL and the time of one that takes over 500 ms, and no value from it', async () => {
+    const { status, slow } = await askWhileLocked(900);
+    expect(status).toBe(404);
+    await vi.waitFor(() => expect(slow()).toHaveLength(1));
+    const [line] = slow();
+    expect(line).toMatchObject({ level: 40, context: 'Database', sql: expect.any(String) });
+    expect(line!.sql).toMatch(/SELECT .*"externalOrderId" = \$/s);
+    expect(line!.durationMs).toBeGreaterThan(500);
+    expect(line!.durationMs).toBeLessThan(5000);
+    expect(JSON.stringify(line)).not.toContain('hide-me');
+  });
+
+  it('has one that PostgreSQL gave up on too', async () => {
+    const { status, slow } = await askWhileLocked(3500);
+    expect(status).toBe(500);
+    await vi.waitFor(() => expect(slow()).toHaveLength(1));
+    expect(slow()[0]!.durationMs).toBeGreaterThan(2900);
+    expect(JSON.stringify(slow())).not.toContain('hide-me');
   });
 });
 

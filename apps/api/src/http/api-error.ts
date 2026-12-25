@@ -28,6 +28,14 @@ export class ApiError extends HttpException {
   }
 }
 
+/** For work that only a few can have done at once. `what`: such as "reports". */
+export const busy = (what: string, retryAfterSeconds: number) =>
+  new ApiError(
+    HttpStatus.SERVICE_UNAVAILABLE,
+    { code: 'BUSY', message: `Too many ${what} at once. Try again in a moment` },
+    { 'Retry-After': String(retryAfterSeconds) },
+  );
+
 const MAX_DETAILS = 20;
 
 /** Checks input against `schema`. The error says which field is wrong and why, not its value. */

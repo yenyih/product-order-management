@@ -70,10 +70,15 @@ export class ReconcileService implements OnModuleInit {
         SELECT 'purchase.check', p.id FROM "EsimPurchase" p
         WHERE p.status = 'SUBMITTED' AND p."providerOrderNo" IS NOT NULL
           AND p."submittedAt" <= ${before}::timestamptz
+          -- The newest event of each: one NOT EXISTS for both would read the whole table.
+          AND COALESCE((
+            SELECT max(event."createdAt") FROM "OutboxEvent" event
+            WHERE event."entityId" = p.id::text AND event.type = 'purchase.check'
+          ), '-infinity') <= ${before}::timestamptz
           AND NOT EXISTS (
-            SELECT 1 FROM "OutboxEvent" recent
-            WHERE recent."entityId" = p.id::text AND recent.type = 'purchase.check'
-              AND (recent."createdAt" > ${before}::timestamptz OR recent."publishedAt" IS NULL))
+            SELECT 1 FROM "OutboxEvent" queued
+            WHERE queued."entityId" = p.id::text AND queued.type = 'purchase.check'
+              AND queued."publishedAt" IS NULL)
         ORDER BY p."submittedAt" LIMIT ${MAX_ROWS}`;
     });
     return queued ?? 0;

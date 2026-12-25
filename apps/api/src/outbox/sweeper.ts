@@ -4,7 +4,8 @@ import { PrismaService } from '../db/prisma.service.js';
 import { Prisma } from '../generated/prisma/client.js';
 import type { OutboxType } from './events.js';
 
-const MAX_ROWS = 1000;
+/** The most events that one sweep adds at a time. */
+export const SWEEP_ROWS = 1000;
 
 export interface Sweep {
   type: OutboxType;
@@ -59,7 +60,7 @@ export class Sweeper {
   private async run(name: string, { type, due }: Sweep): Promise<number> {
     const entities = typeof due === 'function' ? await due() : due;
     // New rows, not the old ones again: BullMQ ignores a job id it still holds, such as a failed
-    // job's. Random order, so that more than MAX_ROWS hopeless entities can't block the rest.
+    // job's. Random order, so that more than SWEEP_ROWS hopeless entities can't block the rest.
     const added = await runExclusively(
       this.db,
       `sweep:${name}`,
@@ -70,7 +71,7 @@ export class Sweeper {
           SELECT 1 FROM "OutboxEvent" queued
           WHERE queued."publishedAt" IS NULL
             AND queued.type = ${type} AND queued."entityId" = due."entityId")
-        ORDER BY random() LIMIT ${MAX_ROWS}`,
+        ORDER BY random() LIMIT ${SWEEP_ROWS}`,
     );
     if (added) this.logger.log(`${name}: queued ${added} again`);
     return added ?? 0;

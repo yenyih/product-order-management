@@ -287,6 +287,7 @@ describe('session settings', () => {
         current_setting('idle_in_transaction_session_timeout') AS idle_in_transaction_session_timeout,
         current_setting('statement_timeout') AS statement_timeout,
         current_setting('TimeZone') AS timezone,
+        current_setting('jit') AS jit,
         pg_backend_pid()::text AS pid, pg_sleep(0.1)::text`;
     const rows = (await Promise.all([show(), show(), show()])).flat();
     expect(new Set(rows.map((row) => row.pid)).size).toBe(3);
@@ -296,6 +297,7 @@ describe('session settings', () => {
     lock_timeout: '3s',
     idle_in_transaction_session_timeout: '10s',
     timezone: 'UTC',
+    jit: 'off',
   };
 
   it('limits every API connection', async () => {

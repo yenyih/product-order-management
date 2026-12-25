@@ -529,6 +529,41 @@ describe('what a report asks the database', () => {
   });
 });
 
+describe('many reports at once', () => {
+  it('wait for each other, leave connections for everyone else, and are refused if too many', async () => {
+    await sell();
+    const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await client.connect();
+    try {
+      await client.query('BEGIN; LOCK TABLE "OrderItemFinance" IN ACCESS EXCLUSIVE MODE');
+      const running = Array.from({ length: 12 }, (_, index) =>
+        get(REPORTS[index % REPORTS.length]!, {}).then((reply) => reply),
+      );
+      const refused = await Promise.race(running);
+      expect(refused).toMatchObject({ status: 503, body: { code: 'BUSY' } });
+      expect(refused.body.message).toMatch(/reports/);
+      expect(refused.headers['retry-after']).toBe('5');
+      const { rows } = await client.query<{ count: number }>(
+        `SELECT count(*)::int FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+      );
+      expect(rows[0]!.count).toBeLessThanOrEqual(3);
+      // The pool has 10 connections, and all others would wait for one.
+      const others = await Promise.all(Array.from({ length: 5 }, () => staff.get('/admin/orders')));
+      expect(others.map(({ status }) => status)).toEqual([200, 200, 200, 200, 200]);
+      await client.query('ROLLBACK');
+      const statuses = (await Promise.all(running)).map(({ status }) => status);
+      expect(statuses.filter((status) => status === 200)).toHaveLength(9);
+      expect(statuses.filter((status) => status === 503)).toHaveLength(3);
+    } finally {
+      await client.end();
+    }
+    // Every place is free again.
+    const again = await Promise.all(Array.from({ length: 9 }, () => get('profit', {})));
+    expect(new Set(again.map(({ status }) => status))).toEqual(new Set([200]));
+  });
+});
+
 describe('what the reports take', () => {
   it.each(REPORTS)('%s: at most 366 days, from before to', async (report) => {
     await read(report, { from: '2024-01-01', to: '2024-12-31' });

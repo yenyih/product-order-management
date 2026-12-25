@@ -16,6 +16,7 @@
     "check:unit": "pnpm -r exec vitest run",
     "check:int": "pnpm --filter @esim/api exec vitest run --config vitest.int.config.ts",
     "typecheck": "pnpm --filter @esim/domain build && pnpm -r run typecheck && tsc -p scripts",
+    "perf:check": "pnpm --filter @esim/domain build && pnpm --filter @esim/api exec prisma generate && node --env-file-if-exists=.env --import ./apps/api/test/helpers/swc-register.ts scripts/perf-check.ts",
     "listings:print": "pnpm -s -C packages/domain build && node scripts/print-listings.ts",
     "db:migrate": "pnpm --filter @esim/api run db:migrate",
     "db:seed": "pnpm --filter @esim/domain build && pnpm --filter @esim/api run db:seed",

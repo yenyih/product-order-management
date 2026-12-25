@@ -98,12 +98,17 @@ export class FulfilledHandler implements OnModuleInit {
   }
 }
 
-/** Marketplace orders whose buyer has everything, except those that were given up. */
+/**
+ * Marketplace orders whose buyer has everything, except those that were given up. PROCESSING means
+ * that nothing was delivered. The newest event is looked up for each order: NOT EXISTS would read
+ * the whole table.
+ */
 const unconfirmedOrders = (lastEventBefore: Date) => Prisma.sql`
   SELECT o.id::text AS "entityId" FROM "Order" o
-  WHERE o.channel <> 'WEBSITE' AND o."channelConfirmedAt" IS NULL AND ${isFulfilled}
+  WHERE o.channel <> 'WEBSITE' AND o."channelConfirmedAt" IS NULL AND o.status <> 'PROCESSING'
+    AND ${isFulfilled}
     AND 'CONFIRM_FAILED' <> ALL(string_to_array(COALESCE(o."attentionReason", ''), ','))
-    AND NOT EXISTS (
-      SELECT 1 FROM "OutboxEvent" recent
-      WHERE recent."entityId" = o.id::text AND recent.type = 'order.fulfilled'
-        AND recent."createdAt" > ${lastEventBefore}::timestamptz)`;
+    AND COALESCE((
+      SELECT max(event."createdAt") FROM "OutboxEvent" event
+      WHERE event."entityId" = o.id::text AND event.type = 'order.fulfilled'
+    ), '-infinity') <= ${lastEventBefore}::timestamptz`;

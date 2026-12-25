@@ -2,6 +2,8 @@ import { type Channel, money, toText } from '@esim/domain';
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../db/prisma.service.js';
 import { Prisma } from '../generated/prisma/client.js';
+import { busy } from '../http/api-error.js';
+import { atMost } from '../http/at-most.js';
 
 // The reports read OrderItemFinance, so that they agree with the profit on each order. One
 // statement gives the rows and the totals, so that both show the same moment.
@@ -18,6 +20,16 @@ export type GroupBy = 'day' | 'channel' | 'destination';
 export type BestSellerSort = 'units' | 'profit';
 
 const STATEMENT_TIMEOUT_MS = 30_000;
+
+/**
+ * A report of a year takes about a second, and each writes up to 60 MB of temporary files. Ten at
+ * once had all 10 connections of the API, so that every other request failed. These leave seven.
+ */
+const MAX_RUNNING = 3;
+/** Two more rounds, which is a few seconds. */
+const MAX_WAITING = 6;
+const limited = atMost(MAX_RUNNING, MAX_WAITING, () => busy('reports', 5));
+
 const UNKNOWN = 'Unknown';
 
 /** What `groupBy` groups by. Only these go into the SQL. */
@@ -212,15 +224,17 @@ export class ReportsService {
     return { rows, totals: figuresOf(found.find((row) => row.isTotal)?.figures) };
   }
 
-  /** In a transaction that can't write, with more time than other requests get. */
+  /** In a transaction that can't write, with more time than other requests get. 503 if too many are. */
   private read<T>(query: Prisma.Sql): Promise<T[]> {
-    return this.db.$transaction(
-      async (tx) => {
-        await tx.$executeRaw`SET TRANSACTION READ ONLY`;
-        await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}`);
-        return tx.$queryRaw<T[]>(query);
-      },
-      { timeout: STATEMENT_TIMEOUT_MS + 5_000 },
+    return limited(() =>
+      this.db.$transaction(
+        async (tx) => {
+          await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+          await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}`);
+          return tx.$queryRaw<T[]>(query);
+        },
+        { timeout: STATEMENT_TIMEOUT_MS + 5_000 },
+      ),
     );
   }
 }

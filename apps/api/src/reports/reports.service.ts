@@ -22,8 +22,8 @@ export type BestSellerSort = 'units' | 'profit';
 const STATEMENT_TIMEOUT_MS = 30_000;
 
 /**
- * A report of a year takes about a second, and each writes up to 60 MB of temporary files. Ten at
- * once had all 10 connections of the API, so that every other request failed. These leave seven.
+ * A report of a year takes most of a second, and longer beside others. Ten at once had all 10
+ * connections of the API, so that every other request failed. These leave seven.
  */
 const MAX_RUNNING = 3;
 /** Two more rounds, which is a few seconds. */
@@ -78,26 +78,73 @@ export const BEST_SELLER_COLUMNS = [
   'estimatedProfitMyr',
 ] as const;
 
-/**
- * An order counts once in each group in which units of it were sold, and once in the totals. The
- * others still count in the sums: a cancelled order can have cost us money.
- */
-const PROFIT_AGGREGATES = Prisma.join(
-  PARTS.flatMap(({ prefix, only }) => [
-    Prisma.sql`count(DISTINCT "orderId") FILTER (WHERE ${only} AND "unitsSold" > 0)
-      AS ${Prisma.raw(`"${nameOf(prefix, 'orders')}"`)}`,
-    ...SUMS.map(
+const SUMMED = Prisma.raw(SUMS.map((figure) => `sum("${figure}") AS "${figure}"`).join(', '));
+const SUMS_OF_PARTS = Prisma.join(
+  PARTS.flatMap(({ prefix, only }) =>
+    SUMS.map(
       (figure) => Prisma.sql`sum(${Prisma.raw(`"${figure}"`)}) FILTER (WHERE ${only})
         AS ${Prisma.raw(`"${nameOf(prefix, figure)}"`)}`,
     ),
-  ]),
+  ),
 );
 
+const STATES_SOLD = Prisma.sql`
+  bool_or(state = 'ESTIMATED') AS "isEstimated", bool_or(state = 'FINAL') AS "isFinal"`;
+const ORDER_COUNTS = Prisma.sql`
+  count(*) AS orders, count(*) FILTER (WHERE "isEstimated") AS "estimatedOrders",
+  count(*) FILTER (WHERE "isFinal") AS "finalOrders"`;
+
+/**
+ * How many orders each group has, and all of them. An order counts once in each group in which units
+ * of it were sold, and once in the totals. Grouping the items by order is quicker than
+ * count(DISTINCT), which sorts all of them for each number.
+ */
+function orderCounts(groupBy: GroupBy, where: Prisma.Sql): Prisma.Sql {
+  const key = KEYS[groupBy];
+  const sold = Prisma.sql`FROM "OrderItemFinance" WHERE ${where} AND "unitsSold" > 0`;
+  // An order can have several destinations, so the totals need a count of their own.
+  if (groupBy === 'destination') {
+    return Prisma.sql`
+      SELECT "isTotal", key, ${ORDER_COUNTS} FROM (
+        SELECT GROUPING(${key}) = 1 AS "isTotal", ${key} AS key, ${STATES_SOLD} ${sold}
+        GROUP BY GROUPING SETS (("orderId", ${key}), ("orderId"))) o
+      GROUP BY "isTotal", key`;
+  }
+  // It has only one day and one channel, so the groups add up.
+  return Prisma.sql`
+    SELECT GROUPING(key) = 1 AS "isTotal", key, ${ORDER_COUNTS} FROM (
+      SELECT ${key} AS key, ${STATES_SOLD} ${sold} GROUP BY "orderId", ${key}) o
+    GROUP BY GROUPING SETS ((key), ())`;
+}
+
+/**
+ * The sums include orders of which nothing was sold: a cancelled one can have cost us money. They
+ * are made by group and state first, which leaves few rows to add up for all the figures.
+ */
+const profitGroups = (groupBy: GroupBy, where: Prisma.Sql) => Prisma.sql`
+  counts AS (${orderCounts(groupBy, where)}
+  ), sums AS (
+    SELECT ${KEYS[groupBy]} AS key, state, ${SUMMED}
+    FROM "OrderItemFinance" WHERE ${where} GROUP BY ${KEYS[groupBy]}, state
+  ), amounts AS (
+    SELECT GROUPING(key) = 1 AS "isTotal", key, ${SUMS_OF_PARTS}
+    FROM sums GROUP BY GROUPING SETS ((key), ())
+  ), g AS (
+    SELECT a.*, c.orders, c."estimatedOrders", c."finalOrders"
+    -- The key is null for items without a destination.
+    FROM amounts a LEFT JOIN counts c ON c."isTotal" = a."isTotal" AND c.key IS NOT DISTINCT FROM a.key
+  )`;
+
 /** Without units sold there is no rate. PostgreSQL rounds a half away from zero. */
-const REFUND_AGGREGATES = Prisma.sql`
-  sum("unitsSold") AS "unitsSold", sum("unitsRefunded") AS "unitsRefunded",
-  round(sum("unitsRefunded") * 100.0 / NULLIF(sum("unitsSold"), 0), 2) AS "refundRate",
-  sum("buyerRefundMyr") AS "buyerRefundMyr"`;
+const refundGroups = (groupBy: GroupBy, where: Prisma.Sql) => Prisma.sql`
+  g AS (
+    SELECT GROUPING(${KEYS[groupBy]}) = 1 AS "isTotal", ${KEYS[groupBy]} AS key,
+      sum("unitsSold") AS "unitsSold", sum("unitsRefunded") AS "unitsRefunded",
+      round(sum("unitsRefunded") * 100.0 / NULLIF(sum("unitsSold"), 0), 2) AS "refundRate",
+      sum("buyerRefundMyr") AS "buyerRefundMyr"
+    FROM "OrderItemFinance" WHERE ${where}
+    GROUP BY GROUPING SETS ((${KEYS[groupBy]}), ())
+  )`;
 
 /** Sums arrive as text or null, as they are numeric or bigint in SQL. */
 type Sums = Record<string, string | null>;
@@ -142,12 +189,12 @@ export class ReportsService {
 
   profit(filters: ReportFilters, groupBy: GroupBy) {
     const columns = PROFIT_COLUMNS;
-    return this.grouped(filters, groupBy, PROFIT_AGGREGATES, columns, profitFigures);
+    return this.grouped(filters, groupBy, profitGroups, columns, profitFigures);
   }
 
   refundRate(filters: ReportFilters, groupBy: GroupBy) {
     const columns = REFUND_RATE_COLUMNS;
-    return this.grouped(filters, groupBy, REFUND_AGGREGATES, columns, refundFigures);
+    return this.grouped(filters, groupBy, refundGroups, columns, refundFigures);
   }
 
   /** The products with the most units or profit. The totals are about all of them. */
@@ -193,18 +240,14 @@ export class ReportsService {
   private async grouped<F>(
     filters: ReportFilters,
     groupBy: GroupBy,
-    aggregates: Prisma.Sql,
+    /** The CTEs that end in `g`: a row for each group, and one for the totals. */
+    groupsOf: (groupBy: GroupBy, where: Prisma.Sql) => Prisma.Sql,
     columns: readonly string[],
     figuresOf: (row?: Sums) => F,
   ) {
-    const key = KEYS[groupBy];
     const isDestination = groupBy === 'destination';
     const found = await this.read<GroupRow>(Prisma.sql`
-      WITH g AS (
-        SELECT GROUPING(${key}) = 1 AS "isTotal", ${key} AS key, ${aggregates}
-        FROM "OrderItemFinance" WHERE ${whereOf(filters)}
-        GROUP BY GROUPING SETS ((${key}), ())
-      )
+      WITH ${groupsOf(groupBy, whereOf(filters))}
       SELECT g."isTotal", g.key::text AS key,
         ${isDestination ? Prisma.sql`d.name` : Prisma.sql`g.key::text`} AS name,
         json_build_object(${asText(columns)}) AS figures

@@ -4,8 +4,11 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { PrismaService } from '../src/db/prisma.service.js';
 import { FinanceService } from '../src/finance/finance.service.js';
 import type { Channel, Prisma } from '../src/generated/prisma/client.js';
+import { type GroupBy, ReportsService } from '../src/reports/reports.service.js';
 import { startTestApp, type TestApp } from './helpers/containers.js';
 import { createOrder, createProduct, createPurchase } from './helpers/factories.js';
+import { plainProfitReport } from './helpers/plain-profit-report.js';
+import { seeded } from './helpers/random.js';
 import { signIn, type Staff } from './helpers/staff.js';
 import { startTestWorker, type TestWorker } from './helpers/worker.js';
 
@@ -378,6 +381,112 @@ describe('the order counts of the profit report', () => {
     await cancel(await sell({ channel: 'SHOPEE' }));
     const { totals } = await read('profit');
     expect(counts(totals)).toEqual([2, 1, 1]);
+  });
+});
+
+describe('the figures of the profit report', () => {
+  const LAST_DAY = 24;
+  const dayOf = (index: number) => new Date(Date.UTC(2026, 2, 1 + index));
+  const text = (sen: number) => (sen / 100).toFixed(2);
+
+  /**
+   * 300 orders with 1 to 4 items, over 25 days of which every fifth has none. Written directly, so
+   * that there is also what our own calculation never leaves, such as an order that is partly final.
+   */
+  async function makeUp({ random, pick }: ReturnType<typeof seeded>) {
+    const upTo = (max: number) => Math.floor(random() * (max + 1));
+    const products = [china, japan, japan, null];
+    const orders = Array.from({ length: 300 }, (_, index) => {
+      const day = pick(Array.from({ length: LAST_DAY + 1 }, (_, each) => each).filter((each) => each % 5 !== 3));
+      return {
+        id: `0199a2aa-0000-7000-8000-${String(index).padStart(12, '0')}`,
+        channel: pick(['WEBSITE', 'SHOPEE', 'LAZADA'] as const),
+        externalOrderId: `MADE-${index}`,
+        orderedAt: dayOf(day),
+        usdMyrRate: '4',
+        grossMyr: '69.12',
+      };
+    });
+    const rows = orders.flatMap((order, index) => {
+      const state = pick(['ESTIMATED', 'FINAL'] as const);
+      const kind = pick(['sold', 'sold', 'sold', 'refunded', 'cancelled']);
+      return Array.from({ length: 1 + upTo(3) }, (_, line) => {
+        const product = pick(products);
+        const unitsSold = kind === 'cancelled' || upTo(5) === 0 ? 0 : 1 + upTo(3);
+        const earned = kind === 'sold' ? upTo(20_000) : -upTo(50);
+        const cost = upTo(15_000);
+        const credit = kind === 'refunded' ? upTo(cost) : 0;
+        return {
+          item: {
+            id: `0199a2aa-0001-7000-8${line}00-${String(index).padStart(12, '0')}`,
+            orderId: order.id,
+            externalLineId: String(line),
+            sku: 'MADE',
+            productId: product?.id ?? null,
+            titleSnapshot: 'Made up',
+            unitPriceMyr: '17.28',
+            quantity: 4,
+          },
+          finance: {
+            orderDate: order.orderedAt,
+            channel: order.channel,
+            destinationId: product?.destinationId ?? null,
+            earnedMyr: text(earned),
+            costMyr: text(cost),
+            providerCreditMyr: text(credit),
+            buyerRefundMyr: text(kind === 'refunded' ? upTo(20_000) : 0),
+            profitMyr: text(earned - cost + credit),
+            state: index % 25 === 0 ? pick(['ESTIMATED', 'FINAL'] as const) : state,
+            unitsSold,
+            unitsRefunded: kind === 'refunded' ? upTo(unitsSold) : 0,
+          },
+        };
+      });
+    });
+    await db.order.createMany({ data: orders });
+    await db.orderItem.createMany({ data: rows.map(({ item }) => item) });
+    await db.orderItemFinance.createMany({
+      data: rows.map(({ item, finance }) => ({
+        ...finance,
+        orderItemId: item.id,
+        orderId: item.orderId,
+        productId: item.productId,
+      })),
+    });
+  }
+
+  it('are those of counting each order by itself', async ({ onTestFailed }) => {
+    await makeUp(seeded(onTestFailed));
+    const reports = testApp.app.get(ReportsService);
+    const day = (index: number) => dayOf(index).toISOString().slice(0, 10);
+    const periods = [
+      { from: day(0), to: day(LAST_DAY) },
+      { from: day(1), to: day(4) },
+      { from: day(3), to: day(3) },
+      { from: '2025-01-01', to: '2025-01-03' },
+    ];
+    const cases = periods.flatMap((period) =>
+      [undefined, 'WEBSITE', 'SHOPEE', 'LAZADA'].flatMap((channel) =>
+        [undefined, china.destinationId, japan.destinationId].flatMap((destinationId) =>
+          (['day', 'channel', 'destination'] as GroupBy[]).map((groupBy) => ({
+            filters: { ...period, channel: channel as Channel | undefined, destinationId },
+            groupBy,
+          })),
+        ),
+      ),
+    );
+    /* eslint-disable no-await-in-loop -- Only a few reports may run at once. */
+    for (const { filters, groupBy } of cases) {
+      const wanted = await plainProfitReport(db, filters, groupBy);
+      expect(await reports.profit(filters, groupBy), JSON.stringify({ filters, groupBy })).toEqual(wanted);
+    }
+    /* eslint-enable no-await-in-loop */
+    // Or all of that would say little.
+    const { rows, totals } = await reports.profit(periods[0]!, 'destination');
+    expect(rows.map(({ name }) => name)).toEqual(['China', 'Japan', 'Unknown']);
+    const counted = rows.reduce((sum, row) => sum + Number(row.orders), 0);
+    expect(counted).toBeGreaterThan(Number(totals.orders));
+    expect(Number(totals.orders)).toBeGreaterThan(100);
   });
 });
 

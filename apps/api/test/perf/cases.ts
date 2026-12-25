@@ -100,7 +100,7 @@ export async function measuredCases({ api, worker }: Services) {
     name: string,
     run: (filters: { from: string; to: string }) => Promise<unknown>,
     /** How long ago it ends. */
-    endedAgo = 0,
+    endedAgo: number,
   ): Case => ({
     name: `Report, ${days} days: ${name}`,
     limitMs: days > 31 ? YEAR_LIMIT_MS : LIMIT_MS,
@@ -108,12 +108,27 @@ export async function measuredCases({ api, worker }: Services) {
     sends: /FROM "OrderItemFinance" WHERE/,
     mayReadAll: days > 31,
   });
-  const reportsOf = (days: number) => [
+  const reportsOf = (days: number, suffix = '', endedAgo = 0) => [
     ...(['day', 'channel', 'destination'] as GroupBy[]).map((groupBy) =>
-      report(days, `profit by ${groupBy}`, (filters) => reports.profit(filters, groupBy)),
+      report(
+        days,
+        `profit by ${groupBy}${suffix}`,
+        (filters) => reports.profit(filters, groupBy),
+        endedAgo,
+      ),
     ),
-    report(days, 'refund rate by day', (filters) => reports.refundRate(filters, 'day')),
-    report(days, 'best sellers', (filters) => reports.bestSellers(filters, 'units', 20)),
+    report(
+      days,
+      `refund rate by day${suffix}`,
+      (filters) => reports.refundRate(filters, 'day'),
+      endedAgo,
+    ),
+    report(
+      days,
+      `best sellers${suffix}`,
+      (filters) => reports.bestSellers(filters, 'units', 20),
+      endedAgo,
+    ),
   ];
   /** The provider can't be reached, so a purchase ends there: the claim was made by then. */
   const claim = () => of(worker, PurchaseService).submit(unsent.id).then(
@@ -253,7 +268,7 @@ export async function measuredCases({ api, worker }: Services) {
       sends: /"AuditLog"/,
     },
     ...reportsOf(30),
-    report(30, 'profit by day, with the busy day', (filters) => reports.profit(filters, 'day'), 30),
+    ...reportsOf(30, ', with the busy day', 30),
     ...reportsOf(366),
   ];
   return { usual, lopsided: [sweep('settlements', 1000)] };

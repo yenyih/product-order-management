@@ -11,6 +11,7 @@ import type {
   UnitStatus,
 } from './endpoints/orders.ts';
 import type { CreditStatus, Usage } from './endpoints/refunds.ts';
+import { formatMoney } from './format.ts';
 
 // Every code of the API in plain English. Screens never show a code by itself: what isn't here yet
 // is shown as "Unknown" with the code behind it, so that staff can report it.
@@ -374,6 +375,21 @@ export function errorText(
           return typeof why === 'string' ? [why] : [];
         }),
       };
+    case 'PRICE_RATIO':
+    case 'TOO_MANY_VARIATIONS':
+      return {
+        text: 'Nothing is saved, as this would break a limit:',
+        lines: parts.map(brokenLimit),
+      };
+    // What lists the products also asks to confirm them: see components/below-cost.tsx.
+    case 'BELOW_COST':
+      return {
+        text:
+          'This would sell below what the eSIMs cost. Nothing is saved yet: confirm it, or change it.',
+        lines: [],
+      };
+    case 'NOTHING_FAILED':
+      return { text: 'These prices were sent again or taken meanwhile. Reload to see.', lines: [] };
     case 'PERHAPS_CREATED':
       return {
         text: `${message}.`,
@@ -395,4 +411,24 @@ export function errorText(
 function attentionIn(details: unknown[], open: readonly string[]): string[] {
   const codes = details.map(String);
   return codes.map((code) => attentionTitle(code, [...codes, ...open]));
+}
+
+/** A listing that would break a limit of its channel, as the API describes it. */
+function brokenLimit(detail: unknown): string {
+  const { channel, title, violation, highest, lowest } = detail as {
+    channel: string;
+    title: string;
+    violation: { code: string; message: string };
+    highest: { variation: string; priceMyr: string };
+    lowest: { variation: string; priceMyr: string };
+  };
+  const listing = `“${title}” on ${channelName(channel)}`;
+  // Only the API's words have the limit.
+  const limit = /more than ([\d.]+)×/.exec(violation.message)?.[1];
+  if (violation.code !== 'PRICE_RATIO' || !limit) return `${listing}: ${violation.message}.`;
+  return (
+    `${listing}: ${highest.variation} would cost ${formatMoney(highest.priceMyr, 'MYR')}, and ` +
+    `${lowest.variation} ${formatMoney(lowest.priceMyr, 'MYR')}. ` +
+    `The dearest may cost at most ${limit} times the cheapest.`
+  );
 }

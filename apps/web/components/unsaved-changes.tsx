@@ -1,7 +1,8 @@
 'use client';
 
-import { useRouter } from 'next/navigation';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useEffect, useRef } from 'react';
+import { onBackFirst } from '@/lib/back-button';
 import { Dialog, useActions } from './actions';
 import { Button } from './button';
 
@@ -20,25 +21,26 @@ export function askBeforeLeaving(leave: () => Promise<boolean>): void {
 
 /**
  * Asks before the page is left while `has` says that something on it isn't saved: by a link, by
- * "back", or by closing or reloading the tab, where the browser asks in its own words. Belongs
- * inside an `ActionArea`.
+ * "back", or by closing or reloading the tab, where the browser asks in its own words. Another
+ * address of the same page, such as the next page of its list, doesn't leave it. Belongs inside an
+ * `ActionArea`.
  */
 export function UnsavedChanges({ has }: { has: boolean }) {
   const { open, close } = useActions();
   const router = useRouter();
+  const pathname = usePathname();
+  const search = useSearchParams().toString();
   const hasNow = useRef(has);
-  // An entry of the history on top of the page's own, with the same address. "Back" then stays on
-  // this page, which is the only way to ask before it is left.
-  const hasEntry = useRef(false);
   const isLeaving = useRef(false);
+  /** The page's own entry of the history, to put it back. The state is that of Next.js. */
+  const here = useRef<{ href: string; state: unknown }>(null);
+  useEffect(() => {
+    here.current = { href: window.location.href, state: window.history.state };
+  }, [pathname, search]);
 
   useEffect(() => {
     hasNow.current = has;
     if (!has) return;
-    if (!hasEntry.current) {
-      window.history.pushState(null, '', window.location.href);
-      hasEntry.current = true;
-    }
     const onUnload = (event: BeforeUnloadEvent) => {
       // Not twice.
       if (!isLeaving.current) event.preventDefault();
@@ -48,23 +50,20 @@ export function UnsavedChanges({ has }: { has: boolean }) {
   }, [has]);
 
   useEffect(() => {
-    const ask = (leave: () => void, stay: () => void) => {
-      const answer = (then: () => void) => {
-        close();
-        then();
-      };
+    const ask = (leave: () => void) => {
       open(
-        <Dialog title="Leave without saving?" onClose={() => answer(stay)}>
+        <Dialog title="Leave without saving?" onClose={close}>
           <p className="mb-4">What you changed here is not saved, and is lost if you leave.</p>
           <div className="flex gap-2">
-            <Button look="primary" onClick={() => answer(stay)}>
+            <Button look="primary" onClick={close}>
               Stay
             </Button>
             <Button
               look="danger"
               onClick={() => {
                 isLeaving.current = true;
-                answer(leave);
+                close();
+                leave();
               }}
             >
               Leave
@@ -73,32 +72,25 @@ export function UnsavedChanges({ has }: { has: boolean }) {
         </Dialog>,
       );
     };
+    const isLeft = (path: string) => hasNow.current && !isLeaving.current && path !== pathname;
     const onClick = (event: MouseEvent) => {
-      if (!hasNow.current || isLeaving.current || event.button !== 0) return;
+      if (event.button !== 0) return;
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       const link = event.target instanceof Element ? event.target.closest('a') : null;
       const href = link?.getAttribute('href');
-      if (!href || (link!.target && link!.target !== '_self')) return;
+      if (!href || (link!.target && link!.target !== '_self') || !isLeft(link!.pathname)) return;
       // Before the link itself hears of it.
       event.preventDefault();
       event.stopPropagation();
-      ask(
-        // In place of the extra entry, so that "back" leads here with one press.
-        () => router.replace(href),
-        () => {},
-      );
+      ask(() => router.push(href));
     };
-    const onBack = () => {
-      if (!hasEntry.current || isLeaving.current) return;
-      hasEntry.current = false;
-      if (!hasNow.current) return window.history.back();
-      ask(
-        () => window.history.back(),
-        () => {
-          window.history.pushState(null, '', window.location.href);
-          hasEntry.current = true;
-        },
-      );
+    /** "Back" has changed the address already, but not the page: Next.js must not hear of it. */
+    const onBack = (event: PopStateEvent) => {
+      if (!isLeft(window.location.pathname) || !here.current) return;
+      event.stopImmediatePropagation();
+      window.history.pushState(here.current.state, '', here.current.href);
+      // From the entry that was just added to where "back" led.
+      ask(() => window.history.back());
     };
     const mine: Guard = (leave) => {
       if (!hasNow.current || isLeaving.current) return void leave();
@@ -108,17 +100,16 @@ export function UnsavedChanges({ has }: { has: boolean }) {
             // Still here, so the next one has to ask again.
             isLeaving.current = hasWorked;
           }),
-        () => {},
       );
     };
     guard = mine;
     window.addEventListener('click', onClick, true);
-    window.addEventListener('popstate', onBack);
+    const endBack = onBackFirst(onBack);
     return () => {
+      endBack();
       if (guard === mine) guard = null;
       window.removeEventListener('click', onClick, true);
-      window.removeEventListener('popstate', onBack);
     };
-  }, [open, close, router]);
+  }, [open, close, router, pathname]);
   return null;
 }

@@ -6,6 +6,7 @@ import { SelectField } from '@/components/field';
 import { FilterBar } from '@/components/filter-bar';
 import { FilterLink } from '@/components/filter-link';
 import { PageHead } from '@/components/panel';
+import { Tabs } from '@/components/tabs';
 import { Money, StatusBadge, Time } from '@/components/values';
 import type { Page } from '@/lib/api';
 import { channelName, CHANNELS, fieldErrors, optionsOf, REFUND_STATUS } from '@/lib/codes';
@@ -67,17 +68,13 @@ export function RefundList() {
   return (
     <>
       <PageHead title="Refunds">
-        <nav
-          aria-label="Which refunds"
-          className="flex rounded-md border border-slate-300 bg-white p-0.5"
-        >
-          <Tab view={undefined} isHere={!showsAll}>
-            Needs me
-          </Tab>
-          <Tab view="all" isHere={showsAll}>
-            All
-          </Tab>
-        </nav>
+        <Tabs
+          label="Which refunds"
+          tabs={[
+            { view: undefined, text: 'Needs me' },
+            { view: 'all', text: 'All' },
+          ]}
+        />
       </PageHead>
       <FilterBar
         search={{
@@ -121,27 +118,5 @@ export function RefundList() {
         }
       />
     </>
-  );
-}
-
-function Tab({
-  view,
-  isHere,
-  children,
-}: {
-  view: string | undefined;
-  isHere: boolean;
-  children: string;
-}) {
-  return (
-    <FilterLink
-      changes={{ view, cursor: undefined }}
-      isHere={isHere}
-      className={`rounded px-3 py-1 font-medium hover:no-underline ${
-        isHere ? 'bg-accent text-white' : 'text-slate-700 hover:bg-slate-100'
-      }`}
-    >
-      {children}
-    </FilterLink>
   );
 }

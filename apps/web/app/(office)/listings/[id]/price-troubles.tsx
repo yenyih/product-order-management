@@ -1,10 +1,12 @@
+import Link from 'next/link';
 import { Money } from '@/components/values';
 import { channelName } from '@/lib/codes';
 import type { Listing } from '@/lib/endpoints/listings';
+import { refusedPricesOf } from '@/lib/endpoints/prices';
 
 /** The prices that the marketplace refused, and what can be done about them. */
 export function PriceTroubles({
-  listing: { status, variations, channel },
+  listing: { status, variations, channel, destination },
   canEdit,
 }: {
   listing: Listing;
@@ -34,10 +36,12 @@ export function PriceTroubles({
       </ul>
       <p className="mt-2 max-w-3xl">
         {canEdit
-          ? 'They are not sent again by themselves. A price is sent again once it changes here. ' +
-            'Or settle what the message names, archive this listing, and sell its products in a ' +
-            'new one.'
-          : 'They are not sent again by themselves. Operations or an admin settles this.'}
+          ? 'They are not sent again by themselves. Settle what the message names, then press ' +
+            '“Send again” in Prices, or change the price there.'
+          : 'They are not sent again by themselves. Operations or an admin settles this.'}{' '}
+        <Link href={refusedPricesOf(channel, destination.id)} className="font-medium">
+          Open these prices
+        </Link>
       </p>
     </div>
   );

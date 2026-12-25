@@ -32,6 +32,8 @@ function useFieldError(name: string | undefined, given: string | undefined): str
 
 interface FieldProps {
   label: string;
+  /** Only for screen readers, as where a table's heading says it already. */
+  isLabelHidden?: boolean;
   hint?: ReactNode;
   /** What is wrong with what is in it. */
   error?: string;
@@ -41,13 +43,14 @@ interface FieldProps {
 function Field({
   id,
   label,
+  isLabelHidden = false,
   hint,
   error,
   children,
 }: FieldProps & { id: string; children: ReactNode }) {
   return (
     <div>
-      <label htmlFor={id} className="mb-1 block font-medium">
+      <label htmlFor={id} className={isLabelHidden ? 'sr-only' : 'mb-1 block font-medium'}>
         {label}
       </label>
       {children}
@@ -77,11 +80,11 @@ interface InputProps extends Omit<InputHTMLAttributes<HTMLInputElement>, 'onChan
 }
 
 /** A label, its input, and a hint under it. */
-export function TextField({ label, hint, error, onChange, ...input }: InputProps) {
+export function TextField({ label, isLabelHidden, hint, error, onChange, ...input }: InputProps) {
   const id = useId();
   const problem = useFieldError(input.name, error);
   return (
-    <Field id={id} label={label} hint={hint} error={problem}>
+    <Field id={id} label={label} isLabelHidden={isLabelHidden} hint={hint} error={problem}>
       <input
         {...input}
         {...describedBy(id, { error: problem, hint })}

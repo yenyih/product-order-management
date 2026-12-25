@@ -719,7 +719,7 @@ test('the focus goes to what was done, also if a later look overtakes the readin
   page,
 }) => {
   await logIn(page, 'operations');
-  const { id } = await find(page, 'SHOPEE', 'Singapore Data Plan 10–50GB, 3–30 Days');
+  const { id } = await find(page, 'SHOPEE', 'China Unlimited Data, 8–30 Days');
   // The page looks again by itself because of the prices, and has a form that goes away.
   await sql(`UPDATE "ListingVariation" SET "pushStatus" = 'PENDING' WHERE "listingId" = '${id}'`);
   await sql(`UPDATE "Listing" SET "marketplaceStatus" = 'FAILED' WHERE id = '${id}'`);

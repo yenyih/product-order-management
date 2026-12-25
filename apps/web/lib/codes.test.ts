@@ -239,4 +239,45 @@ describe('errorText', () => {
   it('does not repeat an error of the page itself', () => {
     expect(codes.errorText(new TypeError('x is undefined')).text).not.toContain('undefined');
   });
+
+  const broken = (code: string, message: string, productCodes: string[]) => ({
+    listingId: '1',
+    channel: 'SHOPEE',
+    title: 'China Daily',
+    violation: { code, message, productCodes },
+    highest: { productCode: 'H', sku: 'SHP-H', variation: '3GB, 12 Days', priceMyr: '1150.00' },
+    lowest: { productCode: 'L', sku: 'SHP-L', variation: '1GB, 4 Days', priceMyr: '17.28' },
+  });
+
+  it('names both variations and the limit for a price range that is too wide', () => {
+    const error = new ApiError(409, 'PRICE_RATIO', 'Too far above', [
+      broken('PRICE_RATIO', 'Highest price 1150.00 is more than 7.5× the lowest price 17.28', []),
+    ]);
+    const { text, lines } = codes.errorText(error);
+    expect(text).toMatch(/nothing is saved/i);
+    expect(lines).toEqual([
+      '“China Daily” on Shopee: 3GB, 12 Days would cost MYR 1,150.00, and 1GB, 4 Days MYR 17.28. ' +
+        'The dearest may cost at most 7.5 times the cheapest.',
+    ]);
+  });
+
+  it('says how many variations a listing has, and how many would be allowed', () => {
+    const error = new ApiError(409, 'TOO_MANY_VARIATIONS', 'More than that', [
+      broken('TOO_MANY_VARIATIONS', '48 variations, the limit is 40', ['a', 'b']),
+    ]);
+    expect(codes.errorText(error).lines).toEqual([
+      '“China Daily” on Shopee: 48 variations, the limit is 40.',
+    ]);
+  });
+
+  it('leaves the products below cost to what lists them with the question', () => {
+    const error = new ApiError(409, 'BELOW_COST', 'Confirm them', [{ productCode: 'A' }]);
+    const { text, lines } = codes.errorText(error);
+    expect(text).toMatch(/below what the eSIMs cost.*nothing is saved/i);
+    expect(lines).toEqual([]);
+  });
+
+  it('says in other words that prices can’t be sent again', () => {
+    expect(codes.errorText(new ApiError(409, 'NOTHING_FAILED', 'x')).text).toMatch(/meanwhile/);
+  });
 });

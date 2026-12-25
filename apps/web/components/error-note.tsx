@@ -8,6 +8,15 @@ import { Button } from './button';
 /** What is open on the order that the page is about, for errors that name some of it. */
 export const OpenCodes = createContext<readonly string[]>([]);
 
+/** These say themselves what to do, and reading again wouldn't help. */
+const CLEAR_ERRORS = new Set([
+  'LISTING_INVALID',
+  'PERHAPS_CREATED',
+  'PRICE_RATIO',
+  'TOO_MANY_VARIATIONS',
+  'BELOW_COST',
+]);
+
 /**
  * What went wrong. If the page may be out of date, it offers to read it again, which leaves
  * everything that was entered as it is.
@@ -29,8 +38,7 @@ export function ErrorNote({
   const status = error instanceof ApiError ? error.status : null;
   const mayBeOld =
     status !== null &&
-    // These say themselves what to do, and reading again wouldn't help.
-    !['LISTING_INVALID', 'PERHAPS_CREATED'].includes((error as ApiError).code) &&
+    !CLEAR_ERRORS.has((error as ApiError).code) &&
     (status === 0 || status === 404 || status === 409 || status >= 500);
   const reload = async () => {
     setBusy(true);

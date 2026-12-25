@@ -343,7 +343,7 @@ export function errorText(
   error: unknown,
   atFields: readonly string[] = [],
   open: readonly string[] = [],
-): { text: string; lines: string[] } {
+): { text: string; lines: string[]; link?: { href: string; text: string } } {
   if (!(error instanceof ApiError)) {
     return { text: 'Something went wrong on this page. Reload it, then try again.', lines: [] };
   }
@@ -373,6 +373,12 @@ export function errorText(
           const { message: why } = Object(part) as { message?: unknown };
           return typeof why === 'string' ? [why] : [];
         }),
+      };
+    case 'PERHAPS_CREATED':
+      return {
+        text: `${message}.`,
+        lines: [],
+        link: { href: String(details), text: 'Look for it in the list (in a new tab)' },
       };
     case 'INVALID_INPUT':
       return {

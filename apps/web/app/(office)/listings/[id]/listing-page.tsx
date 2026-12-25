@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useCallback, useState } from 'react';
 import { ActionArea, ActionForm } from '@/components/actions';
+import { Button } from '@/components/button';
 import { LimitMeters } from '@/components/limit-meters';
 import { ListingTable } from '@/components/listing-grid';
 import { Loaded } from '@/components/loaded';
@@ -11,7 +12,7 @@ import { Facts, PageHead, Panel } from '@/components/panel';
 import { StatusBadge, Time } from '@/components/values';
 import { channelName } from '@/lib/codes';
 import { type Listing, listingCalls, listingPath } from '@/lib/endpoints/listings';
-import { LISTING_STATUS, marketplaceState, PRODUCT_TYPES } from '@/lib/listing-texts';
+import { isMoving, LISTING_STATUS, marketplaceState, PRODUCT_TYPES } from '@/lib/listing-texts';
 import { useCan } from '@/lib/permissions';
 import { useApi } from '@/lib/use-api';
 import { ListingBuilder } from '../listing-builder';
@@ -22,22 +23,44 @@ import { WholeListing } from './whole-listing';
 
 export function ListingPage({ id }: { id: string }) {
   const listing = useApi<Listing>(listingPath(id));
+  const isWaiting = !!listing.data && isMoving(listing.data);
+  // Each round of looking again has an end. `ended` is the last one that did.
+  const [round, setRound] = useState(1);
+  const [ended, setEnded] = useState(0);
+  const stop = useCallback(() => setEnded(round), [round]);
+  // What it waited for has come. The next thing to wait for has a round of its own.
+  if (!isWaiting && ended === round) setRound(round + 1);
+  const looking: Looking = {
+    isWaiting,
+    hasStopped: ended === round,
+    start: () => {
+      setRound(round + 1);
+      void listing.reload();
+    },
+  };
   return (
     <ActionArea reload={listing.reload}>
       <p className="mb-2">
         <Link href="/listings">All listings</Link>
       </p>
-      <Loaded request={listing}>{(data) => <ListingView listing={data} />}</Loaded>
-      <LookAgain isWaiting={listing.data?.marketplace?.status === 'PENDING'} />
+      <Loaded request={listing}>{(data) => <ListingView listing={data} looking={looking} />}</Loaded>
+      <LookAgain key={round} isWaiting={isWaiting} onStop={stop} />
     </ActionArea>
   );
+}
+
+/** Whether the page waits for something, and looks for it by itself. */
+interface Looking {
+  isWaiting: boolean;
+  hasStopped: boolean;
+  start: () => void;
 }
 
 type Mode = 'EVERYTHING' | 'TITLE' | 'NOTHING';
 const modeOf = ({ actions }: Listing): Mode =>
   actions.includes('EDIT') ? 'EVERYTHING' : actions.includes('EDIT_TITLE') ? 'TITLE' : 'NOTHING';
 
-function ListingView({ listing }: { listing: Listing }) {
+function ListingView({ listing, looking }: { listing: Listing; looking: Looking }) {
   const { title, status, channel, destination, productType, limits } = listing;
   const [isUnsaved, setIsUnsaved] = useState(false);
   // If someone else publishes or archives it meanwhile, what was entered here stays to be seen.
@@ -54,7 +77,9 @@ function ListingView({ listing }: { listing: Listing }) {
         </span>
       </PageHead>
       <div className="space-y-4">
-        {(listing.marketplace !== null || listing.limitBreach) && <Standing listing={listing} />}
+        {(listing.marketplace !== null || listing.limitBreach) && (
+          <Standing listing={listing} looking={looking} />
+        )}
         <Panel title={status === 'DRAFT' ? 'Draft' : 'Products and limits'}>
           {mode === 'EVERYTHING' ? (
             <ListingBuilder
@@ -80,7 +105,7 @@ function ListingView({ listing }: { listing: Listing }) {
 }
 
 /** How it stands at the marketplace, and what can be done about that. */
-function Standing({ listing }: { listing: Listing }) {
+function Standing({ listing, looking }: { listing: Listing; looking: Looking }) {
   const { id, channel, status, marketplace, actions } = listing;
   const canEdit = useCan('listings.edit');
   const state = marketplaceState(listing);
@@ -88,10 +113,7 @@ function Standing({ listing }: { listing: Listing }) {
   return (
     <Panel title={channel === 'WEBSITE' ? 'On the website' : `At ${there}`}>
       <div className="space-y-3">
-        <ListingState
-          listing={listing}
-          hasOldPrices={listing.variations.some(({ push }) => push && push.status !== 'SYNCED')}
-        />
+        <ListingState listing={listing} />
         {listing.limitBreach && (
           <p className="max-w-3xl">
             Its prices have to come back within the limit. Or sell its products in a new listing.
@@ -104,10 +126,16 @@ function Standing({ listing }: { listing: Listing }) {
               : state.advice}
           </p>
         )}
-        {marketplace?.status === 'PENDING' && (
-          <p className="text-muted">This page looks again every few seconds, for 10 minutes.</p>
-        )}
-        <PriceTroubles listing={listing} />
+        {looking.isWaiting &&
+          (looking.hasStopped ? (
+            <div className="flex flex-wrap items-center gap-2 text-muted">
+              <p>This page no longer looks by itself, so this may be old.</p>
+              <Button onClick={looking.start}>Reload</Button>
+            </div>
+          ) : (
+            <p className="text-muted">This page looks again every few seconds, for 10 minutes.</p>
+          ))}
+        <PriceTroubles listing={listing} canEdit={canEdit} />
         <Facts
           facts={[
             [`Item at ${there}`, marketplace?.itemId],

@@ -1,7 +1,7 @@
 'use client';
 
 import { useRouter } from 'next/navigation';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ActionForm, sayOnNextPage, useActions } from '@/components/actions';
 import { ErrorNote } from '@/components/error-note';
 import { TextField } from '@/components/field';
@@ -19,7 +19,7 @@ import {
   type Limits,
   type Listing,
   listingCalls,
-  listingPath,
+  type ListingStatus,
 } from '@/lib/endpoints/listings';
 import type { Channel } from '@/lib/endpoints/orders';
 import {
@@ -28,6 +28,7 @@ import {
   type ProductType,
   readOffered,
 } from '@/lib/endpoints/products';
+import { perhapsCreated } from '@/lib/listing-draft';
 import {
   addOptions,
   type Cell,
@@ -38,13 +39,11 @@ import {
   draftOf,
   EMPTY_DRAFT,
   isOutdated,
-  keyOf,
   nameAt,
   optionsToAdd,
   removeOption,
   type Shelf,
   shelfOf,
-  storedContents,
   strangersOf,
   takersIn,
   type Tier,
@@ -52,8 +51,9 @@ import {
   toggleLine,
 } from '@/lib/listing-grid';
 import { violationText } from '@/lib/listing-texts';
-import { useApi, useReload } from '@/lib/use-api';
+import { useApi } from '@/lib/use-api';
 import { useListingCheck } from '@/lib/use-listing-check';
+import { useListingDraft } from '@/lib/use-listing-draft';
 
 interface Props {
   about: { channel: Channel; destination: Destination; productType: ProductType };
@@ -83,16 +83,6 @@ const isRefusal = (problem: unknown) =>
 
 const NOTHING_SOLD: ReadonlySet<string> = new Set();
 
-/** What was saved last, as far as this person knows. */
-interface Base {
-  version: number;
-  key: string;
-}
-const baseOf = (listing: Listing): Base => ({
-  version: listing.version,
-  key: keyOf(storedContents(listing)),
-});
-
 function Editor({
   about: { channel, destination, productType },
   limits,
@@ -113,26 +103,16 @@ function Editor({
     () => shelfOf(products, listing?.id ?? null, sold),
     [products, listing?.id, sold],
   );
-  const contentsIn = (draft: Draft) =>
-    contentsOf(draft, shelf, { destination: destination.id, productType });
-
   const start = listing ?? copyOf;
-  const [draft, setDraft] = useState(() => (start ? draftOf(start, shelf) : EMPTY_DRAFT));
-  const [base, setBase] = useState<Base>(() =>
-    listing ? baseOf(listing) : { version: 0, key: keyOf(contentsIn(draft)) },
+  const { draft, contents, isUnsaved, change, ...form } = useListingDraft<Draft>(
+    listing,
+    () => (start ? draftOf(start, shelf) : EMPTY_DRAFT),
+    {
+      contentsOf: (entered) =>
+        contentsOf(entered, shelf, { destination: destination.id, productType }),
+      draftOf: (stored) => draftOf(stored, shelf),
+    },
   );
-  const contents = contentsIn(draft);
-  const key = keyOf(contents);
-  const isUnsaved = key !== base.key;
-  const use = (stored: Listing) => {
-    setBase(baseOf(stored));
-    setDraft(draftOf(stored, shelf));
-  };
-  // What others saved comes in as long as nothing is lost by it. Otherwise it waits: saving is then
-  // refused, and says why.
-  if (listing && listing.version > base.version) {
-    if (!isUnsaved || keyOf(storedContents(listing)) === key) use(listing);
-  }
   useEffect(() => onUnsaved?.(isUnsaved), [onUnsaved, isUnsaved]);
 
   // The title has no part in the check, and may still be empty.
@@ -172,61 +152,44 @@ function Editor({
   ];
   const isReady = answer !== undefined && inTheWay.length === 0;
 
-  // What is being sent must not change under it. The fields are off meanwhile, but not the grid.
-  const isSending = useRef(false);
-  const change = (next: Draft) => {
-    if (!isSending.current) setDraft(next);
-  };
-  const save = async (): Promise<{ id: string; version: number }> => {
-    if (!listing) return createListing(channel, contents);
-    if (!isUnsaved) return { id: listing.id, version: base.version };
-    const saved = await listingCalls(listing.id).save(base.version, contents);
-    // So that the next step counts from here, also if reading it again fails.
-    setBase({ version: saved.version, key });
-    return saved;
-  };
+  const create = () =>
+    createListing(channel, contents).catch((problem: unknown) => {
+      throw perhapsCreated(problem, channel, contents.title);
+    });
   /** Only for a new one. Never resolves, as this page is about to be left. */
   const openIt = (id: string, text: string) => {
     sayOnNextPage(text);
     router.replace(`/listings/${id}`);
     return new Promise<never>(() => {});
   };
-  const saveOnly = async () => {
-    isSending.current = true;
-    try {
-      const { id } = await save();
-      if (!listing) return await openIt(id, 'Saved as a draft.');
-      return isLive ? 'Saved. Buyers see the change now.' : 'The draft is saved.';
-    } catch (problem) {
+  const send = (sending: () => Promise<string>) =>
+    form.freezeFor(sending).catch((problem: unknown) => {
       lookAgainAfter(problem);
       throw problem;
-    } finally {
-      isSending.current = false;
-    }
+    });
+  const saveOnly = async () => {
+    if (!listing) return openIt((await create()).id, 'Saved as a draft.');
+    await form.save(listing);
+    return isLive ? 'Saved. Buyers see the change now.' : 'The draft is saved.';
   };
   const saveAndPublish = async () => {
-    let saved: { id: string; version: number } | undefined;
-    isSending.current = true;
-    try {
-      saved = await save();
-      const { status } = await listingCalls(saved.id).publish(saved.version);
-      // On a marketplace this form is about to go, and nothing may change in it before.
-      isSending.current = status !== 'LIVE';
-      const text =
-        status === 'LIVE'
-          ? 'Published. It is live on the website.'
-          : `Sent to ${channelName(channel)}. This page shows when it is live.`;
-      return listing ? text : await openIt(saved.id, text);
-    } catch (problem) {
-      // The draft exists by now, so another try must not make a second one.
-      if (!listing && saved) {
-        const why = isRefusal(problem) ? 'See below what is in the way.' : errorText(problem).text;
-        return openIt(saved.id, `Saved as a draft, but not published. ${why}`);
-      }
-      isSending.current = false;
-      lookAgainAfter(problem);
-      throw problem;
-    }
+    const textFor = (status: ListingStatus) =>
+      status === 'LIVE'
+        ? 'Published. It is live on the website.'
+        : `Sent to ${channelName(channel)}. This page shows when it is live.`;
+    if (listing) return textFor((await form.publish(listing)).status);
+    const { id, version } = await create();
+    const text = await listingCalls(id)
+      .publish(version)
+      .then(
+        ({ status }) => textFor(status),
+        // The draft exists by now, so another try must not make a second one.
+        (problem: unknown) => {
+          const why = isRefusal(problem) ? 'See below what is in the way.' : errorText(problem).text;
+          return `Saved as a draft, but not published. ${why}`;
+        },
+      );
+    return openIt(id, text);
   };
   /** The server knows something that this page doesn't. */
   const lookAgainAfter = (problem: unknown) => {
@@ -238,27 +201,25 @@ function Editor({
 
   const strangers = start ? strangersOf(start, shelf) : [];
   const verb = isLive ? 'saving' : 'publishing';
-  const reloadListing = useReload<Listing>(listingPath(listing?.id ?? ''));
   return (
     <>
       <UnsavedChanges has={isUnsaved} />
       <ActionForm<Listing>
         submit={isLive ? 'Save changes' : 'Save draft'}
-        onSubmit={saveOnly}
+        onSubmit={() => send(saveOnly)}
         isSecondary={!isLive}
         isDisabled={isLive ? !isUnsaved || !isReady : listing !== undefined && !isUnsaved}
         also={
           isLive
             ? undefined
-            : { submit: 'Publish', onSubmit: saveAndPublish, isDisabled: !isReady }
+            : {
+                submit: 'Publish',
+                onSubmit: () => send(saveAndPublish),
+                isDisabled: !isReady,
+              }
         }
-        latest={
-          listing && {
-            reload: reloadListing,
-            // If nobody has changed it, as after a lost connection, what was entered stays.
-            use: (stored) => stored.version > base.version && use(stored),
-          }
-        }
+        onDone={form.free}
+        latest={form.latest}
       >
         <Names draft={draft} onChange={(names) => change({ ...draft, ...names })} />
         {strangers.length > 0 && (

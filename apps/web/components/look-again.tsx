@@ -10,9 +10,10 @@ const FOR_AT_MOST_MS = 10 * 60_000;
  * Reads the page's data again while `isWaiting` says that something is on its way, for 10 minutes
  * at most: a few seconds after the last look has ended, so that a slow answer is waited for and no
  * looks pile up. Not while the tab is hidden, and not while a dialog is open, so that nothing
- * changes behind what someone is deciding. Belongs inside an `ActionArea`.
+ * changes behind what someone is deciding. Belongs inside an `ActionArea`. `onStop` is told once the
+ * 10 minutes are over; with another `key` it starts anew.
  */
-export function LookAgain({ isWaiting }: { isWaiting: boolean }) {
+export function LookAgain({ isWaiting, onStop }: { isWaiting: boolean; onStop?: () => void }) {
   const { reload, isDeciding } = useActions();
   useEffect(() => {
     if (!isWaiting) return;
@@ -26,7 +27,7 @@ export function LookAgain({ isWaiting }: { isWaiting: boolean }) {
       timer = setTimeout(look, EVERY_MS);
     };
     const look = () => {
-      if (Date.now() - since >= FOR_AT_MOST_MS) return;
+      if (Date.now() - since >= FOR_AT_MOST_MS) return onStop?.();
       if (isDeciding()) return wait();
       isLooking = true;
       void reload().finally(() => {
@@ -42,6 +43,6 @@ export function LookAgain({ isWaiting }: { isWaiting: boolean }) {
       clearTimeout(timer);
       document.removeEventListener('visibilitychange', wait);
     };
-  }, [isWaiting, reload, isDeciding]);
+  }, [isWaiting, onStop, reload, isDeciding]);
   return null;
 }

@@ -8,7 +8,7 @@ import {
   toText,
   validateListing,
 } from '@esim/domain';
-import type { Check, Contents, Figures, Limits, Listing } from './endpoints/listings.ts';
+import type { Check, Contents, Figures, Limits, Listing, Violation } from './endpoints/listings.ts';
 import type { Channel } from './endpoints/orders.ts';
 import type { OfferedProduct, ProductType } from './endpoints/products.ts';
 
@@ -41,6 +41,8 @@ export interface Offer {
   onSale: boolean;
   /** Another listing on this channel that sells it now. */
   takenBy: { id: string; title: string } | null;
+  /** The provider sells it, or the listing does already. */
+  canSell: boolean;
   canChoose: boolean;
 }
 
@@ -71,7 +73,8 @@ export function shelfOf(
   const byPair = new Map<string, Offer[]>();
   for (const { id, productCode, option1, option2, usageDays, priceMyr, onSale, listing } of products) {
     const takenBy = listing && listing.id !== listingId ? listing : null;
-    const canChoose = takenBy === null && (onSale || sold.has(id));
+    const canSell = onSale || sold.has(id);
+    const canChoose = takenBy === null && canSell;
     const offer = {
       id,
       productCode,
@@ -81,6 +84,7 @@ export function shelfOf(
       priceMyr,
       onSale,
       takenBy,
+      canSell,
       canChoose,
     };
     byId.set(id, offer);
@@ -258,7 +262,28 @@ const limitsOf = ({ maxPriceRatio, ...rest }: Limits): ChannelLimits => ({
   maxPriceRatio: maxPriceRatio === null ? null : money(maxPriceRatio),
 });
 
-/** What can be told without asking the API: the limits, by the rule that it uses itself. */
+/** The products that can't be published, in the order and with the codes of the API. */
+function refusedIn(offers: Offer[]): Violation[] {
+  const codesOf = (found: Offer[]) => found.map(({ productCode }) => productCode);
+  const offSale = codesOf(offers.filter(({ canSell }) => !canSell));
+  const takers = new Map(offers.flatMap(({ takenBy }) => (takenBy ? [[takenBy.id, takenBy]] : [])));
+  return [
+    ...(offSale.length > 0
+      ? [{ code: 'PRODUCT_OFF_SALE' as const, message: 'Off sale', productCodes: offSale }]
+      : []),
+    ...[...takers.values()].map(({ id, title }) => ({
+      code: 'PRODUCT_TAKEN' as const,
+      message: 'Taken',
+      productCodes: codesOf(offers.filter(({ takenBy }) => takenBy?.id === id)),
+      listing: { id, title },
+    })),
+  ];
+}
+
+/**
+ * What can be told without asking the API: the limits, by the rule that it uses itself, and which
+ * products are taken or off sale, as of when they were read.
+ */
 export function checkHere(
   channel: Channel,
   contents: Contents,
@@ -293,7 +318,7 @@ export function checkHere(
   const prices = variations.map(({ priceMyr }) => priceMyr).sort((a, b) => a.comparedTo(b));
   const [lowest, highest] = [prices[0], prices.at(-1)];
   return {
-    violations,
+    violations: [...violations, ...refusedIn(offers.map(({ offer }) => offer))],
     variationCount: variations.length,
     lowestMyr: lowest ? toText(lowest) : null,
     highestMyr: highest ? toText(highest) : null,
@@ -304,13 +329,15 @@ export function checkHere(
 
 /** Whether the API sees other prices than the grid shows, or other products that are taken. */
 export function isOutdated(shelf: Shelf, here: Check, answer: Check): boolean {
-  const codes = answer.violations.flatMap(({ code, productCodes }) =>
-    code === 'PRODUCT_TAKEN' || code === 'PRODUCT_OFF_SALE' ? productCodes : [],
-  );
-  const refused = new Set(codes);
+  const refusedBy = ({ violations }: Check) =>
+    violations.flatMap(({ code, productCodes }) =>
+      code === 'PRODUCT_TAKEN' || code === 'PRODUCT_OFF_SALE' ? productCodes : [],
+    );
+  const refused = new Set(refusedBy(answer));
   return (
     here.lowestMyr !== answer.lowestMyr ||
     here.highestMyr !== answer.highestMyr ||
+    refusedBy(here).some((code) => !refused.has(code)) ||
     [...shelf.byId.values()].some((offer) => offer.canChoose && refused.has(offer.productCode))
   );
 }

@@ -14,7 +14,7 @@ import { dataLabelOf, LISTED, priceOf, readLimits, readSetting } from '../pricin
 import { describeListing } from './listing-description.js';
 import { listingNotFound } from './listing.service.js';
 import { actionsOf, figuresOf, shownLimits } from './listing-rules.js';
-import { readPrices } from './listing-store.js';
+import { readPrices, readPushes } from './listing-store.js';
 
 export interface ListingFilters {
   channel?: Channel;
@@ -289,6 +289,9 @@ export class ListingLists {
       rows.map(({ id }) => id),
       setting,
     );
+    const isOnMarketplace = ({ channel, status }: ListingRow) =>
+      channel !== 'WEBSITE' && status === 'LIVE';
+    const pushes = await readPushes(this.db, rows.filter(isOnMarketplace).map(({ id }) => id));
     return rows.map((row) => ({
       id: row.id,
       channel: row.channel,
@@ -307,6 +310,8 @@ export class ListingLists {
         error: row.marketplaceError,
         itemId: row.externalItemId,
       },
+      /** The prices that its marketplace doesn't have. Null unless it is live on one. */
+      pushes: isOnMarketplace(row) ? (pushes.get(row.id) ?? { refused: 0, pending: 0 }) : null,
       actions: can(role, 'listings.edit') ? actionsOf(row) : [],
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,

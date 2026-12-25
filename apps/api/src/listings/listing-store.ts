@@ -185,6 +185,25 @@ export async function readPrices(
   return prices;
 }
 
+/** How many prices of a listing its marketplace doesn't have. */
+export interface Pushes {
+  /** Refused, or given up after 24 hours without an answer. Not sent again by themselves. */
+  refused: number;
+  /** Sent soon, or held back while the listing is over a limit. */
+  pending: number;
+}
+
+/** Of the variations that each listing sells now. */
+export async function readPushes(tx: Tx, listingIds: string[]): Promise<Map<string, Pushes>> {
+  const rows = await tx.$queryRaw<(Pushes & { listingId: string })[]>`
+    SELECT "listingId", count(*) FILTER (WHERE "pushStatus" = 'FAILED')::int AS refused,
+      count(*) FILTER (WHERE "pushStatus" = 'PENDING')::int AS pending
+    FROM "ListingVariation"
+    WHERE "listingId" = ANY(${listingIds}::uuid[]) AND active
+    GROUP BY "listingId"`;
+  return new Map(rows.map(({ listingId, ...pushes }) => [listingId, pushes]));
+}
+
 /** Null if there is none with this id. */
 export async function readDestinationCode(tx: Tx, id: string): Promise<Destination | null> {
   const row = await tx.destination.findUnique({ where: { id }, select: { code: true } });

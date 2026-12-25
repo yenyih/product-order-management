@@ -69,8 +69,8 @@ const COLUMNS: Column<ListingRow>[] = [
   { head: 'Changed (MYT)', cell: ({ updatedAt }) => <Time value={updatedAt} bare /> },
 ];
 
-// Only a new cost can do that to a listing that is live.
-const BREACH = { true: 'By a new cost', false: 'Not by a new cost' };
+// "No" is every other listing: also drafts, and those whose prices were refused.
+const HELD_BACK = { true: 'Yes', false: 'No' };
 
 export function ListingList() {
   const { get, set, isFiltered } = useFilters();
@@ -126,7 +126,7 @@ export function ListingList() {
         )}
         {select('productType', 'Type', optionsOf(PRODUCT_TYPES, 'All'))}
         {select('status', 'Status', optionsOf(LISTING_STATUS, 'All'))}
-        {select('breach', 'Over the limit', optionsOf(BREACH, 'All'))}
+        {select('breach', 'Prices held back', optionsOf(HELD_BACK, 'All'))}
       </FilterBar>
       <DataTable
         title="Listings"

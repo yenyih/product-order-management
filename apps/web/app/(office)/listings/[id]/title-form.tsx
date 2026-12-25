@@ -1,14 +1,14 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
 import { ActionForm } from '@/components/actions';
 import { TextField } from '@/components/field';
 import { Note } from '@/components/panel';
 import { UnsavedChanges } from '@/components/unsaved-changes';
 import { channelName } from '@/lib/codes';
-import { type Listing, listingCalls, listingPath } from '@/lib/endpoints/listings';
+import type { Listing } from '@/lib/endpoints/listings';
 import { storedContents } from '@/lib/listing-grid';
-import { useReload } from '@/lib/use-api';
+import { useListingDraft } from '@/lib/use-listing-draft';
 
 /** For a listing that is live on a marketplace, where nothing else can change. */
 export function TitleForm({
@@ -18,17 +18,17 @@ export function TitleForm({
   listing: Listing;
   onUnsaved: (isUnsaved: boolean) => void;
 }) {
-  const [base, setBase] = useState(listing);
-  const [title, setTitle] = useState(listing.title);
-  const isUnsaved = title.trim() !== base.title;
-  const use = (stored: Listing) => {
-    setBase(stored);
-    setTitle(stored.title);
-  };
-  // As in the builder: what others saved comes in unless it would drop what was typed.
-  if (listing.version > base.version && (!isUnsaved || title.trim() === listing.title)) use(listing);
+  const {
+    draft: title,
+    isUnsaved,
+    change,
+    ...form
+  } = useListingDraft<string>(listing, () => listing.title, {
+    // Everything else goes back as it was, which the API insists on.
+    contentsOf: (entered) => ({ ...storedContents(listing), title: entered.trim() }),
+    draftOf: (stored) => stored.title,
+  });
   useEffect(() => onUnsaved(isUnsaved), [onUnsaved, isUnsaved]);
-  const reload = useReload<Listing>(listingPath(listing.id));
   const there = channelName(listing.channel);
   return (
     <>
@@ -41,14 +41,14 @@ export function TitleForm({
         submit="Save title"
         isSecondary
         isDisabled={!isUnsaved}
-        onSubmit={async () => {
-          // Everything else goes back as it was, which the API insists on.
-          const contents = { ...storedContents(base), title: title.trim() };
-          const { version } = await listingCalls(listing.id).save(base.version, contents);
-          setBase({ ...base, version, title: contents.title });
-          return `Saved. We are telling ${there} the new title.`;
-        }}
-        latest={{ reload, use: (stored) => stored.version > base.version && use(stored) }}
+        onSubmit={() =>
+          form.freezeFor(async () => {
+            await form.save(listing);
+            return `Saved. We are telling ${there} the new title.`;
+          })
+        }
+        onDone={form.free}
+        latest={form.latest}
       >
         <div className="max-w-2xl">
           <TextField
@@ -58,7 +58,7 @@ export function TitleForm({
             maxLength={255}
             autoComplete="off"
             value={title}
-            onChange={setTitle}
+            onChange={change}
           />
         </div>
       </ActionForm>

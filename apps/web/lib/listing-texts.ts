@@ -97,6 +97,41 @@ export function marketplaceState({
   }
 }
 
+/** What buyers at the marketplace don't see yet. */
+function priceBadges({
+  channel,
+  limitBreach,
+  pushes,
+}: Pick<ListingRow, 'channel' | 'limitBreach' | 'pushes'>): Label[] {
+  if (!pushes) return [];
+  const there = channelName(channel);
+  const { refused, pending } = pushes;
+  return [
+    ...(refused > 0 ? [[`${there} refused ${count(refused, 'price')}`, 'bad'] as Label] : []),
+    // Over a limit they are held back instead, which has a text of its own.
+    ...(pending > 0 && !limitBreach
+      ? [[`${count(pending, 'price')} on ${pending === 1 ? 'its' : 'their'} way`, 'busy'] as Label]
+      : []),
+  ];
+}
+
+type AtMarketplace = Pick<
+  ListingRow,
+  'channel' | 'status' | 'marketplace' | 'limitBreach' | 'pushes'
+>;
+
+/** All of how it stands there. It is only in sync if buyers see all of our prices. */
+export function marketplaceBadges(listing: AtMarketplace): Label[] {
+  const state = marketplaceState(listing)?.label;
+  const prices = priceBadges(listing);
+  const isHidden = state?.[1] === 'good' && (listing.limitBreach || prices.length > 0);
+  return [...(state && !isHidden ? [state] : []), ...prices];
+}
+
+/** Whether something at the marketplace settles by itself, so that it is worth another look. */
+export const isMoving = ({ marketplace, limitBreach, pushes }: AtMarketplace): boolean =>
+  marketplace?.status === 'PENDING' || (!limitBreach && pushes !== null && pushes.pending > 0);
+
 /** Within a sentence. */
 const nameOfPlace = (channel: Channel) =>
   channel === 'WEBSITE' ? 'the website' : channelName(channel);

@@ -25,12 +25,12 @@ export function ErrorNote({
 }) {
   const [busy, setBusy] = useState(false);
   const [hasFailed, setHasFailed] = useState(false);
-  const { text, lines } = errorText(error, atFields, useContext(OpenCodes));
+  const { text, lines, link } = errorText(error, atFields, useContext(OpenCodes));
   const status = error instanceof ApiError ? error.status : null;
   const mayBeOld =
     status !== null &&
-    // Says itself what to change, in what was entered.
-    (error as ApiError).code !== 'LISTING_INVALID' &&
+    // These say themselves what to do, and reading again wouldn't help.
+    !['LISTING_INVALID', 'PERHAPS_CREATED'].includes((error as ApiError).code) &&
     (status === 0 || status === 404 || status === 409 || status >= 500);
   const reload = async () => {
     setBusy(true);
@@ -47,6 +47,14 @@ export function ErrorNote({
             <li key={index}>{line}</li>
           ))}
         </ul>
+      )}
+      {link && (
+        <p className="mt-1">
+          {/* Not here, as what was entered would be lost. */}
+          <a href={link.href} target="_blank" rel="noreferrer" className="underline">
+            {link.text}
+          </a>
+        </p>
       )}
       {hasFailed && <p className="mt-1">Reloading did not work. Try again in a moment.</p>}
       {onReload && mayBeOld && (

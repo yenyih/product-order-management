@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type {
   Figures,
+  ListingRow,
   ListingStatus,
   PushStatus,
   Violation,
@@ -53,6 +54,52 @@ describe('how a listing stands at its marketplace', () => {
     enumOf('ListingStatus').forEach((status) =>
       expect(stateOf(status as ListingStatus, null)).toBeUndefined(),
     );
+  });
+});
+
+describe('the prices of a live listing', () => {
+  const live = (change: Partial<ListingRow> = {}) => ({
+    channel: 'SHOPEE' as const,
+    status: 'LIVE' as const,
+    marketplace: { status: 'SYNCED' as const, error: null, itemId: '1' },
+    limitBreach: false,
+    pushes: { refused: 0, pending: 0 },
+    ...change,
+  });
+  const IN_SYNC = ['In sync with Shopee', 'good'];
+  const REFUSED = ['Shopee refused 2 prices', 'bad'];
+
+  it.each<[string, Partial<ListingRow>, unknown[]]>([
+    ['all taken', {}, [IN_SYNC]],
+    ['two refused', { pushes: { refused: 2, pending: 0 } }, [REFUSED]],
+    ['one on its way', { pushes: { refused: 0, pending: 1 } }, [['1 price on its way', 'busy']]],
+    [
+      'both',
+      { pushes: { refused: 2, pending: 3 } },
+      [REFUSED, ['3 prices on their way', 'busy']],
+    ],
+    // They are held back, so none is on its way, but buyers don't see them either.
+    ['over a limit', { limitBreach: true, pushes: { refused: 0, pending: 3 } }, []],
+    ['on the website', { channel: 'WEBSITE', marketplace: null, pushes: null }, []],
+    [
+      'refused, while a title is on its way',
+      {
+        marketplace: { status: 'PENDING', error: null, itemId: '1' },
+        pushes: { refused: 2, pending: 0 },
+      },
+      [['Shopee is being told of a change', 'busy'], REFUSED],
+    ],
+  ])('%s', (_, change, badges) => {
+    expect(texts.marketplaceBadges(live(change))).toEqual(badges);
+  });
+
+  it('are worth another look while they are on their way', () => {
+    expect(texts.isMoving(live())).toBe(false);
+    expect(texts.isMoving(live({ pushes: { refused: 1, pending: 0 } }))).toBe(false);
+    expect(texts.isMoving(live({ pushes: { refused: 0, pending: 1 } }))).toBe(true);
+    expect(texts.isMoving(live({ limitBreach: true, pushes: { refused: 0, pending: 1 } }))).toBe(false);
+    const marketplace = { status: 'PENDING' as const, error: null, itemId: null };
+    expect(texts.isMoving(live({ marketplace }))).toBe(true);
   });
 });
 

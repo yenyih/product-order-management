@@ -64,6 +64,11 @@ export interface ListingRow extends Figures {
   limitBreach: boolean;
   /** Null for the website, and before it is published for the first time. */
   marketplace: { status: PushStatus; error: string | null; itemId: string | null } | null;
+  /**
+   * How many prices the marketplace refused, and how many it has yet to take. Those are held back
+   * with `limitBreach`. Null unless it is live on a marketplace.
+   */
+  pushes: { refused: number; pending: number } | null;
   actions: ListingAction[];
   createdAt: string;
   updatedAt: string;

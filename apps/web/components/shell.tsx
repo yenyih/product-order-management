@@ -13,6 +13,7 @@ import { Button } from './button';
 import { ErrorNote } from './error-note';
 import { Loaded } from './loaded';
 import { NAVIGATION } from './navigation';
+import { askBeforeLeaving } from './unsaved-changes';
 
 /** Around every page of the back office. Without a session, reading who it is leads to the login. */
 export function Shell({ children }: { children: ReactNode }) {
@@ -95,7 +96,7 @@ function SideBar() {
               <span className="text-muted"> · {ROLES[staff.role]}</span>
             )}
           </p>
-          <Button busy={busy} onClick={() => void run()}>
+          <Button busy={busy} onClick={() => askBeforeLeaving(run)}>
             Log out
           </Button>
           {error !== null && <ErrorNote error={error} />}

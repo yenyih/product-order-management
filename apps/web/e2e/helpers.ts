@@ -128,11 +128,16 @@ export async function pageLinkOf({ email }: TestOrder): Promise<string> {
 }
 
 /** What the API has, for whoever is logged in on `page`, as the page itself would ask. */
-export const admin = <T>(page: Page, path: string, body?: object): Promise<T> =>
+export const admin = <T>(
+  page: Page,
+  path: string,
+  body?: object,
+  method = body ? 'POST' : 'GET',
+): Promise<T> =>
   page.evaluate(
-    async ([path, body]) => {
+    async ([path, body, method]) => {
       const response = await fetch(path!, {
-        method: body ? 'POST' : 'GET',
+        method,
         headers: body ? { 'content-type': 'application/json' } : {},
         body,
       });
@@ -140,7 +145,7 @@ export const admin = <T>(page: Page, path: string, body?: object): Promise<T> =>
       if (!response.ok) throw new Error(`${path} answered ${response.status}: ${text}`);
       return text ? (JSON.parse(text) as unknown) : null;
     },
-    [path, body && JSON.stringify(body)] as const,
+    [path, body && JSON.stringify(body), method] as const,
   ) as Promise<T>;
 
 /**

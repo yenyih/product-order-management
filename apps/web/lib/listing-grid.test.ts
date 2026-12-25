@@ -298,6 +298,56 @@ describe('the meters', () => {
     // The grid shows that one as taken already.
     expect(grid.isOutdated(shelf, here, taken('CODE-10GB-2'))).toBe(false);
   });
+
+  it('are out of date once the API no longer sees a product as taken', () => {
+    const chosen = new Set(['10GB/2', '10GB/1']);
+    const here = check({ ...build(['10GB'], ['1 Day', '2 Days']), chosen });
+    expect(grid.isOutdated(shelf, here, here)).toBe(false);
+    expect(grid.isOutdated(shelf, here, { ...here, violations: [] })).toBe(true);
+  });
+});
+
+describe('what the grid says before the API has answered', () => {
+  const draft = (...ids: string[]) => ({
+    ...build(['1GB', '10GB'], ['1 Day', '2 Days']),
+    chosen: new Set(ids),
+  });
+
+  it('names products that were taken or went off sale, in the order of the API', () => {
+    expect(check(draft('10GB/1', '10GB/2', '1GB/2')).violations).toMatchObject([
+      { code: 'PRODUCT_OFF_SALE', productCodes: ['CODE-1GB-2'] },
+      {
+        code: 'PRODUCT_TAKEN',
+        productCodes: ['CODE-10GB-2'],
+        listing: { id: 'other', title: 'Another listing' },
+      },
+    ]);
+  });
+
+  it('has one reason for each listing that took some', () => {
+    const third = { id: 'third', title: 'Third', status: 'LIVE' };
+    const taken = grid.shelfOf(
+      [
+        product('1GB', 1, '10.00', { listing: OTHER }),
+        product('1GB', 2, '10.00', { listing: third }),
+        product('1GB', 3, '10.00', { listing: OTHER }),
+      ],
+      null,
+      NONE,
+    );
+    const all = { ...grid.EMPTY_DRAFT, chosen: new Set(['1GB/1', '1GB/2', '1GB/3']) };
+    const { violations } = grid.checkHere('SHOPEE', grid.contentsOf(all, taken, ABOUT), taken, SHOPEE);
+    expect(violations).toMatchObject([
+      { listing: { id: 'other' }, productCodes: ['CODE-1GB-1', 'CODE-1GB-3'] },
+      { listing: { id: 'third' }, productCodes: ['CODE-1GB-2'] },
+    ]);
+  });
+
+  it('lets a live listing keep what it sells already', () => {
+    const sold = grid.shelfOf(PRODUCTS, 'other', new Set(['1GB/2']));
+    const mine = grid.contentsOf(draft('10GB/2', '1GB/2'), sold, ABOUT);
+    expect(grid.checkHere('SHOPEE', mine, sold, SHOPEE).violations).toEqual([]);
+  });
 });
 
 describe('the keyboard', () => {

@@ -358,6 +358,37 @@ describe('GET /admin/listings', () => {
     expect(await titles({ limit: 2, cursor: first.nextCursor })).toEqual(['Live 50%']);
   });
 
+  it('counts the prices that a live listing’s marketplace refused, or has yet to take', async () => {
+    const shopee = (await listings.create(grid({ title: 'Shopee' }))).id;
+    const draft = (await listings.create(grid({ title: 'Draft' }))).id;
+    const website = (await listings.create(grid({ title: 'Website', channel: 'WEBSITE' }))).id;
+    const lazada = (await listings.create(grid({ title: 'Lazada', channel: 'LAZADA' }))).id;
+    await Promise.all([shopee, website, lazada].map(goLive));
+    const setPush = (listingId: string, names: string[], data: object) =>
+      db.listingVariation.updateMany({
+        where: { listingId, productId: { in: names.map((name) => catalogue.product(name).id) } },
+        data,
+      });
+    await setPush(shopee, ['1GB/4d', '2GB/4d'], { pushStatus: 'FAILED', pushError: 'Too low' });
+    await setPush(shopee, ['1GB/5d'], { pushStatus: 'PENDING' });
+    await setPush(shopee, ['2GB/5d'], { pushStatus: 'SYNCED' });
+    // Taken out of the listing, so no buyer sees its price.
+    await setPush(lazada, ['1GB/4d'], { pushStatus: 'FAILED', active: false, removedAt: new Date() });
+    await setPush(lazada, ['1GB/5d', '2GB/4d', '2GB/5d'], { pushStatus: 'SYNCED' });
+
+    const shown = Object.fromEntries(
+      (await list()).items.map((each: { title: string; pushes: object }) => [each.title, each.pushes]),
+    );
+    expect(shown).toEqual({
+      Shopee: { refused: 2, pending: 1 },
+      Lazada: { refused: 0, pending: 0 },
+      Website: null,
+      Draft: null,
+    });
+    expect((await listings.detail(shopee)).pushes).toEqual({ refused: 2, pending: 1 });
+    expect((await listings.detail(draft)).pushes).toBeNull();
+  });
+
   it('uses the same number of statements for 1 listing and for many', async () => {
     await listings.create(grid());
     const one = (await countQueries(() => list())).count;

@@ -432,3 +432,285 @@ test('the largest listing is used with the keyboard, on a phone-sized screen too
   await expect(meter(page, 'Variations')).toContainText('90, without a limit');
   await expect(grid(page).getByRole('rowheader')).toHaveCount(3);
 });
+
+/** What is sent this way reaches the server, and its answer never comes back. */
+async function loseAnswer(page: Page, method: string, path: string): Promise<() => Promise<void>> {
+  const isIt = (url: URL) => url.pathname === path;
+  await page.route(isIt, async (route) => {
+    if (route.request().method() !== method) return route.continue();
+    await route.fetch();
+    await route.abort();
+  });
+  return () => page.unroute(isIt);
+}
+
+const mainAlert = (page: Page) => page.getByRole('main').getByRole('alert');
+
+test('prices that Shopee refused, or has yet to take, are never called in sync', async ({ page }) => {
+  await logIn(page, 'operations');
+  const title = 'Vietnam Unlimited Data, 1–7 Days';
+  const { id } = await find(page, 'SHOPEE', title);
+  const { variations } = await admin<{
+    variations: { priceMyr: string; product: { id: string } }[];
+  }>(page, `/admin/listings/${id}`);
+  const setPrices = (overrideMyr: (index: number) => string) =>
+    admin(
+      page,
+      '/admin/prices',
+      {
+        channel: 'SHOPEE',
+        changes: [2, 3].map((index) => ({
+          productId: variations[index]!.product.id,
+          overrideMyr: overrideMyr(index),
+        })),
+      },
+      'PUT',
+    );
+  await mock('_scenario', { target: 'shopee.products', behaviour: 'refused' });
+  await setPrices((index) => `7${index}.50`);
+  const row = page.getByRole('row').filter({ hasText: title });
+  await expect(async () => {
+    await page.goto('/listings?channel=SHOPEE&status=LIVE&search=Vietnam+Unlimited');
+    await expect(row).toContainText('Shopee refused 2 prices', { timeout: 2_000 });
+  }).toPass({ timeout: 30_000 });
+  await expect(row).not.toContainText('In sync');
+
+  await row.getByRole('link', { name: title }).click();
+  await expect(page.getByText('Shopee refused 2 prices')).toBeVisible();
+  await expect(page.getByText('not sent again by themselves')).toBeVisible();
+  await expect(page.getByText('In sync')).toHaveCount(0);
+
+  // On their way, and nothing sends them, so that there is time to look.
+  const setStatus = (status: string) =>
+    sql(`UPDATE "ListingVariation" SET "pushStatus" = '${status}', "pushError" = NULL
+      WHERE "listingId" = '${id}'`);
+  await setStatus('PENDING');
+  await page.goto('/listings?channel=SHOPEE&status=LIVE&search=Vietnam+Unlimited');
+  await expect(row).toContainText('7 prices on their way');
+  await expect(row).not.toContainText('In sync');
+  await row.getByRole('link', { name: title }).click();
+  await expect(page.getByText('7 prices on their way')).toBeVisible();
+  await expect(page.getByText('looks again every few seconds')).toBeVisible();
+  await setStatus('SYNCED');
+  // Without a reload.
+  await expect(page.getByText('In sync with Shopee')).toBeVisible();
+  await expect(page.getByText('on their way')).toHaveCount(0);
+});
+
+for (const next of ['Reload', 'Save draft']) {
+  test(`a save whose answer was lost, more typing, then ${next}: nothing is lost`, async ({ page }) => {
+    await logIn(page, 'operations');
+    const from = await detail(page, (await find(page, 'LAZADA', 'China Data Plan 1–50GB, 3–30 Days')).id);
+    const id = await copyOf(page, from, 'LAZADA', `Answer lost, ${next}`);
+    await page.goto(`/listings/${id}`);
+    const title = page.getByLabel('Title', { exact: true });
+    await title.fill('First words');
+    const findAnswers = await loseAnswer(page, 'PUT', `/admin/listings/${id}`);
+    await page.getByRole('button', { name: 'Save draft' }).click();
+    await expect(mainAlert(page)).toContainText('could not be reached');
+    await findAnswers();
+    expect((await detail(page, id)).title).toBe('First words');
+
+    await title.fill('Second words');
+    await cell(page, '1GB', '3 Days').click();
+    if (next === 'Reload') await mainAlert(page).getByRole('button', { name: 'Reload' }).click();
+    else await page.getByRole('button', { name: 'Save draft' }).click();
+    await expect(mainAlert(page)).toHaveCount(0);
+    await expect(title).toHaveValue('Second words');
+    await expect(cell(page, '1GB', '3 Days')).toHaveAttribute('aria-selected', 'false');
+    if (next === 'Reload') await page.getByRole('button', { name: 'Save draft' }).click();
+    await expect(page.getByText('The draft is saved.')).toBeVisible();
+    const saved = await detail(page, id);
+    expect([saved.title, saved.variationCount]).toEqual(['Second words', 41]);
+  });
+
+  const nextForTitle = next === 'Reload' ? next : 'Save title';
+  test(`a new title whose answer was lost, more typing, then ${nextForTitle}`, async ({ page }) => {
+    await logIn(page, 'operations');
+    const old = `Vietnam Daily 1GB/2GB/3GB, ${next === 'Reload' ? '1–3' : '4–12'} Days`;
+    const { id } = await find(page, 'SHOPEE', old);
+    await page.goto(`/listings/${id}`);
+    const title = page.getByLabel('Title', { exact: true });
+    const save = page.getByRole('button', { name: 'Save title' });
+    await title.fill('First title');
+    const findAnswers = await loseAnswer(page, 'PUT', `/admin/listings/${id}`);
+    await save.click();
+    await expect(mainAlert(page)).toContainText('could not be reached');
+    await findAnswers();
+    await title.fill(`Second title, ${next}`);
+    if (next === 'Reload') await mainAlert(page).getByRole('button', { name: 'Reload' }).click();
+    else await save.click();
+    await expect(mainAlert(page)).toHaveCount(0);
+    await expect(title).toHaveValue(`Second title, ${next}`);
+    if (next === 'Reload') await save.click();
+    await expect(page.getByRole('heading', { name: `Second title, ${next}` })).toBeVisible();
+    expect((await detail(page, id)).title).toBe(`Second title, ${next}`);
+  });
+}
+
+/** A Shopee draft with the products of a live listing, which is archived first. */
+async function draftInPlaceOf(page: Page, title: string, newTitle: string): Promise<string> {
+  const old = await find(page, 'SHOPEE', title);
+  const from = await detail(page, old.id);
+  await admin(page, `/admin/listings/${old.id}/archive`, { version: old.version });
+  return copyOf(page, from, 'SHOPEE', newTitle);
+}
+
+test('the builder goes on after a publish that could not be read again', async ({ page }) => {
+  await logIn(page, 'operations');
+  const id = await draftInPlaceOf(page, 'Vietnam Daily 1GB/2GB/3GB, 15–30 Days', 'Not read again');
+  await page.goto(`/listings/${id}`);
+  await expect(publish(page)).toBeEnabled();
+  const isReading = (url: URL) => url.pathname === `/admin/listings/${id}`;
+  await page.route(isReading, (route) => route.abort());
+  await publish(page).click();
+  await expect(page.getByText(/^Sent to Shopee/)).toBeVisible();
+  await expect(status(page)).toHaveText('Draft');
+
+  await cell(page, '1GB', '15 Days').click();
+  await expect(cell(page, '1GB', '15 Days')).toHaveAttribute('aria-selected', 'false');
+  await page.unroute(isReading);
+  // It is no draft any more, and nobody else did that.
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  // The page itself has one too, about what it could not read.
+  const alert = mainAlert(page).filter({ hasText: 'Your last try did reach the server' });
+  await expect(alert).toBeVisible();
+  await expect(page.getByText('Someone else')).toHaveCount(0);
+  await alert.getByRole('button', { name: 'Reload' }).click();
+  await expect(status(page)).toHaveText(/Being published|Live/);
+  await expect(cell(page, '1GB', '15 Days')).toHaveAttribute('aria-selected', 'false');
+});
+
+test('the builder goes on after Shopee has refused before the page looked', async ({ page }) => {
+  await logIn(page, 'operations');
+  const id = await draftInPlaceOf(page, 'Vietnam Unlimited Data, 8–30 Days', 'Refused at once');
+  await page.goto(`/listings/${id}`);
+  await expect(publish(page)).toBeEnabled();
+  // The search for an item of before, and then the new one.
+  await mock('_scenario', { target: 'shopee.products', behaviour: 'success' });
+  await mock('_scenario', { target: 'shopee.products', behaviour: 'refused' });
+  const isReading = (url: URL) => url.pathname === `/admin/listings/${id}`;
+  await page.route(isReading, async (route) => {
+    await expect
+      .poll(async () => (await route.fetch()).text(), { timeout: 30_000 })
+      .toContain('"status":"DRAFT"');
+    await route.continue();
+  });
+  await publish(page).click();
+  await expect(page.getByText('Shopee refused it')).toBeVisible({ timeout: 30_000 });
+  await expect(status(page)).toHaveText('Draft');
+  await page.unroute(isReading);
+
+  await cell(page, 'Unlimited', '8 Days').click();
+  await expect(cell(page, 'Unlimited', '8 Days')).toHaveAttribute('aria-selected', 'false');
+  await page.getByLabel('Title', { exact: true }).fill('Repaired');
+  await expect(publish(page)).toBeEnabled();
+  await publish(page).click();
+  await expect(status(page)).toHaveText('Live', { timeout: 40_000 });
+  await expect(page.getByRole('heading', { name: 'Repaired' })).toBeVisible();
+});
+
+test('a new listing whose answer was lost is looked for before it is saved again', async ({ page }) => {
+  await logIn(page, 'operations');
+  const { id } = await find(page, 'LAZADA', 'China Data Plan 1–50GB, 3–30 Days');
+  await page.goto(`/listings/new?from=${id}`);
+  const title = page.getByLabel('Title', { exact: true });
+  await title.fill('Perhaps saved');
+  const findAnswers = await loseAnswer(page, 'POST', '/admin/listings');
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(mainAlert(page)).toContainText('may have been saved');
+  await expect(mainAlert(page).getByRole('button', { name: 'Reload' })).toHaveCount(0);
+  await findAnswers();
+  const opened = page.waitForEvent('popup');
+  await mainAlert(page).getByRole('link').click();
+  const list = await opened;
+  await expect(list.getByRole('link', { name: 'Perhaps saved' })).toBeVisible();
+  // What was entered is still there meanwhile.
+  await expect(title).toHaveValue('Perhaps saved');
+});
+
+test('logging out with unsaved changes asks before the session ends', async ({ page }) => {
+  await logIn(page, 'operations');
+  const from = await detail(page, (await find(page, 'LAZADA', 'China Data Plan 1–50GB, 3–30 Days')).id);
+  const id = await copyOf(page, from, 'LAZADA', 'Before logging out');
+  await page.goto(`/listings/${id}`);
+  const title = page.getByLabel('Title', { exact: true });
+  await title.fill('Not saved yet');
+  const dialog = page.getByRole('dialog', { name: 'Leave without saving?' });
+  const logOut = page.getByRole('button', { name: 'Log out' });
+  await logOut.click();
+  await dialog.getByRole('button', { name: 'Stay' }).click();
+  await expect(title).toHaveValue('Not saved yet');
+  // Still logged in, so it can be saved.
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page.getByText('The draft is saved.')).toBeVisible();
+
+  await title.fill('Dropped');
+  // If logging out fails, the next try to leave asks again.
+  await page.route('**/admin/auth/logout', (route) => route.abort());
+  await logOut.click();
+  await dialog.getByRole('button', { name: 'Leave' }).click();
+  await expect(page.getByRole('alert').filter({ hasText: 'could not be reached' })).toBeVisible();
+  await page.unroute('**/admin/auth/logout');
+  let hasBrowserAsked = false;
+  page.on('dialog', (question) => {
+    hasBrowserAsked = true;
+    void question.accept();
+  });
+  await logOut.click();
+  await dialog.getByRole('button', { name: 'Leave' }).click();
+  await expect(page).toHaveURL(/\/login/);
+  // Once is enough.
+  expect(hasBrowserAsked).toBe(false);
+});
+
+test('a page that has stopped looking says so, and looks on when asked', async ({ page }) => {
+  await logIn(page, 'operations');
+  const { id } = await find(page, 'SHOPEE', 'Vietnam Data Plan 10–50GB, 3–30 Days');
+  // Nothing sends them, so that they stay on their way.
+  await sql(`UPDATE "ListingVariation" SET "pushStatus" = 'PENDING' WHERE "listingId" = '${id}'`);
+  await page.clock.install();
+  await page.goto(`/listings/${id}`);
+  await expect(page.getByText('looks again every few seconds')).toBeVisible();
+  await page.clock.fastForward('11:00');
+  await expect(page.getByText('This page no longer looks by itself')).toBeVisible();
+  await expect(page.getByText('looks again every few seconds')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Reload' }).click();
+  await expect(page.getByText('looks again every few seconds')).toBeVisible();
+  await page.clock.fastForward('11:00');
+  await expect(page.getByText('This page no longer looks by itself')).toBeVisible();
+
+  // It sees by chance that all is settled, as when someone comes back to the tab.
+  const setStatus = (status: string) =>
+    sql(`UPDATE "ListingVariation" SET "pushStatus" = '${status}' WHERE "listingId" = '${id}'`);
+  const comeBack = async () => {
+    await page.clock.fastForward('00:10');
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  };
+  await setStatus('SYNCED');
+  await comeBack();
+  await expect(page.getByText('In sync with Shopee')).toBeVisible();
+  // Then it looks for whatever is next.
+  await setStatus('PENDING');
+  await comeBack();
+  await expect(page.getByText('looks again every few seconds')).toBeVisible();
+  await setStatus('SYNCED');
+  await page.clock.fastForward('00:05');
+  await expect(page.getByText('In sync with Shopee')).toBeVisible();
+});
+
+test('the list is filtered by whether prices are held back', async ({ page }) => {
+  await logIn(page, 'finance');
+  const { id, title } = await find(page, 'SHOPEE', 'Singapore Daily 1GB/2GB/3GB, 15–30 Days');
+  await sql(`UPDATE "Listing" SET "limitBreach" = true WHERE id = '${id}'`);
+  await page.goto('/listings?channel=SHOPEE&search=Singapore+Daily');
+  const link = page.getByRole('link', { name: title });
+  await expect(page.getByRole('row').filter({ hasText: title })).toContainText('held back');
+  await page.getByLabel('Prices held back').selectOption({ label: 'No' });
+  await expect(link).toHaveCount(0);
+  await expect(page.getByRole('row').nth(1)).toBeVisible();
+  await page.getByLabel('Prices held back').selectOption({ label: 'Yes' });
+  await expect(link).toBeVisible();
+  await expect(page.getByRole('row')).toHaveCount(2);
+  await sql(`UPDATE "Listing" SET "limitBreach" = false WHERE id = '${id}'`);
+});

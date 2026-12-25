@@ -88,9 +88,35 @@ describe('what counts as a change once the row was read again', () => {
     expect(edits.standingOf(kept.p1!)).toMatchObject({ price: '18.00', isOvertaken: true });
   });
 
-  it('nor is anything lost if it was typed before the colleague’s was read', () => {
-    const all = edits.withRead(typed(row('18.00'), '18'), [later('19.00')]);
-    expect(edits.changesOf(all)).toEqual([{ productId: 'p1', overrideMyr: '18' }]);
+  it('nothing is, once a save whose answer was lost was read, whatever a colleague sets later', () => {
+    const saved = edits.withRead(typed(row(null), '61'), [later('61.00')]);
+    const all = edits.withRead(saved, [later('70.00', 3)]);
+    expect(edits.pendingOf(all)).toEqual([]);
+    expect(edits.changesOf(all)).toEqual([]);
+    // The field shows what is there.
+    expect(all).toEqual({});
+  });
+
+  it('nor is a price that was typed back, as that means no change', () => {
+    const back = edits.typeIn(typed(row('18.00'), '20'), row('18.00'), '18');
+    // Still as it was typed, for as long as someone may be typing more.
+    expect(edits.withRead(back, [later('18.00')]).p1!.next).toBe('18');
+    const all = edits.withRead(back, [later('19.00')]);
+    expect(all).toEqual({});
+    // From here on it is one.
+    const again = edits.typeIn(all, later('19.00'), '18');
+    expect(edits.changesOf(again)).toEqual([{ productId: 'p1', overrideMyr: '18' }]);
+  });
+
+  it('nor is a removal that is done, once someone sets another price', () => {
+    const removed = edits.withRead(edits.remove({}, row('18.00')), [later(null)]);
+    expect(edits.withRead(removed, [later('19.00', 3)])).toEqual({});
+  });
+
+  it('what is not finished stays, whatever was read', () => {
+    const all = edits.withRead(typed(row('18.00'), '20'), [later('19.00')]);
+    expect(edits.changesOf(edits.withRead(all, [later('70.00', 3)]))).toHaveLength(1);
+    expect(edits.pendingOf(edits.withRead(typed(row(null), 'x'), [later('19.00')]))).toHaveLength(1);
   });
 
   it('nothing is left to remove once someone else has done it', () => {

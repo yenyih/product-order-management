@@ -152,27 +152,27 @@ const PROFILE_STATE: Record<string, string> = {
  * the advice is not always safe to follow: see purchase-note.ts.
  */
 const PROVIDER_FAILURE: Record<string, [cause: string, advice: string]> = {
-  NOT_FOUND: ['the provider has no record of this order', 'Try buying it again'],
-  '0429': ['the provider got too many requests from us', 'Try again in a few minutes'],
+  NOT_FOUND: ['the provider has no record of this order', 'Buy it again'],
+  '0429': ['the provider got too many requests from us', 'Buy again in a few minutes'],
   '1003': [
     'the provider found our request incomplete or wrong',
     'Report this to whoever runs this system',
   ],
-  '2000': ['the provider’s service was not available', 'Try again later'],
+  '2000': ['the provider’s service was not available', 'Buy again later'],
   '2001': ['the provider does not allow our account to do this', 'Ask the provider'],
-  '2003': ['the provider did not accept our access', 'Try again, and ask the provider if it stays'],
-  '2004': ['the provider did not accept our access', 'Try again, and ask the provider if it stays'],
-  '4000': ['the provider had an error', 'Try again, and ask the provider if it stays'],
+  '2003': ['the provider did not accept our access', 'Buy again, and ask the provider if it stays'],
+  '2004': ['the provider did not accept our access', 'Buy again, and ask the provider if it stays'],
+  '4000': ['the provider had an error', 'Buy again, and ask the provider if it stays'],
   '4001': ['the provider does not know this product', 'Ask the provider, or refund the buyer'],
   '4002': ['the provider no longer sells this product', 'Refund the buyer'],
-  '4009': ['the provider has no price for us for this product', 'Ask the provider, then try again'],
-  '4010': ['our balance at the provider is too low', 'Top it up, then try again'],
+  '4009': ['the provider has no price for us for this product', 'Ask the provider, then buy again'],
+  '4010': ['our balance at the provider is too low', 'Top it up, then buy again'],
   '4013': [
     'the provider does not sell this product to us',
     'Ask the provider, or refund the buyer',
   ],
   '4068': ['the provider is still counting the data used', 'Check again later'],
-  '5000': ['the provider could not do it', 'Try again later, or ask the provider'],
+  '5000': ['the provider could not do it', 'Buy again later, or ask the provider'],
   '5001': [
     'the provider says that this eSIM and its order do not belong together',
     'Ask the provider',
@@ -182,9 +182,9 @@ const PROVIDER_FAILURE: Record<string, [cause: string, advice: string]> = {
   '5005': ['the provider cannot report the use of this kind of eSIM', 'Decide without it'],
   '5013': [
     'our account at the provider has no currency set',
-    'Ask the provider to set it, then try again',
+    'Ask the provider to set it, then buy again',
   ],
-  '5044': ['the provider has no eSIM card available', 'Try again later, or refund the buyer'],
+  '5044': ['the provider has no eSIM card available', 'Buy again later, or refund the buyer'],
   '6001': [
     'the provider cannot end this kind of eSIM',
     'Check with the provider before relying on it being off',

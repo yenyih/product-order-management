@@ -73,10 +73,14 @@ export const isPending = (edits: Edits): boolean => pendingOf(edits).length > 0;
 export const changesOf = (edits: Edits): PriceChange[] =>
   Object.values(edits).flatMap((edit) => standingOf(edit).change ?? []);
 
-function read(edit: Edit, row: PriceRow): Edit {
+function read(edit: Edit, row: PriceRow): Edit | null {
   if (row.readAt < edit.row.readAt) return edit;
   const now = { ...edit, row };
   const hasMoved = !isSame(row.overrideMyr, edit.row.overrideMyr);
+  // It said what was there already: saved, or typed back. So it is finished, and the price that
+  // someone has set since is not to be replaced by it. Until then it stays as it was typed, as there
+  // may be more to come.
+  if (hasMoved && !standingOf(edit).isPending) return null;
   // What was typed is there now, such as after a lost answer. So it is known.
   return hasMoved && !standingOf(now).isPending ? { ...now, first: row } : now;
 }
@@ -85,9 +89,10 @@ function read(edit: Edit, row: PriceRow): Edit {
 export function withRead(edits: Edits, rows: PriceRow[]): Edits {
   const byProduct = new Map(rows.map((row) => [row.productId, row]));
   return Object.fromEntries(
-    Object.entries(edits).map(([id, edit]) => {
+    Object.entries(edits).flatMap(([id, edit]) => {
       const row = byProduct.get(id);
-      return [id, row ? read(edit, row) : edit];
+      const now = row ? read(edit, row) : edit;
+      return now ? [[id, now]] : [];
     }),
   );
 }

@@ -74,7 +74,7 @@ describe('why a purchase failed', () => {
     const { cause, advice } = codes.purchaseFailure(code);
     expect(cause).not.toContain(code);
     expect(cause).not.toMatch(/try|refund|top it up|ask the provider|decide/i);
-    expect(advice).toMatch(/try|ask|refund|top it up|check|report|decide/i);
+    expect(advice).toMatch(/buy|ask|refund|top it up|check|report|decide/i);
   });
 
   it('puts an unknown code behind a general sentence', () => {

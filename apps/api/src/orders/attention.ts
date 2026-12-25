@@ -34,7 +34,7 @@ const ATTENTION: Record<AttentionReason, { explanation: string; settledBy: Order
   },
   PURCHASE_FAILED: {
     explanation:
-      'The provider sold us no eSIM for a unit. Try again, or acknowledge it if the item is cancelled.',
+      'The provider sold us no eSIM for a unit. Buy again, or acknowledge it if the item is cancelled.',
     settledBy: ['retry-purchase', 'acknowledge'],
   },
   LATE_PURCHASE: {
@@ -80,8 +80,8 @@ const ATTENTION: Record<AttentionReason, { explanation: string; settledBy: Order
   },
   CONFIRM_FAILED: {
     explanation:
-      'For 24 hours we could not tell the marketplace that the buyer has everything. Try again, or confirm ' +
-      'it in the marketplace yourself and acknowledge this.',
+      'For 24 hours we could not tell the marketplace that the buyer has everything. Tell it again, or ' +
+      'confirm it in the marketplace yourself and acknowledge this.',
     settledBy: ['retry-confirmation', 'acknowledge'],
   },
   DELIVERY_FAILED: {

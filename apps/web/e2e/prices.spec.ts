@@ -212,6 +212,9 @@ test('a lost connection and a colleague leave what was typed, and are named', as
   await expect(row(page, second!)).toContainText('Someone else has set it to MYR 70.00');
   await expect(row(page, first!)).not.toContainText('Someone else');
   await expect(input(page, second!)).toHaveValue('62');
+  // Also where the row may be on another page.
+  await bar(page).getByText('Show the changes').click();
+  await expect(bar(page).getByRole('listitem')).toContainText('Someone else has set it to MYR 70.00');
   await save(page).click();
   await said(page, '1 price saved');
   await setPrices(page, 'WEBSITE', [
@@ -413,6 +416,8 @@ test('two channels are saved at once, and neither brings the other’s back', as
   await expect(bar(page)).toContainText('1 price changed on Shopee');
   goShopee('send');
   await said(page, 'we are sending it to Shopee');
+  // It does not take the place of the other one, which someone may not have read yet.
+  await said(page, 'we are sending it to Lazada');
   await expect(bar(page)).toContainText('No changes');
   await expect(bar(page)).not.toContainText('Lazada');
   await expect(input(page, shopee)).toBeEnabled();
@@ -427,9 +432,11 @@ test('two channels are saved at once, and neither brings the other’s back', as
 test('a save that fails on a channel no longer shown is said, and explained there', async ({ page }) => {
   const { lazada, go } = await startTwoChannels(page, 2, '55');
   go('fail');
-  await expect(bar(page).getByRole('alert')).toContainText('Saving on Lazada has stopped');
+  await expect(bar(page).getByRole('alert')).toContainText(
+    'Saving on Lazada has stopped, and it isn’t certain whether the prices were saved.',
+  );
   await expect(bar(page)).toContainText('1 price changed on Shopee');
-  await bar(page).getByRole('link', { name: 'Not saved yet on Lazada: 1 price' }).click();
+  await bar(page).getByRole('link', { name: 'Perhaps not saved on Lazada: 1 price' }).click();
   await expect(bar(page).getByRole('alert')).toContainText('could not be reached');
   await expect(input(page, lazada)).toBeEnabled();
   await expect(input(page, lazada)).toHaveValue(near(lazada, '55'));

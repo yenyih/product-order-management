@@ -29,11 +29,11 @@ interface Setting {
 }
 
 const CAUSE = 'the provider has no eSIM card available';
-const ADVICE = /try|refund/i;
+const ADVICE = /buy again|refund/i;
 
 describe('what a purchase says about why it failed', () => {
   it('advises on the latest attempt of a failed unit', () => {
-    expect(noteOf(attempt(1))).toBe(`${CAUSE}. Try again later, or refund the buyer`);
+    expect(noteOf(attempt(1))).toBe(`${CAUSE}. Buy again later, or refund the buyer`);
   });
 
   it('passes over a later attempt that was never sent', () => {
@@ -90,7 +90,7 @@ describe('what a purchase says about why it failed', () => {
 });
 
 describe('what "What to do" says about a failed purchase', () => {
-  const failed = { code: 'PURCHASE_FAILED', explanation: 'Try again, or acknowledge it.' };
+  const failed = { code: 'PURCHASE_FAILED', explanation: 'Buy again, or acknowledge it.' };
   const textWith = (...codes: string[]) => {
     const order = { attention: [failed, ...codes.map((code) => ({ code }))] } as Order;
     return attentionText(order, failed as Attention);

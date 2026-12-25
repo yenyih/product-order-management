@@ -6,12 +6,13 @@ import { BelowCost, lossesOf } from '@/components/below-cost';
 import { Button } from '@/components/button';
 import { FilterLink } from '@/components/filter-link';
 import { Money } from '@/components/values';
+import { isUnsure } from '@/lib/api';
 import { CHANNELS } from '@/lib/codes';
 import type { Channel } from '@/lib/endpoints/orders';
 import { type Loss, setPrices } from '@/lib/endpoints/prices';
 import { count } from '@/lib/format';
 import * as prices from '@/lib/price-edits';
-import { TextButton } from './price-cells';
+import { Overtaken, TextButton } from './price-cells';
 
 const savedText = (channel: Channel, changed: number): string => {
   if (changed === 0) return 'These prices were saved already.';
@@ -24,8 +25,14 @@ const savedText = (channel: Channel, changed: number): string => {
   return `${count(changed, 'price')} saved. ${next}`;
 };
 
-/** How the last save of a channel stands, if it has not worked yet. */
-export type Saving = 'sending' | 'failed';
+/** How the last save of a channel stands. `unsure`: without an answer, it may have worked. */
+export type Saving = 'sending' | 'failed' | 'unsure';
+
+const STANDS: Record<Saving, string> = {
+  sending: 'Still saving',
+  failed: 'Not saved yet',
+  unsure: 'Perhaps not saved',
+};
 
 /** Everything that was changed on one channel, wherever in the list. It is saved together. */
 export function SaveBar({
@@ -64,7 +71,7 @@ export function SaveBar({
       const { changed } = await setPrices(channel, changes, losses !== undefined && isConfirmed);
       return savedText(channel, changed);
     } catch (error) {
-      onSaving('failed');
+      onSaving(isUnsure(error) ? 'unsure' : 'failed');
       const found = lossesOf(error);
       if (found) {
         setAsked({ of: sent, losses: found });
@@ -106,7 +113,7 @@ export function SaveBar({
               <FilterLink
                 changes={{ view: other === 'WEBSITE' ? undefined : other, cursor: undefined }}
               >
-                {saving === 'sending' ? 'Still saving' : 'Not saved yet'} on {CHANNELS[other]}:{' '}
+                {STANDS[saving ?? 'failed']} on {CHANNELS[other]}:{' '}
                 {count(number, 'price')}
               </FilterLink>
             </p>
@@ -115,9 +122,11 @@ export function SaveBar({
         {others.map(
           ({ channel: other, saving }) =>
             isShown &&
-            saving === 'failed' && (
+            (saving === 'failed' || saving === 'unsure') && (
               <p key={other} role="alert" className="font-medium text-red-800">
-                Saving on {CHANNELS[other]} has stopped. Open that channel to see why.
+                Saving on {CHANNELS[other]} has stopped
+                {saving === 'unsure' && ', and it isn’t certain whether the prices were saved'}. Open
+                that channel to see {saving === 'unsure' ? 'what is there' : 'why'}.
               </p>
             ),
         )}
@@ -143,7 +152,7 @@ export function SaveBar({
 
 function Change({ edit, onUndo }: { edit: prices.Edit; onUndo: () => void }) {
   const { row, next } = edit;
-  const { price } = prices.standingOf(edit);
+  const { price, isOvertaken } = prices.standingOf(edit);
   return (
     <li className="flex flex-wrap items-baseline gap-x-3 py-1">
       <span>{row.name}</span>
@@ -159,6 +168,11 @@ function Change({ edit, onUndo }: { edit: prices.Edit; onUndo: () => void }) {
       <TextButton label={`Undo ${row.name}`} isDisabled={false} onClick={onUndo}>
         Undo
       </TextButton>
+      {isOvertaken && (
+        <span className="text-xs font-medium text-amber-900">
+          <Overtaken by={row.overrideMyr} />
+        </span>
+      )}
     </li>
   );
 }

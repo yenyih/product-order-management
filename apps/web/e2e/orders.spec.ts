@@ -23,7 +23,7 @@ test('Operations buys again after a purchase failed', async ({ page }) => {
   await page.getByRole('link', { name: order.orderNumber }).click();
 
   await expect(
-    page.getByText('our balance at the provider is too low. Top it up, then try again'),
+    page.getByText('our balance at the provider is too low. Top it up, then buy again'),
   ).toBeVisible();
   await page.getByRole('button', { name: 'Buy again' }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Buy again' }).click();

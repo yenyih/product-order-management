@@ -77,18 +77,27 @@ export function Override({
       {isRemoved && <p className="text-xs">The override is removed when you save.</p>}
       {standing?.isOvertaken && (
         <p className="text-xs font-medium text-amber-900">
-          Someone else has{' '}
-          {overrideMyr === null ? (
-            'removed the override'
-          ) : (
-            <>
-              set it to <Money value={overrideMyr} currency="MYR" />
-            </>
-          )}{' '}
-          since. Saving yours replaces that.
+          <Overtaken by={overrideMyr} />
         </p>
       )}
     </div>
+  );
+}
+
+/** `by`: the override that someone else has set, or null if they have removed it. */
+export function Overtaken({ by }: { by: string | null }) {
+  return (
+    <>
+      Someone else has{' '}
+      {by === null ? (
+        'removed the override'
+      ) : (
+        <>
+          set it to <Money value={by} currency="MYR" />
+        </>
+      )}{' '}
+      since. Saving yours replaces that.
+    </>
   );
 }
 

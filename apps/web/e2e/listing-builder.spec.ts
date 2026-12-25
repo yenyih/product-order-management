@@ -463,6 +463,12 @@ test('the largest listing is used with the keyboard, on a phone-sized screen too
   const { id } = await find(page, 'WEBSITE', 'Hong Kong & Macau Daily eSIM, 1–30 Days');
   await page.goto(`/listings/${id}`);
   await expect(meter(page, 'Variations')).toContainText('120, without a limit');
+  const hint = page.getByText('Scroll sideways to see it');
+  await expect(hint).toBeVisible();
+  await page.setViewportSize({ width: 6000, height: 844 });
+  await expect(hint).toHaveCount(0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(hint).toBeVisible();
   // One stop for the Tab key, whatever the size.
   await expect(grid(page).locator('[tabindex="0"]')).toHaveCount(1);
   await cell(page, '1GB', '1 Day').focus();

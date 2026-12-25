@@ -15,6 +15,10 @@ export class ApiError extends Error {
   }
 }
 
+/** Whether what was sent may have been done all the same: nothing, or only a fault, came back. */
+export const isUnsure = (error: unknown): boolean =>
+  !(error instanceof ApiError) || error.status === 0 || error.status >= 500;
+
 const UNSURE = 'If you were saving something, reload to see whether it was saved.';
 
 /** The API's one shape. Anything else comes from a proxy, or from an API that isn't there. */

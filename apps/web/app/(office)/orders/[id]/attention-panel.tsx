@@ -10,7 +10,7 @@ import { AcknowledgeButton, ActionButtons, ORDER_ACTIONS } from './order-actions
 /** Actions on one item or eSIM. Their buttons are there, not here. */
 const BELOW: Partial<Record<OrderAction, string>> = {
   identify: 'Choose the product at the item below.',
-  'retry-purchase': 'Try again at the eSIM below.',
+  'retry-purchase': 'Press “Buy again” at the eSIM below.',
   'record-credit': 'Record the credit at the purchase below.',
 };
 

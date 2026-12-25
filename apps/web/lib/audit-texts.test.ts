@@ -86,6 +86,46 @@ describe('what has changed', () => {
     ]);
   });
 
+  it('says what a listing is for, and what a check has found', () => {
+    const names = new Map([[ID, 'Vietnam']]);
+    expect(of(null, { destinationId: ID }, names)).toEqual([['Destination', undefined, 'Vietnam']]);
+    const lines = [{ lineId: ID, usage: 'NOT_ACTIVATED' }, { lineId: ID, usage: 'USED' }];
+    expect(of(null, { refundId: ID, lines })).toEqual([
+      ['eSIMs of the refund', undefined, 'Use: Not activated; Use: Used'],
+    ]);
+    expect(of(null, { usage: [{ unitId: ID, usageAtRequest: 'UNKNOWN' }] })).toEqual([
+      ['Use', undefined, 'Use not known'],
+    ]);
+    expect(of(null, { lines: [{ lineId: ID, result: 'NOT_SUPPORTED' }] })).toEqual([
+      ['eSIMs of the refund', undefined, 'Ending it: Not possible for this kind'],
+    ]);
+  });
+
+  it('shows none of the words that only the code knows', () => {
+    const codes = ['NOT_ACTIVATED', 'USED', 'UNKNOWN', 'DONE', 'NOT_SUPPORTED', 'NOT_ALLOWED', 'NOT_USED', 'MISMATCH'];
+    for (const code of codes) {
+      expect(of(null, { lines: [{ usage: code, result: code }] })[0]![2]).not.toMatch(/[A-Z]{3}/);
+    }
+    expect(of(null, { changed: ['buyerEmail'] })).toEqual([
+      ['Changed', undefined, 'The buyer’s email'],
+    ]);
+    expect(of(null, { question: 'termination' })).toEqual([['Asked about', undefined, 'Ending it']]);
+    expect(of(null, { question: 'usage' })).toEqual([['Asked about', undefined, 'Use']]);
+    expect(of(null, { channel: 'SHOPEE', kind: 'REFUND', externalId: 'R1' })).toEqual([
+      ['Channel', undefined, 'Shopee'],
+      ['Kind', undefined, 'Refund'],
+      ['Number', undefined, 'R1'],
+    ]);
+    // An item that had no product yet: its code says which it has now.
+    expect(of({ productId: null }, { productId: ID, productCode: 'A-1' })).toEqual([
+      ['Product code', undefined, 'A-1'],
+    ]);
+    expect(of(null, { from: [ID], unnamed: [{ lineId: ID }] })).toEqual([
+      ['Refunds put into this one', undefined, '1'],
+      ['eSIMs to confirm again', undefined, '1'],
+    ]);
+  });
+
   it('keeps a name that is new readable', () => {
     expect(of(null, { someNewField: 'x' })).toEqual([['Some new field', undefined, 'x']]);
   });

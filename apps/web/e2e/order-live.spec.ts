@@ -9,14 +9,14 @@ const purchaseRow = (page: Page, number: number) =>
     .getByRole('listitem')
     .filter({ hasText: `Purchase ${number}` })
     .last();
-const ADVICE = /try again|refund the buyer|top it up/i;
+const ADVICE = /buy again (later|in)|refund the buyer|top it up/i;
 
 async function failedOrder(page: Page) {
   await mock('_scenario', { target: 'create', behaviour: 'issue_fail:5044' });
   const order = await placeOrder({ status: 'NEEDS_ATTENTION' });
   await logIn(page, 'admin');
   await page.goto(`/orders/${order.id}`);
-  await expect(purchaseRow(page, 1)).toContainText('Try again later, or refund the buyer');
+  await expect(purchaseRow(page, 1)).toContainText('Buy again later, or refund the buyer');
   return order;
 }
 

@@ -88,6 +88,8 @@ export function DataTable<T extends { id: string }>({
   );
 }
 
+export const SCROLL_AREA = 'overflow-x-auto rounded-lg border border-line bg-white';
+
 /** Wide content scrolls in here, by keyboard too, and the page stays as wide as the screen. */
 export function ScrollArea({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -95,7 +97,7 @@ export function ScrollArea({ title, children }: { title: string; children: React
       role="region"
       aria-label={title}
       tabIndex={0}
-      className="overflow-x-auto rounded-lg border border-line bg-white"
+      className={SCROLL_AREA}
     >
       {children}
     </div>

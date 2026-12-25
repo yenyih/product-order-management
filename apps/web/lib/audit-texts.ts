@@ -1,4 +1,4 @@
-import { attentionTitle, CHANNELS, ROLES } from './codes.ts';
+import { attentionTitle, CHANNELS, FETCH_KIND, type Label, ROLES, USAGE } from './codes.ts';
 import { formatMoney } from './format.ts';
 import { LISTING_STATUS, PRODUCT_TYPES } from './listing-texts.ts';
 
@@ -78,6 +78,7 @@ const FIELDS: Record<string, string> = {
   maxVariations: 'Most variations',
   maxPriceRatio: 'Dearest over cheapest, at most',
   failed: 'Prices not taken',
+  destinationId: 'Destination',
   tier1Name: 'First tier',
   tier2Name: 'Second tier',
   options1: 'Data options',
@@ -105,8 +106,13 @@ const FIELDS: Record<string, string> = {
   failureCode: 'Provider’s code',
   buyerRefundMyr: 'Buyer gets',
   providerCreditUsd: 'Provider’s credit',
+  usage: 'Use',
   usageAtRequest: 'Use',
   usageUnknown: 'Use not known',
+  result: 'Ending it',
+  question: 'Asked about',
+  from: 'Refunds put into this one',
+  unnamed: 'eSIMs to confirm again',
   externalId: 'Number',
   lastError: 'Last problem',
   attempts: 'Tries',
@@ -119,11 +125,27 @@ const labelOf = (name: string): string =>
   name.charAt(0).toUpperCase() +
     name.slice(1).replace(/[A-Z]/g, (letter) => ` ${letter.toLowerCase()}`);
 
+const textsOf = (labels: Record<string, Label>) =>
+  Object.fromEntries(Object.entries(labels).map(([code, [text]]) => [code, text]));
+
 const VALUES: Record<string, string> = {
   ...CHANNELS,
   ...ROLES,
   ...PRODUCT_TYPES,
-  ...Object.fromEntries(Object.entries(LISTING_STATUS).map(([code, [text]]) => [code, text])),
+  ...FETCH_KIND,
+  ...textsOf(LISTING_STATUS),
+  ...textsOf(USAGE),
+  // How ending an eSIM at the provider went, in short.
+  DONE: 'Done',
+  NOT_SUPPORTED: 'Not possible for this kind',
+  NOT_ALLOWED: 'Not allowed in its present state',
+  NOT_USED: 'Not possible before it is used',
+  MISMATCH: 'It and its order do not belong together',
+  // What the provider was asked.
+  usage: 'Use',
+  termination: 'Ending it',
+  // Fields that are named, and not shown.
+  buyerEmail: 'The buyer’s email',
 };
 
 const ID = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i;
@@ -133,10 +155,11 @@ type Names = ReadonlyMap<string, string>;
 
 /** Undefined for what says nothing to a reader, such as an id. */
 function valueText(name: string, value: unknown, names: Names): string | undefined {
-  if (value === undefined) return undefined;
+  // A thing that was not there yet has no name either.
+  if (value === undefined || (value === null && /Id$/.test(name))) return undefined;
   if (value === null || value === '') return 'none';
   if (Array.isArray(value)) return listText(name, value, names);
-  if (typeof value === 'object') return partsText(value, names);
+  if (typeof value === 'object') return partsText(value, names, labelOf(name));
   if (typeof value === 'boolean') return value ? 'Yes' : 'No';
   const text = String(value as string | number);
   if (isId(text)) return names.get(text);
@@ -148,17 +171,20 @@ function valueText(name: string, value: unknown, names: Names): string | undefin
 function listText(name: string, values: unknown[], names: Names): string {
   if (values.length === 0) return 'none';
   if (name === 'codes') return values.map((code) => attentionTitle(String(code))).join('; ');
-  const texts = values.map((each) => valueText('', each, names));
+  const texts = values.map((each) => valueText(name, each, names));
   // Ids, which are only good for counting.
   if (texts.some((text) => text === undefined || text === '')) return String(values.length);
   return texts.join(values.some((each) => typeof each === 'object') ? '; ' : ', ');
 }
 
-const partsText = (value: object, names: Names): string =>
+/** `outer`: what it is all called, which its parts don't say again. */
+const partsText = (value: object, names: Names, outer: string): string =>
   Object.entries(value)
     .flatMap(([name, each]) => {
       const text = valueText(name, each, names);
-      return text === undefined ? [] : [`${labelOf(name)}: ${text}`];
+      if (text === undefined) return [];
+      const label = labelOf(name);
+      return [label === outer ? text : `${label}: ${text}`];
     })
     .join(', ');
 

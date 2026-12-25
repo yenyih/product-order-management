@@ -1,9 +1,9 @@
 'use client';
 
 import Link from 'next/link';
-import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
+import { type HTMLAttributes, type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import { inside, move, type Position, type Tier } from '@/lib/listing-grid';
-import { ScrollArea } from './data-table';
+import { SCROLL_AREA } from './data-table';
 
 /** A place of the grid, ready to be shown. */
 export interface GridCell {
@@ -44,10 +44,45 @@ const SCROLL_ROOM = 'scroll-ml-32 scroll-mr-4';
 
 const letterOf = (index: number) => (index < 26 ? String.fromCharCode(65 + index) : `${index + 1}`);
 
+/** Scrolls a grid that is wider than its place, and shows that it does. */
+function Sideways(props: HTMLAttributes<HTMLDivElement>) {
+  const area = useRef<HTMLDivElement>(null);
+  const [isWide, setIsWide] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const look = () => {
+    const { scrollWidth, clientWidth, scrollLeft } = area.current!;
+    // Widths are rounded, each by itself.
+    setIsWide(scrollWidth > clientWidth + 1);
+    setHasMore(scrollLeft + clientWidth < scrollWidth - 1);
+  };
+  useEffect(() => {
+    const sizes = new ResizeObserver(look);
+    sizes.observe(area.current!);
+    sizes.observe(area.current!.firstElementChild!);
+    return () => sizes.disconnect();
+  }, []);
+  return (
+    <div className="space-y-1">
+      {isWide && (
+        <p className="text-xs text-muted">There is more than fits here. Scroll sideways to see it.</p>
+      )}
+      <div className="relative">
+        <div {...props} ref={area} onScroll={look} className={SCROLL_AREA} />
+        {hasMore && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-px right-px w-8 rounded-r-lg bg-linear-to-l from-slate-900/20 to-transparent"
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** Data by days, with a price in each place. To look at. */
 export function ListingTable({ title, rows, columns, corner, cellAt }: Props) {
   return (
-    <ScrollArea title={title}>
+    <Sideways role="region" aria-label={title} tabIndex={0}>
       <table className="border-separate border-spacing-0">
         <caption className="sr-only">{title}</caption>
         <thead>
@@ -81,7 +116,7 @@ export function ListingTable({ title, rows, columns, corner, cellAt }: Props) {
           ))}
         </tbody>
       </table>
-    </ScrollArea>
+    </Sideways>
   );
 }
 
@@ -174,7 +209,7 @@ export function ListingGrid({
   );
   return (
     <div className="space-y-2">
-      <div className="overflow-x-auto rounded-lg border border-line bg-white">
+      <Sideways>
         <table
           ref={table}
           role="grid"
@@ -222,7 +257,7 @@ export function ListingGrid({
             ))}
           </tbody>
         </table>
-      </div>
+      </Sideways>
       {takers.length > 0 && (
         <ul className="text-xs text-muted">
           {takers.map(({ id, title: other }, index) => (

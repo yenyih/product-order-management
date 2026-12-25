@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, apiFetch, apiPost, withQuery } from './api.ts';
+import { ApiError, apiFetch, apiPost, isUnsure, withQuery } from './api.ts';
 
 const assign = vi.fn();
 const answer = (status: number, body: string) =>
@@ -118,4 +118,11 @@ describe('apiFetch', () => {
 it('withQuery leaves out what is empty, and encodes the rest', () => {
   expect(withQuery('/x', { a: '1&2', b: '', c: undefined })).toBe('/x?a=1%262');
   expect(withQuery('/x', {})).toBe('/x');
+});
+
+it('is unsure about what was sent unless the API itself has refused it', () => {
+  expect(isUnsure(new ApiError(0, 'TIMEOUT', ''))).toBe(true);
+  expect(isUnsure(new ApiError(502, 'NO_ANSWER', ''))).toBe(true);
+  expect(isUnsure(new TypeError('no such thing'))).toBe(true);
+  expect(isUnsure(new ApiError(409, 'BELOW_COST', ''))).toBe(false);
 });

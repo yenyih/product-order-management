@@ -24,7 +24,7 @@ interface Actions {
   close: () => void;
   /** Reads the page's data again. Resolves to it, or to nothing if that failed. */
   reload: () => Promise<unknown>;
-  /** Says what was done. */
+  /** Says what was done, after what was said since the last ''. */
   say: (text: string) => void;
   /** Gives what says it the focus, unless something on the page has it. */
   keepFocus: () => void;
@@ -62,7 +62,8 @@ export function ActionArea({
   children: ReactNode;
 }) {
   const [dialog, setDialog] = useState<ReactNode>(null);
-  const [done, setDone] = useState(() => forNextPage);
+  // More than one if forms were at work at the same time: each clears this as it begins.
+  const [done, setDone] = useState(() => (forNextPage ? [forNextPage] : []));
   const opener = useRef<Element | null>(null);
   const status = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -93,12 +94,12 @@ export function ActionArea({
       open: (next: ReactNode) => {
         opener.current = document.activeElement;
         deciding.current = true;
-        setDone('');
+        setDone([]);
         setDialog(next);
       },
       close,
       reload,
-      say: setDone,
+      say: (text: string) => setDone((before) => (text ? [...before, text] : [])),
       keepFocus,
       isDeciding,
     }),
@@ -107,10 +108,12 @@ export function ActionArea({
   return (
     <ActionsContext value={actions}>
       <div ref={status} role="status" tabIndex={-1} className="sticky top-2 z-10">
-        {done && (
-          <p className="mb-4 rounded-md border border-green-300 bg-green-50 px-3 py-2 text-green-900 shadow-sm">
-            {done}
-          </p>
+        {done.length > 0 && (
+          <div className="mb-4 space-y-1 rounded-md border border-green-300 bg-green-50 px-3 py-2 text-green-900 shadow-sm">
+            {done.map((text, index) => (
+              <p key={index}>{text}</p>
+            ))}
+          </div>
         )}
       </div>
       {children}

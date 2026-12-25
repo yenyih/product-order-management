@@ -149,7 +149,8 @@ export abstract class MarketplaceMock {
   protected isLookupLate = false;
   private readonly timers = new Set<NodeJS.Timeout>();
   private running = new AbortController();
-  private pushes: { status: number | null; body: string }[] = [];
+  /** With the id of the order or refund that each named. `status` is null without an answer. */
+  private pushes: { id: string; status: number | null; body: string }[] = [];
 
   constructor(
     private readonly marketplace: Marketplace,
@@ -485,7 +486,7 @@ export abstract class MarketplaceMock {
       updatedAt: typeof updatedAt === 'number' ? updatedAt : now(),
     };
     this.refunds.set(refund.id, refund);
-    this.send(this.refundPush(refund, order));
+    this.send(refund.id, this.refundPush(refund, order));
     return { id: refund.id };
   }
 
@@ -510,26 +511,31 @@ export abstract class MarketplaceMock {
   private pushAgain({ id }: Record<string, unknown>): ControlReply {
     const order = this.orders.get(String(id));
     if (!order) return { error: 'unknown order' };
-    void this.deliver(JSON.stringify(this.orderPush(order)), [], this.running.signal);
+    void this.deliver(order.id, JSON.stringify(this.orderPush(order)), [], this.running.signal);
     return {};
   }
 
   // ---------------------------------------------------------------- Pushes
 
   private pushOrder(order: MarketOrder): void {
-    this.send(this.orderPush(order), this.minimalPush(order));
+    this.send(order.id, this.orderPush(order), this.minimalPush(order));
   }
 
-  private send(push: object, minimal = push): void {
+  private send(id: string, push: object, minimal = push): void {
     const behaviour = this.scenarios.take(`${this.marketplace.toLowerCase()}.push`);
     if (behaviour === 'no_webhook') return;
     const body = JSON.stringify(behaviour === 'minimal_push' ? minimal : push);
     const { signal } = this.running;
-    void this.deliver(body, [...this.options.pushRetryDelaysMs], signal);
-    if (behaviour === 'duplicate_webhook') void this.deliver(body, [], signal);
+    void this.deliver(id, body, [...this.options.pushRetryDelaysMs], signal);
+    if (behaviour === 'duplicate_webhook') void this.deliver(id, body, [], signal);
   }
 
-  private async deliver(body: string, retryDelays: number[], signal: AbortSignal): Promise<void> {
+  private async deliver(
+    id: string,
+    body: string,
+    retryDelays: number[],
+    signal: AbortSignal,
+  ): Promise<void> {
     const { pushUrl } = this.options;
     if (!pushUrl || signal.aborted) return;
     const reply = await fetch(pushUrl, {
@@ -541,13 +547,13 @@ export abstract class MarketplaceMock {
       .then(async (response) => ({ status: response.status, body: await response.text() }))
       .catch(() => ({ status: null, body: '' }));
     if (signal.aborted) return;
-    this.pushes.push(reply);
+    this.pushes.push({ id, ...reply });
     if (reply.status !== null && this.isTaken(reply.status, reply.body)) return;
     const delay = retryDelays.shift();
     if (delay === undefined) return;
     const timer = setTimeout(() => {
       this.timers.delete(timer);
-      void this.deliver(body, retryDelays, signal);
+      void this.deliver(id, body, retryDelays, signal);
     }, delay);
     this.timers.add(timer);
   }

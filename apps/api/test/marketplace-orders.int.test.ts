@@ -279,7 +279,7 @@ describe.each(KITS)('$channel', (kit) => {
         { type: 'inbound.received', entityId: event!.id },
       ]);
       await vi.waitFor(async () =>
-        expect((await mocks.marketplaceState(name)).pushes).toEqual([{ status: 200, body: '' }]),
+        expect((await mocks.marketplaceState(name)).pushes).toEqual([{ id, status: 200, body: '' }]),
       );
       expect((await mocks.marketplaceState(name)).calls).toEqual([]);
       expect(JSON.stringify(event!.payload)).toContain(id);

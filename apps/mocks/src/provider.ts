@@ -118,6 +118,7 @@ export class ProviderMock {
   /** Keeps ids unique across restarts and resets, as the client's database outlives both. */
   private readonly instance = String(randomInt(1e9)).padStart(9, '0');
   private issuedCount = 0;
+  private answered: { channelOrderNo: string | null; status: number | null; isTaken: boolean }[] = [];
 
   constructor(
     private readonly options: ProviderOptions,
@@ -166,6 +167,11 @@ export class ProviderMock {
     'eSIMApi/v2/account/balance': ['balance', () => this.accountBalance()],
   };
 
+  /** Every webhook sent, oldest first, and how it was answered: null without an answer. */
+  webhooks() {
+    return this.answered;
+  }
+
   list() {
     return [...this.orders.values()].map(({ product, ...order }) => ({
       ...order,
@@ -191,6 +197,7 @@ export class ProviderMock {
     this.timers.clear();
     this.tokens.clear();
     this.orders.clear();
+    this.answered = [];
     this.balance = money(this.options.balanceUsd);
   }
 
@@ -266,7 +273,17 @@ export class ProviderMock {
     order.profileStatus = 'nodownload';
     order.updateTime = utc();
     if (behaviour === 'no_webhook') return;
+    await this.tellIssued(order, behaviour === 'duplicate_webhook' ? 2 : 1);
+  }
 
+  /** Sends the webhook of an issued order once more. Returns what is wrong, if anything. */
+  repeatWebhook(channelOrderNo: unknown): string | undefined {
+    const order = [...this.orders.values()].find((each) => each.channelOrderNo === channelOrderNo);
+    if (!order?.iccid) return 'no issued order has this channelOrderNo';
+    void this.tellIssued(order, 1);
+  }
+
+  private async tellIssued(order: Order, times: 1 | 2): Promise<void> {
     const { orderNo, channelOrderNo, iccid, qrCode, imsi, latestActivationTime } = order;
     const data = createdEvent(order, {
       orderNo,
@@ -274,10 +291,10 @@ export class ProviderMock {
       iccid,
       qrCode,
       imsi,
-      msisdn: `99${number}`,
+      msisdn: `99${orderNo.slice(-6)}`,
       latestActivationTime,
     });
-    await this.pushCreated(data, '0000', behaviour === 'duplicate_webhook' ? 2 : 1);
+    await this.pushCreated(data, '0000', times);
   }
 
   /** The provider couldn't issue the eSIM: nothing is sold, so nothing is charged. */
@@ -361,6 +378,12 @@ export class ProviderMock {
   ): Promise<void> {
     const { webhookUrl } = this.options;
     if (!webhookUrl || signal.aborted) return;
+    const { orderInfo } = event.data as { orderInfo?: { channelOrderNo?: string } };
+    const note = (status: number | null, isTaken: boolean) => {
+      const channelOrderNo = orderInfo?.channelOrderNo ?? null;
+      if (!signal.aborted) this.answered.push({ channelOrderNo, status, isTaken });
+      return isTaken;
+    };
     try {
       const response = await fetch(webhookUrl, {
         method: 'POST',
@@ -370,8 +393,9 @@ export class ProviderMock {
         signal: AbortSignal.any([signal, AbortSignal.timeout(WEBHOOK_TIMEOUT_MS)]),
       });
       const text = await response.text();
-      if (response.ok && text === SUCCESS_BODY) return;
+      if (note(response.status, response.ok && text === SUCCESS_BODY)) return;
     } catch {
+      note(null, false);
       // Not reachable or too slow: retried like any other failure.
     }
     const delay = signal.aborted ? undefined : nextDelay();

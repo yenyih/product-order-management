@@ -12,6 +12,8 @@ const WEBSITE = { 'x-api-key': env('WEBSITE_API_KEY', 'local-only-website-key') 
 /** China 1GB/Day for 4 days: costs USD 2.88 = MYR 11.52, sells at MYR 17.28. */
 const CHINA = 'A-0047-ES-AU-K7-MQ-D-4D/60D-1GB';
 const PRICE = '17.28';
+/** Within the limits of its listing on Shopee. Two, so that one always differs from the present one. */
+const DEMO_PRICES = ['18.88', '18.99'];
 const RUN = `DEMO-${Date.now().toString(36).toUpperCase()}`;
 
 // ---------------------------------------------------------------- What the API answers
@@ -29,6 +31,7 @@ interface Unit {
   id: string;
   status: string;
   purchases: { status: string; attemptNo: number; sendCount: number; failureCode: string | null }[];
+  deliveries: { status: string }[];
   refundId: string | null;
 }
 interface Order {
@@ -148,6 +151,23 @@ const soldBy = async (orderNumber: string) =>
     order.channelOrderNo.includes(`-${orderNumber}-`),
   );
 
+/** Refused, and for this reason. */
+function refused(what: string, reply: { status: number; body: unknown }, status: number, code: string) {
+  check(what, [reply.status, (reply.body as { code?: string } | null)?.code], [status, code]);
+}
+
+/** How many eSIMs our messages for an order told its buyer about, by mail or in a marketplace's chat. */
+async function announced(orderNumber: string): Promise<number> {
+  const texts = [
+    ...(await call<{ text: string }[]>(`${MOCKS}/_mail`)),
+    ...(await call<{ messages: { text: string }[] }>(`${MOCKS}/_shopee`)).messages,
+    ...(await call<{ messages: { text: string }[] }>(`${MOCKS}/_lazada`)).messages,
+  ].map(({ text }) => text);
+  return texts
+    .map((text) => new RegExp(`Order ${orderNumber}: (\\d+) eSIM`).exec(text)?.[1] ?? '0')
+    .reduce((sum, count) => sum + Number(count), 0);
+}
+
 const step = (title: string) => console.log(`\n${title}`);
 
 // ---------------------------------------------------------------- The walk
@@ -160,6 +180,14 @@ async function main(): Promise<void> {
     login('operations'),
     login('finance'),
   ]);
+  // An earlier run that was stopped may still be buying, and must not use up this run's scenarios.
+  const isQuiet = async () => {
+    const { items } = await call<{ items: unknown[] }>(`${API}/admin/orders?status=PROCESSING`, 'GET', admin);
+    return items.length === 0;
+  };
+  await until('the end of earlier orders', isQuiet, Boolean, 30).catch(() =>
+    console.log('Some earlier orders are still being processed. Going on without waiting for them.'),
+  );
   const read = (id: string) => call<Order>(`${API}/admin/orders/${id}`, 'GET', admin);
   const find = async (orderNumber: string) => {
     const query = new URLSearchParams({ orderNumber });
@@ -176,14 +204,21 @@ async function main(): Promise<void> {
     return page.items.flatMap((item) => item.units);
   };
   const refundOf = (id: string) => call<Refund>(`${API}/admin/refunds/${id}`, 'GET', admin);
+  /** What each order of this run must have at the end. */
+  const orders: { number: string; id: string; units: number; attempts: number }[] = [];
+  const placeNew = async (order: ReturnType<typeof websiteOrder>, attempts = 1) => {
+    const { status, body } = await place(order);
+    check('answer to a new order', status, 201);
+    const { id } = body as { id: string };
+    orders.push({ number: order.orderId, id, units: order.items[0]!.quantity, attempts });
+    return { id };
+  };
   const credit = (lineId: string, amountUsd: string) =>
     call(`${API}/admin/refund-lines/${lineId}/credit`, 'POST', finance, { amountUsd });
 
   step('1. The website sends a paid order for 3 eSIMs');
   const three = websiteOrder(`${RUN}-1`, 3);
-  const placed = await place(three);
-  check('answer to a new order', placed.status, 201);
-  const threeId = (placed.body as { id: string }).id;
+  const { id: threeId } = await placeNew(three);
   await delivered(threeId);
   check('eSIMs bought from the provider', (await soldBy(three.orderId)).length, 3);
   const pages = await pageOf(threeId);
@@ -192,22 +227,34 @@ async function main(): Promise<void> {
   step('2. The website sends the same order again');
   check('answer to the repeat', (await place(three)).status, 200);
   const changed = await place({ ...three, items: [{ ...three.items[0], quantity: 2 }] });
-  check('answer to the same number with other contents', changed.status, 409);
+  refused('answer to the same number with other contents', changed, 409, 'ORDER_CONFLICT');
+  // Purchases are sent in turn. Once this later order is delivered, any that the repeats had started
+  // have been sent, too.
+  await delivered((await placeNew(websiteOrder(`${RUN}-1B`, 1))).id);
   check('eSIMs bought', (await soldBy(three.orderId)).length, 3);
 
-  step('3. The provider sends its webhook twice');
+  step('3. The provider sends its webhook twice at once, and again after the delivery');
   await next('create', 'duplicate_webhook');
-  const twice = (await place(websiteOrder(`${RUN}-2`, 1))).body as { id: string };
+  const twice = await placeNew(websiteOrder(`${RUN}-2`, 1));
+  const answers = async () =>
+    (await call<{ channelOrderNo: string | null; isTaken: boolean }[]>(`${MOCKS}/_webhooks`))
+      .filter(({ channelOrderNo }) => channelOrderNo?.includes(`-${RUN}-2-`))
+      .map(({ isTaken }) => isTaken);
+  await delivered(twice.id);
+  const [first] = await soldBy(`${RUN}-2`);
+  await control('_webhooks/repeat', { channelOrderNo: first!.channelOrderNo });
+  const taken = await until('third webhook', answers, ({ length }) => length > 2);
+  check('webhooks sent and taken', taken, [true, true, true]);
   const once = await delivered(twice.id);
   check('attempts to buy', unitsOf(once)[0]!.purchases.length, 1);
   check('eSIMs bought', (await soldBy(`${RUN}-2`)).length, 1);
 
   step('4. The provider takes an order, but its answer never comes. Then one that it answers with a fault');
   await next('create', 'timeout_after_accept');
-  const silent = (await place(websiteOrder(`${RUN}-3A`, 1))).body as { id: string };
+  const silent = await placeNew(websiteOrder(`${RUN}-3A`, 1));
   check('attempts to buy, without an answer', unitsOf(await delivered(silent.id))[0]!.purchases.length, 1);
   await next('create', 'fail:2000');
-  const fault = (await place(websiteOrder(`${RUN}-3B`, 1))).body as { id: string };
+  const fault = await placeNew(websiteOrder(`${RUN}-3B`, 1));
   const [again] = unitsOf(await delivered(fault.id));
   check('attempts to buy, after the fault', again!.purchases.length, 1);
   check('times this one was sent, with the same key', again!.purchases[0]!.sendCount, 2);
@@ -215,7 +262,7 @@ async function main(): Promise<void> {
 
   step('5. Our balance at the provider is too low. Staff top it up and try again');
   await next('create', 'fail:4010');
-  const poor = (await place(websiteOrder(`${RUN}-4`, 1))).body as { id: string };
+  const poor = await placeNew(websiteOrder(`${RUN}-4`, 1), 2);
   const failed = await until('failure', () => read(poor.id), (order) => statuses(order)[0] === 'FAILED');
   check('status of the order', failed.status, 'NEEDS_ATTENTION');
   check('code of the provider', unitsOf(failed)[0]!.purchases[0]!.failureCode, '4010');
@@ -226,21 +273,39 @@ async function main(): Promise<void> {
   check('profit', profitOf(await final(poor.id)), '17.28 earned - 11.52 cost + 0.00 credit = 5.76 FINAL');
 
   step('6. Orders come in from Shopee and Lazada');
-  // Its first question about the money fails, so that the next one is not a day away.
-  await next('shopee.finance', 'fail');
+  // Our questions about its money fail until step 7 is ready. After one that works, the next would be
+  // a day away.
+  await control('_scenario', { target: 'shopee.finance', behaviour: 'fail', count: 1_000_000 });
   const sell = async (channel: 'shopee' | 'lazada', quantity: number) => {
     const sku = `${channel === 'shopee' ? 'SHP' : 'LZD'}-${CHINA}`;
     const item = { sku, quantity, price: PRICE };
     const { id } = await control<{ id: string }>(`_${channel}/create`, { items: [item] });
     const order = await until(`order from ${channel}`, () => find(id), (found) => found !== undefined);
+    orders.push({ number: id, id: order!.id, units: quantity, attempts: 1 });
     return { number: id, id: order!.id };
   };
+  /** Sends the push of an order again, and waits until we have answered `total` of them. */
+  const pushAgain = async (channel: 'shopee' | 'lazada', id: string, total: number) => {
+    await control(`_${channel}/push`, { id });
+    const answers = async () =>
+      (await call<{ pushes: { id: string; status: number | null }[] }>(`${MOCKS}/_${channel}`)).pushes
+        .filter((push) => push.id === id)
+        .map((push) => push.status);
+    const all = await until('answer to the repeated push', answers, ({ length }) => length >= total);
+    check(`pushes of ${channel}, and our answers`, all, Array(total).fill(200));
+  };
   const shopee = await sell('shopee', 1);
+  await pushAgain('shopee', shopee.number, 2);
   const lazada = await sell('lazada', 3);
-  await control('_shopee/push', { id: shopee.number });
-  await control('_lazada/push', { id: lazada.number });
-  check('Shopee units, after its push came twice', statuses(await delivered(shopee.id)), ['DELIVERED']);
-  check('Lazada units, after its push came twice', statuses(await delivered(lazada.id)), Array(3).fill('DELIVERED'));
+  await pushAgain('lazada', lazada.number, 2);
+  check('Shopee units', statuses(await delivered(shopee.id)), ['DELIVERED']);
+  check('Lazada units', statuses(await delivered(lazada.id)), Array(3).fill('DELIVERED'));
+  await pushAgain('shopee', shopee.number, 3);
+  await pushAgain('lazada', lazada.number, 3);
+  // We answer a push before we handle it. Once these later orders are delivered, the repeats before
+  // them have been handled, too.
+  const later = [await sell('shopee', 1), await sell('lazada', 1)];
+  await Promise.all(later.map(({ id }) => delivered(id)));
   check('eSIMs bought for Shopee', (await soldBy(shopee.number)).length, 1);
   check('eSIMs bought for Lazada', (await soldBy(lazada.number)).length, 3);
 
@@ -249,10 +314,11 @@ async function main(): Promise<void> {
   check('Shopee, less our estimate of its fee', profitOf(open), '15.55 earned - 11.52 cost + 0.00 credit = 4.03 ESTIMATED');
   await control('_shopee/settlement', { id: shopee.number, amount: '15.10' });
   await control('_shopee/change', { id: shopee.number, state: 'completed' });
+  await control('_scenario/clear');
   console.log('  ... Shopee completes the order and pays MYR 15.10. We ask again after 30 s or more');
   check(
     'Shopee, by what it paid',
-    profitOf(await final(shopee.id, 150)),
+    profitOf(await final(shopee.id, 300)),
     '15.10 earned - 11.52 cost + 0.00 credit = 3.58 FINAL',
   );
 
@@ -267,8 +333,12 @@ async function main(): Promise<void> {
   const known = await until('usage', () => refundOf(asked.id), ({ lines }) => lines[0]!.usage.checkedAt !== null);
   check('usage, as the provider says', known.lines[0]!.usage.atRequest, 'NOT_ACTIVATED');
   const decision = { lines: [{ unitId: unused.id, buyerRefundMyr: PRICE }] };
-  const refused = await send(`${API}/admin/refunds/${asked.id}/approve`, 'POST', operations, decision);
-  check('answer to Operations, who may not approve', refused.status, 403);
+  refused(
+    'answer to Operations, who may not approve',
+    await send(`${API}/admin/refunds/${asked.id}/approve`, 'POST', operations, decision),
+    403,
+    'FORBIDDEN',
+  );
   await call(`${API}/admin/refunds/${asked.id}/approve`, 'POST', admin, decision);
   await call(`${API}/admin/refunds/${asked.id}/buyer-refunded`, 'POST', finance, { paymentReference: RUN });
   await credit(known.lines[0]!.id, '2.88');
@@ -332,26 +402,57 @@ async function main(): Promise<void> {
     return items.find(({ productCode }) => productCode === CHINA)!;
   };
   const before = await price();
+  // One of the demo's own prices is what a run left that was killed. It wasn't anybody's choice.
+  const original = DEMO_PRICES.includes(before.overrideMyr ?? '') ? null : before.overrideMyr;
+  const target = DEMO_PRICES.find((each) => each !== before.overrideMyr)!;
   const set = (overrideMyr: string | null) =>
     send(`${API}/admin/prices`, 'PUT', operations, {
       channel: 'SHOPEE',
       changes: [{ productId: before.productId, overrideMyr }],
     });
-  const tooHigh = await set('400.00');
-  check('answer to a price of MYR 400.00 on Shopee', tooHigh.status, 409);
-  console.log(`      ${(tooHigh.body as { message: string }).message}`);
+  refused('answer to a price of MYR 400.00 on Shopee', await set('400.00'), 409, 'PRICE_RATIO');
   check('price after that', (await price()).priceMyr, before.priceMyr);
   const atShopee = async () =>
-    (await call<{ prices: Record<string, string> }>(`${MOCKS}/_shopee`)).prices;
-  const pushed = (value: string) =>
-    until('price at Shopee', atShopee, (prices) => Object.values(prices).some((each) => Number(each) === Number(value)));
-  check('answer to a price of MYR 18.88', (await set('18.88')).status, 200);
-  await pushed('18.88');
+    (await call<{ prices: Record<string, string> }>(`${MOCKS}/_shopee`)).prices[`SHP-SKU-${CHINA}`];
+  const has = (value: string) => (price?: string) => Number(price) === Number(value);
+  restore = () => set(original);
+  check(`answer to a price of MYR ${target}`, (await set(target)).status, 200);
+  await until('new price at Shopee', atShopee, has(target));
   console.log('  ok  Shopee has the new price');
-  check('answer to the old price', (await set(before.overrideMyr)).status, 200);
-  await until('old price at Shopee', price, ({ push }) => push?.status === 'SYNCED' && push.lastAcceptedMyr === before.priceMyr);
+  check('answer to the old price', (await set(original)).status, 200);
+  restore = undefined;
+  const old = await price();
+  check('override', old.overrideMyr, original);
+  await until('old price at Shopee', atShopee, has(old.priceMyr));
   console.log('  ok  Shopee has the old price again');
+
+  step('13. Every order of this run once more, now that all repeats had time to do harm');
+  // One after another, as each check prints.
+  await orders.reduce(async (earlier, { number, id, units, attempts }) => {
+    await earlier;
+    const all = unitsOf(await read(id));
+    check(
+      `${number}: units, bought, attempts per unit, messages per unit, eSIMs announced`,
+      [
+        all.length,
+        (await soldBy(number)).length,
+        all.map(({ purchases }) => purchases.length),
+        all.map(({ deliveries }) => deliveries.length),
+        await announced(number),
+      ],
+      [units, units, Array(units).fill(attempts), Array(units).fill(1), units],
+    );
+  }, Promise.resolve());
 }
+
+/** Undoes what the demo has changed for good, if it ends too early. */
+let restore: (() => Promise<unknown>) | undefined;
+async function tidyUp(): Promise<void> {
+  await Promise.allSettled([restore?.(), control('_scenario/clear')]);
+}
+const stop = () => void tidyUp().then(() => process.exit(130));
+process.once('SIGINT', stop);
+process.once('SIGTERM', stop);
 
 const startedAt = Date.now();
 try {
@@ -359,5 +460,6 @@ try {
   console.log(`\nAll as expected, in ${Math.round((Date.now() - startedAt) / 1000)} s.`);
 } catch (error) {
   console.error(`\nWRONG: ${error instanceof WrongResult ? error.message : (error as Error).stack}`);
+  await tidyUp();
   process.exitCode = 1;
 }

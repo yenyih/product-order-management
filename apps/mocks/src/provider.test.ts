@@ -205,6 +205,32 @@ describe('webhooks', () => {
     if (count === 2) expect(received[1]!.data).toEqual(received[0]!.data);
   });
 
+  it('tells how each webhook was answered', async () => {
+    replies = ['no'];
+    await control('_scenario', { target: 'create', behaviour: 'duplicate_webhook' });
+    await issued('a');
+    await eventsSoon(3);
+    const { channelOrderNo } = received[0]!.data.orderInfo!;
+    await vi.waitFor(async () =>
+      expect(await (await fetch(`${mocks.url}/_webhooks`)).json()).toEqual(
+        [false, true, true].map((isTaken) => ({ channelOrderNo, status: 200, isTaken })),
+      ),
+    );
+    await control('_reset');
+    expect(await (await fetch(`${mocks.url}/_webhooks`)).json()).toEqual([]);
+  });
+
+  it('sends the webhook of an issued order again when told to', async () => {
+    await issued('a');
+    await eventsSoon(1);
+    const { channelOrderNo } = received[0]!.data.orderInfo!;
+    await control('_webhooks/repeat', { channelOrderNo });
+    await eventsSoon(2);
+    expect(received[1]!.data).toEqual(received[0]!.data);
+    const unknown = await fetch(`${mocks.url}/_webhooks/repeat`, { method: 'POST', body: '{}' });
+    expect(unknown.status).toBe(400);
+  });
+
   it('with webhook_before_response, delivers before it replies', async () => {
     await control('_scenario', { target: 'create', behaviour: 'webhook_before_response' });
     await create('a');

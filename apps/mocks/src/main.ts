@@ -121,6 +121,7 @@ export async function startMocks(
       mails.length = 0;
       return undefined;
     },
+    'POST /_webhooks/repeat': ({ channelOrderNo }) => provider.repeatWebhook(channelOrderNo),
     'POST /_orders/status': ({ orderNo, status }) => provider.changeStatus(orderNo, status),
   };
 
@@ -132,6 +133,7 @@ export async function startMocks(
     const route = `${request.method} ${request.url}`;
     if (route === 'GET /health') return send(200, { status: 'ok' });
     if (route === 'GET /_orders') return send(200, provider.list());
+    if (route === 'GET /_webhooks') return send(200, provider.webhooks());
     if (route === 'GET /_mail') return send(200, mails);
 
     // `/_shopee` shows all of its state, and `/_shopee/create` and the like change it.

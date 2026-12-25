@@ -47,6 +47,22 @@ export interface SettingsPreview {
   changed: Record<Channel, number>;
   /** Why it would be refused. */
   violations: BrokenLimit[];
+  /** What would have to be confirmed. */
+  belowCost: {
+    /** With a markup under 1. Then only overrides are among the prices. */
+    isEveryDefault: boolean;
+    prices: LossView[];
+  };
+}
+
+/** A price under the cost, for staff. */
+interface LossView {
+  channel: Channel;
+  productId: string;
+  productCode: string;
+  priceMyr: string;
+  /** Only for those who may see it. */
+  costMyr?: string;
 }
 
 /** A product whose cost has changed. */
@@ -259,6 +275,7 @@ export class PricingService {
     );
     const after = withRule(before, rule);
     const changed = new Set(changedPrices(before, after).map(({ id }) => id));
+    const { isEveryDefault, losses } = newLosses(await readPrices(this.db), before, after);
     const count = (channel: Channel) =>
       after.listings
         .filter((listing) => listing.channel === channel)
@@ -267,6 +284,7 @@ export class PricingService {
     return {
       changed: { WEBSITE: count('WEBSITE'), SHOPEE: count('SHOPEE'), LAZADA: count('LAZADA') },
       violations: newlyBroken(before, after, { ignoreRounding: true }),
+      belowCost: { isEveryDefault, prices: losses.map((loss) => viewOf(loss, true)) },
     };
   }
 
@@ -296,12 +314,12 @@ export class PricingService {
       if (isSame) return { id: setting.id };
       refuseBroken(newlyBroken(before, after, { ignoreRounding: true }));
       if (!confirmBelowCost) {
-        const losses = biggerLosses(await readPrices(tx), setting, after.setting);
-        if (after.setting.markup.lessThan('1')) {
+        const { isEveryDefault, losses } = newLosses(await readPrices(tx), before, after);
+        if (isEveryDefault) {
           throw belowCost(
             'With a markup under 1, every default price is below cost. Confirm that, and ' +
               'any overrides that are listed',
-            losses.filter(({ isOverride }) => isOverride),
+            losses,
             true,
           );
         }
@@ -495,6 +513,16 @@ const biggerLosses = (prices: ProductPrice[], before: Setting, after: Setting) =
       isOverride: each.overrideMyr !== null,
     }));
 
+/** What a new rule would sell below cost, or further below it than now. */
+function newLosses(prices: ProductPrice[], before: PriceBook, after: PriceBook) {
+  const losses = biggerLosses(prices, before.setting, after.setting);
+  const isEveryDefault = after.setting.markup.lessThan('1');
+  return {
+    isEveryDefault,
+    losses: isEveryDefault ? losses.filter(({ isOverride }) => isOverride) : losses,
+  };
+}
+
 function refuseLosses(losses: Loss[], showCosts: boolean): void {
   if (losses.length === 0) return;
   throw belowCost('These prices are below what the eSIMs cost. Confirm them', losses, showCosts);
@@ -504,14 +532,19 @@ const belowCost = (message: string, losses: Loss[], showCosts: boolean) =>
   new ApiError(HttpStatus.CONFLICT, {
     code: 'BELOW_COST',
     message,
-    details: losses.map(({ channel, productId, productCode, price, cost }) => ({
-      channel,
-      productId,
-      productCode,
-      priceMyr: toText(price),
-      ...(showCosts && { costMyr: toText(cost) }),
-    })),
+    details: losses.map((loss) => viewOf(loss, showCosts)),
   });
+
+const viewOf = (
+  { channel, productId, productCode, price, cost }: Loss,
+  showCosts: boolean,
+): LossView => ({
+  channel,
+  productId,
+  productCode,
+  priceMyr: toText(price),
+  ...(showCosts && { costMyr: toText(cost) }),
+});
 
 const MESSAGES: Partial<Record<LimitViolation['code'], string>> = {
   PRICE_RATIO: 'The highest price of a listing would be too far above its lowest',

@@ -16,6 +16,7 @@ import { Cleanup } from '../src/outbox/cleanup.js';
 import { seed } from '../src/seed.js';
 import { startTestApp, type TestApp } from './helpers/containers.js';
 import { countQueries } from './helpers/count-queries.js';
+import { createListing, createOrder, createProduct } from './helpers/factories.js';
 import { createSession, createUser, signIn } from './helpers/staff.js';
 
 const PASSWORD = 'correct horse battery';
@@ -771,6 +772,37 @@ describe('the audit log', () => {
     expect(bad.map(({ status }) => status)).toEqual([400, 400, 400, 400]);
     const finance = await signIn(app, db, 'FINANCE');
     expect((await finance.get('/admin/audit')).status).toBe(403);
+  });
+
+  it('says what people call the thing that an entry is about', async () => {
+    const admin = await signIn(app, db);
+    const product = await createProduct(db, { raw: { productName: 'China 1GB/Day' } });
+    const listing = await createListing(db, { productIds: [product.id] });
+    const order = await createOrder(db);
+    const about = (entity: string, entityId: string) => ({ ...entry, entity, entityId, actorId: null });
+    await record([
+      about('Order', order.id),
+      about('Listing', listing.id),
+      about('ProviderProduct', product.id),
+      about('User', admin.user.id),
+      // Of another kind, gone, and no id at all.
+      about('Listing', order.id),
+      about('Order', '0199a2aa-1e2d-776c-84aa-18cae4812c25'),
+      about('ChannelConfig', 'SHOPEE'),
+    ]);
+    const { body } = await admin.get('/admin/audit');
+    const { externalOrderId } = await db.order.findUniqueOrThrow({ where: { id: order.id } });
+    const found = new Map(
+      body.items.map((each: { entity: string; entityId: string; about: string | null }) => [
+        `${each.entity} ${each.entityId}`,
+        each.about,
+      ]),
+    );
+    expect(found.get(`Order ${order.id}`)).toBe(externalOrderId);
+    expect(found.get(`Listing ${listing.id}`)).toBe(listing.title);
+    expect(found.get(`ProviderProduct ${product.id}`)).toBe('China 1GB/Day');
+    expect(found.get(`User ${admin.user.id}`)).toBe(admin.user.name);
+    expect([...found.values()].filter((name) => name === null)).toHaveLength(3);
   });
 });
 

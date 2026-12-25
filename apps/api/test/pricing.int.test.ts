@@ -297,7 +297,11 @@ describe('the pricing settings', () => {
     const good = await preview({ markup: '1.5', usdMyrRate: '4.1' });
     expect([good.status, good.body]).toEqual([
       200,
-      { changed: { WEBSITE: 570, SHOPEE: 570, LAZADA: 570 }, violations: [] },
+      {
+        changed: { WEBSITE: 570, SHOPEE: 570, LAZADA: 570 },
+        violations: [],
+        belowCost: { isEveryDefault: false, prices: [] },
+      },
     ]);
     await set({ '3GB/12d': '120.00' });
     const bad = await preview({ markup: '1.5', usdMyrRate: '3.9' });
@@ -311,6 +315,39 @@ describe('the pricing settings', () => {
       },
     ]);
     expect(await db.pricingSetting.count()).toBe(1);
+  });
+
+  it('name in the preview what saving them would ask to confirm', async () => {
+    const preview = async (body: object) =>
+      (await admin.post('/admin/settings/pricing/preview', body)).body.belowCost as {
+        isEveryDefault: boolean;
+        prices: object[];
+      };
+    // USD 18.98 costs 75.92 at 4.00, and 77.82 at 4.10.
+    await set({ '3GB/12d': '76.00' });
+    expect(await preview({ markup: '1.5', usdMyrRate: '4' })).toEqual({
+      isEveryDefault: false,
+      prices: [],
+    });
+    const { isEveryDefault, prices: losses } = await preview({ markup: '1.5', usdMyrRate: '4.1' });
+    expect([isEveryDefault, losses]).toEqual([
+      false,
+      [
+        {
+          channel: 'SHOPEE',
+          productId: prices.productId('3GB/12d'),
+          productCode: expect.any(String) as string,
+          priceMyr: '76.00',
+          costMyr: '77.82',
+        },
+      ],
+    ]);
+    await expect(setRate('4.10')).rejects.toMatchObject({ code: 'BELOW_COST', details: losses });
+    // Then every default is, and only the override is named.
+    expect(await preview({ markup: '0.99', usdMyrRate: '4.1' })).toEqual({
+      isEveryDefault: true,
+      prices: losses,
+    });
   });
 
   it('are refused if a listing would break its limit', async () => {

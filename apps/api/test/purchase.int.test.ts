@@ -1042,6 +1042,9 @@ describe('an order found after its purchase was marked as failed', () => {
   }) => {
     const { random, pick } = seeded(onTestFailed);
     const sold = await Promise.all(Array.from({ length: 30 }, () => sell()));
+    /** Goes through a fixed sequence, as chance doesn't reopen a purchase in every run. */
+    const fixed = await sell();
+    const checked = [...sold, fixed];
     const createOrder = client.createOrder.bind(client);
     /** Sends that reach the provider later, by unit. */
     const underway = new Map<string, (() => Promise<unknown>)[]>();
@@ -1062,7 +1065,10 @@ describe('an order found after its purchase was marked as failed', () => {
         sentWithoutProof.set(unitId, sent.add(order.channelOrderNo));
       }
       const lateOnes = ['late', 'late but refused', 'late but refused', 'slow', 'slow'];
-      const outcome = pick([...lateOnes, 'accept', 'lose reply', 'refuse', 'refuse', 'refuse']);
+      const outcome =
+        unitId === fixed.unitId
+          ? 'late but refused'
+          : pick([...lateOnes, 'accept', 'lose reply', 'refuse', 'refuse', 'refuse']);
       switch (outcome) {
         case 'accept':
           return createOrder(order, deadline);
@@ -1124,35 +1130,45 @@ describe('an order found after its purchase was marked as failed', () => {
           ? [String(result.reason)]
           : [],
       );
-    const step = async (left: number, actions: (unitId: string) => Promise<unknown>[]) => {
+    const step = async (
+      left: number,
+      units: Sold[],
+      actions: (unitId: string) => Promise<unknown>[],
+    ) => {
       if (left === 0) return;
       const known = await db.esimPurchase.findMany({ where: { providerOrderNo: { not: null } } });
       proven = new Map(
-        sold.map(({ unitId }) => [
+        checked.map(({ unitId }) => [
           unitId,
           known.filter((row) => row.unitId === unitId).map((row) => row.channelOrderNo),
         ]),
       );
-      const results = await Promise.allSettled(sold.flatMap(({ unitId }) => actions(unitId)));
+      const results = await Promise.allSettled(units.flatMap(({ unitId }) => actions(unitId)));
       expect(surprises(results)).toEqual([]);
       later(Math.floor(random() * 15) * MINUTE);
-      await step(left - 1, actions);
+      await step(left - 1, units, actions);
     };
-    await step(25, (unitId) => [act(unitId), act(unitId), act(unitId)]);
+    // Refused, then made by the provider all the same, and found when staff retry.
+    await step(1, [fixed], (unitId) => [submit(unitId, fixed.purchase.id)]);
+    expect((await state(fixed.purchase.id)).purchase.status).toBe('FAILED');
+    await step(1, [fixed], (unitId) => [arrive(unitId)]);
+    await step(1, [fixed], (unitId) => [purchases.retryFailed(unitId, STAFF)]);
+    expect(warn.mock.calls.filter(([text]) => /: reopened$/.test(text))).toHaveLength(1);
+    await expectReopened(fixed);
+
+    await step(25, sold, (unitId) => [act(unitId), act(unitId), act(unitId)]);
     await Promise.all(sold.map(({ unitId }) => arrive(unitId)));
     expect(surprises(await Promise.allSettled(submissions))).toEqual([]);
 
     expect(sentDespiteProof).toEqual([]);
-    // The run is worth something only if it got there.
-    expect(warn.mock.calls.filter(([text]) => /: reopened$/.test(text)).length).toBeGreaterThan(0);
     const made = await Promise.all(
       (await provider.orders()).map(async ({ channelOrderNo }) => ({
         channelOrderNo,
         unitId: await unitOf(channelOrderNo),
       })),
     );
-    const rows = await Promise.all(sold.map(({ unitId }) => attempts(unitId)));
-    sold.forEach(({ unitId }, index) => {
+    const rows = await Promise.all(checked.map(({ unitId }) => attempts(unitId)));
+    checked.forEach(({ unitId }, index) => {
       const orders = made.filter((order) => order.unitId === unitId);
       expect(orders.length).toBeLessThanOrEqual(sentWithoutProof.get(unitId)?.size ?? 0);
       // Proof on a failed attempt is only left while another one is live.

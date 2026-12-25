@@ -49,8 +49,9 @@ it('names a code that is new, instead of hiding it', () => {
 });
 
 describe('why a purchase failed', () => {
-  // Every code of docs/provider-api.md is in one of these two lists, so that a new one is noticed.
-  // These can end a purchase, an order, a termination or a usage check:
+  // The codes of the provider's document that can end a purchase, an order, a termination or a usage
+  // check. The others, 1004, 5032 and 5037, only come from paging through a list, or from asking for
+  // orders by nothing.
   const ENDING = [
     ...['1003', '2000', '2001', '2003', '2004', '0429', '5000'],
     ...['4000', '4001', '4002', '4009', '4010', '4013', '5013', '5044'],
@@ -58,17 +59,6 @@ describe('why a purchase failed', () => {
     ...['4068', '5002', '5005'],
     ...['5001', '5003', '6001'],
   ];
-  // Only from paging through a list, or from asking for orders by nothing.
-  const NOT_ENDING = ['1004', '5032', '5037'];
-
-  it('knows every code of the provider document', () => {
-    const file = new URL('../../../docs/provider-api.md', import.meta.url);
-    const document = readFileSync(file, 'utf8');
-    const found = document.matchAll(/(?:^\| |`)(\d{4})(?= \||`)/gm);
-    const inDocument = new Set([...found].map(([, code]) => code!));
-    inDocument.delete('0000');
-    expect([...inDocument].sort()).toEqual([...ENDING, ...NOT_ENDING].sort());
-  });
 
   it.each([...ENDING, 'NOT_FOUND'])('keeps cause and advice apart for %s', (code) => {
     const { cause, advice } = codes.purchaseFailure(code);

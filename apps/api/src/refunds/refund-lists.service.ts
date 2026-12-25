@@ -75,6 +75,11 @@ function needs(role: Role): Prisma.Sql {
   return parts.length === 0 ? Prisma.sql`false` : Prisma.sql`(${Prisma.join(parts, ' OR ')})`;
 }
 
+/** The refunds `r` that need someone with this role. */
+export const refundsThatNeed = (role: Role): Prisma.Sql =>
+  // As in the partial index: nothing is left to do about the others.
+  Prisma.sql`r.status IN ('REQUESTED', 'APPROVED', 'BUYER_REFUNDED') AND ${needs(role)}`;
+
 /** What staff see of refunds. */
 @Injectable()
 export class RefundLists {
@@ -98,10 +103,7 @@ export class RefundLists {
                 AND channel = ANY(enum_range(NULL::"Channel"))))`,
           ]
         : []),
-      // As in the partial index: nothing is left to do about the others.
-      ...(needsMe
-        ? [Prisma.sql`r.status IN ('REQUESTED', 'APPROVED', 'BUYER_REFUNDED') AND ${needs(role)}`]
-        : []),
+      ...(needsMe ? [refundsThatNeed(role)] : []),
       ...(cursor
         ? [Prisma.sql`(r."requestedAt", r.id) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)`]
         : []),

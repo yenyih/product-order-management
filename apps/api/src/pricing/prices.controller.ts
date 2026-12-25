@@ -89,5 +89,6 @@ export class PricesController {
   imports: [PricingModule],
   controllers: [PricesController, SettingsController],
   providers: [PriceLists],
+  exports: [PriceLists],
 })
 export class AdminPricesModule {}

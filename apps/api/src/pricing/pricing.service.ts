@@ -478,7 +478,7 @@ const textsOf = ({ markup, usdMyrRate }: { markup: Decimal; usdMyrRate: Decimal 
 const isLoss = ({ price, cost }: Loss) => price.lessThan(cost);
 
 /** Every product on every channel. */
-async function readPrices(tx: Tx): Promise<ProductPrice[]> {
+export async function readPrices(tx: Tx): Promise<ProductPrice[]> {
   const rows = await tx.$queryRaw<
     {
       channel: Channel;

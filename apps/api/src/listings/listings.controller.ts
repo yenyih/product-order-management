@@ -2,7 +2,7 @@ import { Body, Controller, Get, HttpCode, HttpStatus, Module, Param, Post, Put, 
 import { z } from 'zod';
 import { CurrentUser, RequirePermission } from '../auth/session.guard.js';
 import type { CurrentStaff } from '../auth/session.service.js';
-import { Channel, ListingStatus, ProductType } from '../generated/prisma/client.js';
+import { Channel, ListingStatus, ProductType, PushStatus } from '../generated/prisma/client.js';
 import { parseInput } from '../http/api-error.js';
 import { flag, id, text } from '../http/input.js';
 import { limit } from '../http/paging.js';
@@ -94,6 +94,7 @@ const listQuery = z.strictObject({
   status: z.enum(ListingStatus).optional(),
   search,
   breach: flag.optional(),
+  marketplace: z.enum(PushStatus).optional(),
   cursor: id.optional(),
   limit,
 });

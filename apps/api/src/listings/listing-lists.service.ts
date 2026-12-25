@@ -24,6 +24,8 @@ export interface ListingFilters {
   /** A part of the title. */
   search?: string;
   breach?: boolean;
+  /** How it stands at its marketplace. */
+  marketplace?: PushStatus;
   /** The last id of the page before. */
   cursor?: string;
   limit: number;
@@ -109,7 +111,8 @@ export class ListingLists {
 
   /** The newest first. `role` decides which actions are named. */
   async list(filters: ListingFilters, role: Role) {
-    const { channel, destination, productType, status, search, breach, cursor, limit } = filters;
+    const { channel, destination, productType, status, search, breach, marketplace } = filters;
+    const { cursor, limit } = filters;
     const rows = await this.rows(
       [
         ...(channel ? [Prisma.sql`l.channel = ${channel}::"Channel"`] : []),
@@ -118,6 +121,9 @@ export class ListingLists {
         ...(status ? [Prisma.sql`l.status = ${status}::"ListingStatus"`] : []),
         ...(search ? [Prisma.sql`l.title ILIKE ${containing(search)}`] : []),
         ...(breach === undefined ? [] : [Prisma.sql`l."limitBreach" = ${breach}::boolean`]),
+        ...(marketplace
+          ? [Prisma.sql`l."marketplaceStatus" = ${marketplace}::"PushStatus"`]
+          : []),
         ...(cursor ? [Prisma.sql`l.id < ${cursor}::uuid`] : []),
       ],
       limit + 1,

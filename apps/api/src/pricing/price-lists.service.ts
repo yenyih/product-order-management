@@ -10,6 +10,7 @@ import {
   type Role,
 } from '../generated/prisma/client.js';
 import { containing, pageOf } from '../http/paging.js';
+import { readPrices } from './pricing.service.js';
 import { costMyr, LISTED, lossOf, priceOf, readSetting, type Setting } from './price-book.js';
 
 export interface PriceFilters {
@@ -152,6 +153,25 @@ export class PriceLists {
       }),
       nextCursor: page.nextCursor,
     };
+  }
+
+  /** How many prices `belowCost` finds, on each channel. */
+  async countBelowCost(): Promise<Record<Channel, number>> {
+    const setting = await readSetting(this.db);
+    const losses = (await readPrices(this.db)).filter((each) => !lossOf(setting, each).isZero());
+    const count = (channel: Channel) => losses.filter((each) => each.channel === channel).length;
+    return { WEBSITE: count('WEBSITE'), SHOPEE: count('SHOPEE'), LAZADA: count('LAZADA') };
+  }
+
+  /** How many prices the marketplaces did not take, as `pushStatus` finds them. */
+  async countNotTaken(): Promise<{ SHOPEE: number; LAZADA: number }> {
+    const rows = await this.db.$queryRaw<{ channel: Channel; count: number }[]>`
+      SELECT v.channel::text AS channel, count(*)::int AS count
+      FROM "ListingVariation" v JOIN "Listing" l ON l.id = v."listingId"
+      WHERE v.active AND v."pushStatus" = 'FAILED' AND ${IS_PUSHED}
+      GROUP BY v.channel`;
+    const count = (channel: Channel) => rows.find((row) => row.channel === channel)?.count ?? 0;
+    return { SHOPEE: count('SHOPEE'), LAZADA: count('LAZADA') };
   }
 
   /** Compared here and not in SQL, so that prices are worked out in one place only. */

@@ -137,7 +137,11 @@ export function PriceList() {
       <LookAgain isWaiting={page.data?.items.some(isMoving) ?? false} />
       {canEdit && (
         <>
-          <UnsavedChanges has={ALL_CHANNELS.some((each) => prices.isPending(allEdits[each]))} />
+          <UnsavedChanges
+            has={ALL_CHANNELS.some((each) => prices.isPending(allEdits[each]))}
+            // The edits are kept above the page, the filters and the channel.
+            staysWithQuery
+          />
           <SaveBar
             // Its errors are about one channel.
             key={channel}

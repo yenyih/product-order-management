@@ -402,6 +402,59 @@ test('leaving with unsaved changes asks first', async ({ page }) => {
   await expect(page).toHaveURL(/\/orders$/);
 });
 
+/** The builder, by way of the choice before it. */
+async function startNewListing(page: Page) {
+  await page.goto('/listings/new');
+  await page.getByLabel('Channel').selectOption('LAZADA');
+  await page.getByLabel('Destination').selectOption({ label: 'Thailand' });
+  await page.getByLabel('Type').selectOption('DAILY_PACK');
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await page.getByLabel('Title', { exact: true }).fill('Not saved');
+}
+
+test('leaving a new listing for the choice of another kind asks first', async ({ page }) => {
+  await logIn(page, 'operations');
+  await startNewListing(page);
+  await page.getByRole('link', { name: 'Choose another kind' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Leave without saving?' });
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('button', { name: 'Stay' }).click();
+  await expect(page).toHaveURL(/channel=LAZADA/);
+  await expect(page.getByLabel('Title', { exact: true })).toHaveValue('Not saved');
+});
+
+test('“back” from a new listing to the choice before it asks first', async ({ page }) => {
+  await logIn(page, 'operations');
+  await startNewListing(page);
+  // It has the same path.
+  await page.goBack();
+  const dialog = page.getByRole('dialog', { name: 'Leave without saving?' });
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('button', { name: 'Stay' }).click();
+  await expect(page).toHaveURL(/channel=LAZADA/);
+  await expect(page.getByLabel('Title', { exact: true })).toHaveValue('Not saved');
+  await page.goBack();
+  await dialog.getByRole('button', { name: 'Leave' }).click();
+  await expect(page.getByRole('button', { name: 'Continue' })).toBeVisible();
+  await expect(page).toHaveURL(/\/listings\/new$/);
+});
+
+test('a draft made from another listing isn’t left without asking either', async ({ page }) => {
+  await logIn(page, 'operations');
+  const { id } = await find(page, 'LAZADA', 'China Data Plan 1–50GB, 3–30 Days');
+  await page.goto(`/listings/new?from=${id}`);
+  const title = page.getByLabel('Title', { exact: true });
+  await title.fill('Not saved');
+  const dialog = page.getByRole('dialog', { name: 'Leave without saving?' });
+  await page.getByRole('link', { name: 'Choose another kind' }).click();
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('button', { name: 'Stay' }).click();
+  await expect(title).toHaveValue('Not saved');
+  await page.getByRole('link', { name: 'Choose another kind' }).click();
+  await dialog.getByRole('button', { name: 'Leave' }).click();
+  await expect(page.getByRole('button', { name: 'Continue' })).toBeVisible();
+});
+
 test('the largest listing is used with the keyboard, on a phone-sized screen too', async ({
   page,
 }) => {

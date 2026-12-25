@@ -21,11 +21,17 @@ export function askBeforeLeaving(leave: () => Promise<boolean>): void {
 
 /**
  * Asks before the page is left while `has` says that something on it isn't saved: by a link, by
- * "back", or by closing or reloading the tab, where the browser asks in its own words. Another
- * address of the same page, such as the next page of its list, doesn't leave it. Belongs inside an
- * `ActionArea`.
+ * "back", or by closing or reloading the tab, where the browser asks in its own words. Another query
+ * of the same path leaves it too, as a screen may start anew with it. Only one that keeps what was
+ * entered, whatever its query, says so with `staysWithQuery`. Belongs inside an `ActionArea`.
  */
-export function UnsavedChanges({ has }: { has: boolean }) {
+export function UnsavedChanges({
+  has,
+  staysWithQuery = false,
+}: {
+  has: boolean;
+  staysWithQuery?: boolean;
+}) {
   const { open, close } = useActions();
   const router = useRouter();
   const pathname = usePathname();
@@ -72,13 +78,17 @@ export function UnsavedChanges({ has }: { has: boolean }) {
         </Dialog>,
       );
     };
-    const isLeft = (path: string) => hasNow.current && !isLeaving.current && path !== pathname;
+    const isLeft = (to: { pathname: string; search: string }) => {
+      if (!hasNow.current || isLeaving.current || !here.current) return false;
+      const from = new URL(here.current.href);
+      return to.pathname !== from.pathname || (!staysWithQuery && to.search !== from.search);
+    };
     const onClick = (event: MouseEvent) => {
       if (event.button !== 0) return;
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       const link = event.target instanceof Element ? event.target.closest('a') : null;
       const href = link?.getAttribute('href');
-      if (!href || (link!.target && link!.target !== '_self') || !isLeft(link!.pathname)) return;
+      if (!href || (link!.target && link!.target !== '_self') || !isLeft(link!)) return;
       // Before the link itself hears of it.
       event.preventDefault();
       event.stopPropagation();
@@ -86,7 +96,7 @@ export function UnsavedChanges({ has }: { has: boolean }) {
     };
     /** "Back" has changed the address already, but not the page: Next.js must not hear of it. */
     const onBack = (event: PopStateEvent) => {
-      if (!isLeft(window.location.pathname) || !here.current) return;
+      if (!isLeft(window.location) || !here.current) return;
       event.stopImmediatePropagation();
       window.history.pushState(here.current.state, '', here.current.href);
       // From the entry that was just added to where "back" led.
@@ -110,6 +120,6 @@ export function UnsavedChanges({ has }: { has: boolean }) {
       if (guard === mine) guard = null;
       window.removeEventListener('click', onClick, true);
     };
-  }, [open, close, router, pathname]);
+  }, [open, close, router, staysWithQuery]);
   return null;
 }

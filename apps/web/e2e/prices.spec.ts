@@ -232,6 +232,13 @@ test('leaving with unsaved prices asks first, but not for another page of the li
   await expect(dialog).toHaveCount(0);
   await page.goBack();
   await expect(field).toHaveValue('321');
+  // Nor for a filter, and back from it.
+  await page.getByLabel('Has an override').selectOption({ label: 'Yes' });
+  await expect(page).toHaveURL(/overridden=true/);
+  await expect(bar(page)).toContainText('1 price changed on Lazada');
+  await expect(dialog).toHaveCount(0);
+  await page.goBack();
+  await expect(field).toHaveValue('321');
   await page.goBack();
   await expect(bar(page)).toContainText('Not saved yet on Lazada: 1 price');
   await expect(dialog).toHaveCount(0);

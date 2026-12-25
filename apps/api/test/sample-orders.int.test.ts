@@ -3,10 +3,10 @@ import { money, toText } from '@esim/domain';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import type { PrismaService } from '../src/db/prisma.service.js';
 import { type SampleOrder, seedSampleOrders } from '../src/sample-orders.js';
-import { seed } from '../src/seed.js';
 import { startTestApp, type TestApp } from './helpers/containers.js';
 import { countQueries } from './helpers/count-queries.js';
 import { startTestProvider, type TestProviderMock } from './helpers/mocks.js';
+import { seedDatabase } from './helpers/seed.js';
 import { startTestWorker, type TestWorker } from './helpers/worker.js';
 
 const json = (name: string): unknown =>
@@ -22,7 +22,7 @@ beforeAll(async () => {
   mocks = await startTestProvider({ sampleOrders: samples });
   testApp = await startTestApp();
   db = testApp.db;
-  await seed(db, json('provider-products'));
+  await seedDatabase(json('provider-products'));
   worker = await startTestWorker();
 });
 

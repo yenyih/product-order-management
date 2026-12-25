@@ -1,6 +1,6 @@
 import type { PrismaService } from '../../src/db/prisma.service.js';
 import type { Channel, ProductType } from '../../src/generated/prisma/client.js';
-import { seed } from '../../src/seed.js';
+import { seedDatabase } from './seed.js';
 import { catalogueJson } from './prices.js';
 import type { Staff } from './staff.js';
 
@@ -18,7 +18,7 @@ export interface DraftBody {
 
 /** The seeded catalogue and settings, without any listings. */
 export async function seedCatalogue(db: PrismaService) {
-  await seed(db, catalogueJson);
+  await seedDatabase(catalogueJson);
   const products = await db.providerProduct.findMany({ include: { destination: true } });
   const setting = await db.pricingSetting.findFirstOrThrow();
   const labelOf = (dataGb: number | null) => (dataGb === null ? 'Unlimited' : `${dataGb}GB`);

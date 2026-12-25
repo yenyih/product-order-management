@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import type { PrismaService } from '../../src/db/prisma.service.js';
 import type { Channel } from '../../src/generated/prisma/client.js';
-import { seed } from '../../src/seed.js';
+import { seedDatabase } from './seed.js';
 import { createUser, type Staff } from './staff.js';
 
 export const catalogueJson = JSON.parse(
@@ -13,7 +13,7 @@ export const CHINA = 'China Daily 1GB/2GB/3GB, 4–12 Days';
 
 /** The seeded listings, for tests about prices. */
 export async function seedPrices(db: PrismaService) {
-  await seed(db, catalogueJson);
+  await seedDatabase(catalogueJson);
   await createUser(db);
   const listing = await db.listing.findFirstOrThrow({ where: { channel: 'SHOPEE', title: CHINA } });
   const variations = await db.listingVariation.findMany({

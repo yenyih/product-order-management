@@ -16,9 +16,9 @@ import { MarketplaceTokens } from '../src/channels/marketplace-tokens.js';
 import { ShopeeAdapter } from '../src/channels/shopee.adapter.js';
 import { Clock } from '../src/clock.js';
 import type { PrismaService } from '../src/db/prisma.service.js';
-import { seed } from '../src/seed.js';
 import { startTestApp, type TestApp } from './helpers/containers.js';
 import { type MarketplaceName, startTestProvider, type TestProviderMock } from './helpers/mocks.js';
+import { seedDatabase } from './helpers/seed.js';
 
 const PRODUCT_CODE = 'A-0047-ES-AU-MQ-T-K7-3D/60D-5GB';
 const catalogue: unknown = JSON.parse(
@@ -65,7 +65,7 @@ beforeAll(async () => {
   process.env.MARKETPLACE_TIMEOUT_MS = '250';
   testApp = await startTestApp();
   db = testApp.db;
-  await seed(db, catalogue);
+  await seedDatabase(catalogue);
   mocks = await startTestProvider();
 });
 

@@ -20,12 +20,12 @@ import { type NormalisedOrder, OrderIntakeService } from '../src/orders/order-in
 import { Sweeper } from '../src/outbox/sweeper.js';
 import { ProviderClient } from '../src/provider/provider.client.js';
 import { RefundService } from '../src/refunds/refund.service.js';
-import { seed } from '../src/seed.js';
 import { startTestApp, type TestApp } from './helpers/containers.js';
 import { countQueries } from './helpers/count-queries.js';
 import { freeHostPort } from './helpers/host-port.js';
 import { startTestProvider, type TestProviderMock } from './helpers/mocks.js';
 import { signIn, type Staff } from './helpers/staff.js';
+import { seedDatabase } from './helpers/seed.js';
 import { startTestWorker, type TestWorker } from './helpers/worker.js';
 
 /** USD 2.88, and MYR 17.28 for the buyer. */
@@ -71,7 +71,7 @@ beforeAll(async () => {
   await testApp.app.listen(port, '127.0.0.1');
   expect((testApp.app.getHttpServer().address() as AddressInfo).port).toBe(port);
   db = testApp.db;
-  await seed(db, catalogue);
+  await seedDatabase(catalogue);
   admin = await signIn(testApp.app, db, 'ADMIN');
   operations = await signIn(testApp.app, db, 'OPERATIONS');
   finance = await signIn(testApp.app, db, 'FINANCE');

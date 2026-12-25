@@ -15,10 +15,10 @@ import { OrderIntakeService } from '../src/orders/order-intake.service.js';
 import { RetryLater } from '../src/outbox/handlers.js';
 import { Sweeper } from '../src/outbox/sweeper.js';
 import { RefundService } from '../src/refunds/refund.service.js';
-import { seed } from '../src/seed.js';
 import { startTestApp, type TestApp } from './helpers/containers.js';
 import { startTestProvider, type TestProviderMock } from './helpers/mocks.js';
 import { createUser } from './helpers/staff.js';
+import { seedDatabase } from './helpers/seed.js';
 import { startTestWorker, type TestWorker } from './helpers/worker.js';
 
 /** USD 2.88, and MYR 17.28 for the buyer. */
@@ -42,7 +42,7 @@ beforeAll(async () => {
   mocks = await startTestProvider();
   testApp = await startTestApp();
   db = testApp.db;
-  await seed(db, catalogue);
+  await seedDatabase(catalogue);
   staffId = (await createUser(db)).id;
   worker = await startTestWorker();
 });

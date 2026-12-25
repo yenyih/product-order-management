@@ -19,11 +19,11 @@ import { OrderIntakeService } from '../src/orders/order-intake.service.js';
 import { RetryLater } from '../src/outbox/handlers.js';
 import { OutboxService } from '../src/outbox/outbox.service.js';
 import { Sweeper } from '../src/outbox/sweeper.js';
-import { seed } from '../src/seed.js';
 import { startTestApp, type TestApp } from './helpers/containers.js';
 import { countQueries } from './helpers/count-queries.js';
 import { freeHostPort } from './helpers/host-port.js';
 import { type MarketplaceName, startTestProvider, type TestProviderMock } from './helpers/mocks.js';
+import { seedDatabase } from './helpers/seed.js';
 import { startTestWorker, type TestWorker } from './helpers/worker.js';
 
 const PRODUCT_CODE = 'A-0047-ES-AU-MQ-T-K7-3D/60D-5GB';
@@ -108,7 +108,7 @@ beforeAll(async () => {
   expect((testApp.app.getHttpServer().address() as AddressInfo).port).toBe(port);
   process.env.VALKEY_URL = testApp.valkeyUrl;
   db = testApp.db;
-  await seed(db, catalogue);
+  await seedDatabase(catalogue);
   valkey = new Redis(testApp.valkeyUrl);
   mocks = await startTestProvider({
     webhookUrl: `${baseUrl}/webhooks/provider`,

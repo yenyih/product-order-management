@@ -65,6 +65,7 @@ test('the menu shows who is logged in', async ({ page }) => {
   await logIn(page, 'admin');
   await expect(page.getByRole('navigation', { name: 'Main' }).getByRole('link')).toHaveText([
     'Orders',
+    'Listings',
     'Refunds',
     'Failed imports',
   ]);

@@ -60,6 +60,9 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
 export const apiPost = <T = void>(path: string, body: object = {}): Promise<T> =>
   apiFetch<T>(path, { method: 'POST', body: JSON.stringify(body) });
 
+export const apiPut = <T = void>(path: string, body: object): Promise<T> =>
+  apiFetch<T>(path, { method: 'PUT', body: JSON.stringify(body) });
+
 /** `path` with those of `query` that have a value. */
 export function withQuery(path: string, query: Record<string, string | undefined>): string {
   const given = Object.entries(query).filter((entry): entry is [string, string] => !!entry[1]);

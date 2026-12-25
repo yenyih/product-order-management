@@ -32,6 +32,10 @@ export type LimitViolation = {
   productCodes: string[];
 };
 
+/** Multiplied, not divided: exact at the boundary, and safe when the lowest price is zero. */
+export const exceedsRatio = (lowest: Decimal, highest: Decimal, maxPriceRatio: Decimal): boolean =>
+  highest.greaterThan(lowest.times(maxPriceRatio));
+
 /** Every way `listing` breaks `limits` or disagrees with its products. Empty means valid. */
 export function validateListing(
   limits: ChannelLimits,
@@ -60,8 +64,7 @@ export function validateListing(
   const lowest = byPrice[0];
   const highest = byPrice.at(-1);
   if (limits.maxPriceRatio && lowest && highest) {
-    // Multiplied, not divided: exact at the boundary, and safe when the lowest price is zero.
-    if (highest.priceMyr.greaterThan(lowest.priceMyr.times(limits.maxPriceRatio))) {
+    if (exceedsRatio(lowest.priceMyr, highest.priceMyr, limits.maxPriceRatio)) {
       add(
         'PRICE_RATIO',
         `Highest price ${toText(highest.priceMyr)} is more than ${limits.maxPriceRatio}× ` +

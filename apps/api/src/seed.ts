@@ -1,5 +1,5 @@
 // What an empty database starts with. Each step only adds what is missing, so running the seed
-// again keeps every later change. Add sample orders as a further step.
+// again keeps every later change. Orders to try things out with are in sample-orders.ts.
 import {
   type CatalogueProduct,
   type Channel,

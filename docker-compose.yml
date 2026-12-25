@@ -90,6 +90,7 @@ services:
       SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-local-only-admin}
       SEED_OPERATIONS_PASSWORD: ${SEED_OPERATIONS_PASSWORD:-local-only-operations}
       SEED_FINANCE_PASSWORD: ${SEED_FINANCE_PASSWORD:-local-only-finance}
+      SEED_SAMPLE_ORDERS: ${SEED_SAMPLE_ORDERS:-true}
     depends_on:
       postgres:
         condition: service_healthy
@@ -173,6 +174,23 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  # Not started by `up`: `docker compose run --rm demo`, for a machine without Node.
+  demo:
+    image: node:24.22.3-alpine
+    profiles: [demo]
+    user: node
+    command: node /demo.ts
+    environment:
+      DEMO_API_URL: http://api:3000
+      DEMO_MOCKS_URL: http://mocks:4000
+      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:${WEB_HOST_PORT:-3001}}
+      WEBSITE_API_KEY: ${WEBSITE_API_KEY:-local-only-website-key}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-local-only-admin}
+      SEED_OPERATIONS_PASSWORD: ${SEED_OPERATIONS_PASSWORD:-local-only-operations}
+      SEED_FINANCE_PASSWORD: ${SEED_FINANCE_PASSWORD:-local-only-finance}
+    volumes:
+      - ./scripts/demo.ts:/demo.ts:ro
 
 volumes:
   postgres-data:

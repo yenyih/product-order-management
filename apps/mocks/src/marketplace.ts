@@ -1,5 +1,12 @@
 import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
-import { itemsOf, type Marketplace, type MockItem, type MockSku, seededSkus } from './listings.js';
+import {
+  itemsOf,
+  type Marketplace,
+  type MockItem,
+  type MockSku,
+  PREFIX,
+  seededSkus,
+} from './listings.js';
 import type { Scenarios } from './scenarios.js';
 
 export interface MarketplaceOptions {
@@ -10,6 +17,18 @@ export interface MarketplaceOptions {
   accessTokenTtlSeconds: number;
   /** The refresh token of the seller's first authorisation. */
   refreshToken: string;
+  /** Finished orders of the past, which the API's seed adds to its database too. */
+  sampleOrders?: SampleOrder[];
+}
+
+/** As in data/sample-orders.json. The API's seed reads more of it (apps/api/src/sample-orders.ts). */
+export interface SampleOrder {
+  channel: string;
+  id: string;
+  daysAgo: number;
+  productCode: string;
+  quantity: number;
+  refund?: { id: string; daysAgo: number; units: number; buyerMyr?: string };
 }
 
 export interface Line {
@@ -137,7 +156,9 @@ export abstract class MarketplaceMock {
     private readonly products: unknown[],
     protected readonly options: MarketplaceOptions,
     protected readonly scenarios: Scenarios,
-  ) {}
+  ) {
+    this.addSamples();
+  }
 
   protected abstract newOrderId(): string;
   /** For `large_ids`. */
@@ -223,6 +244,45 @@ export abstract class MarketplaceMock {
     this.pushes = [];
     this.usedRefreshTokens.clear();
     this.refusedAccessTokens.clear();
+    this.addSamples();
+  }
+
+  /** Without pushes, as they were seen long ago. */
+  private addSamples(): void {
+    const ago = (days: number) => now() - days * 24 * 3600;
+    const own = (this.options.sampleOrders ?? []).filter((each) => each.channel === this.marketplace);
+    for (const { id, daysAgo, productCode, quantity, refund } of own) {
+      const sku = this.listed().get(`${PREFIX[this.marketplace]}-${productCode}`)!;
+      const at = ago(daysAgo);
+      const lines = Array.from({ length: quantity }, (_, index) => ({
+        id: `${id}${index + 1}`,
+        state: 'completed',
+      }));
+      this.orders.set(id, {
+        id,
+        state: 'completed',
+        currency: 'MYR',
+        buyerId: '',
+        buyerName: 'Sample Buyer',
+        buyerEmail: '',
+        createdAt: at,
+        updatedAt: at,
+        paidAt: at,
+        items: [{ ...sku, quantity, lines, isDigital: true, extra: {} }],
+        postsRefunds: true,
+        extra: {},
+      });
+      if (!refund) continue;
+      this.refunds.set(refund.id, {
+        id: refund.id,
+        orderId: id,
+        state: 'refunded',
+        sku: sku.sku,
+        quantity: refund.units,
+        amount: refund.buyerMyr ?? (Number(sku.price) * refund.units).toFixed(2),
+        updatedAt: ago(refund.daysAgo),
+      });
+    }
   }
 
   protected listed(): Map<string, MockSku> {

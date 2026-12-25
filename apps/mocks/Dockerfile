@@ -12,12 +12,14 @@ COPY packages/domain packages/domain
 RUN pnpm build && pnpm --filter @esim/mocks deploy --prod /out
 
 FROM node:24.22.3-alpine
-ENV NODE_ENV=production MOCK_CATALOGUE_FILE=/app/data/provider-products.json
+ENV NODE_ENV=production \
+  MOCK_CATALOGUE_FILE=/app/data/provider-products.json \
+  MOCK_SAMPLE_ORDERS_FILE=/app/data/sample-orders.json
 WORKDIR /app
 COPY --from=build /out/package.json ./
 COPY --from=build /out/node_modules ./node_modules
 COPY --from=build /out/dist ./dist
-COPY data/provider-products.json ./data/
+COPY data ./data
 USER node
 EXPOSE 4000
 CMD ["node", "dist/main.js"]

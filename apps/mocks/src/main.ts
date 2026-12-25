@@ -3,7 +3,12 @@ import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { LazadaMock, type LazadaOptions } from './lazada.js';
-import { type MarketplaceMock, type MarketplaceOptions, parseObject } from './marketplace.js';
+import {
+  type MarketplaceMock,
+  type MarketplaceOptions,
+  parseObject,
+  type SampleOrder,
+} from './marketplace.js';
 import { type CatalogueRow, ProviderMock, type ProviderOptions } from './provider.js';
 import { type Scenario, Scenarios } from './scenarios.js';
 import { ShopeeMock, type ShopeeOptions } from './shopee.js';
@@ -16,6 +21,8 @@ export interface MockOptions extends ProviderOptions {
   host: string;
   shopee: Partial<ShopeeOptions>;
   lazada: Partial<LazadaOptions>;
+  /** Of both marketplaces. Those of the website are left out. */
+  sampleOrders: SampleOrder[];
 }
 
 export interface Mocks {
@@ -25,6 +32,7 @@ export interface Mocks {
 }
 
 const CATALOGUE = new URL('../../../data/provider-products.json', import.meta.url);
+const SAMPLE_ORDERS = new URL('../../../data/sample-orders.json', import.meta.url);
 
 async function catalogueRows(file: string | URL): Promise<CatalogueRow[]> {
   const json = JSON.parse(await readFile(file, 'utf8')) as { data: { list: CatalogueRow[] } };
@@ -75,6 +83,7 @@ export async function startMocks(
     pushRetryDelaysMs: [300_000, 1_800_000, 10_800_000],
     accessTokenTtlSeconds: 4 * 3600,
     refreshToken: 'mock-refresh-token',
+    sampleOrders: options.sampleOrders,
   };
   const marketplaces: Record<string, MarketplaceMock> = {
     shopee: new ShopeeMock(
@@ -207,6 +216,9 @@ if (import.meta.main) {
     // Not PORT: under `pnpm dev` the root .env sets that for the API.
     port: Number(process.env.MOCKS_PORT ?? '4000'),
     host: '0.0.0.0',
+    sampleOrders: JSON.parse(
+      await readFile(process.env.MOCK_SAMPLE_ORDERS_FILE || SAMPLE_ORDERS, 'utf8'),
+    ) as SampleOrder[],
     ...(process.env.MOCK_CATALOGUE_FILE && {
       products: await catalogueRows(process.env.MOCK_CATALOGUE_FILE),
     }),

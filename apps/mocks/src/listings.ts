@@ -51,7 +51,7 @@ export function itemsOf(skus: MockSku[]): Map<string, MockItem> {
 
 /** As in the API's seed (apps/api/src/seed.ts), whose ids these must match. A test compares them. */
 const PRICING = { markup: money('1.5'), usdMyrRate: money('4.00') };
-const PREFIX = { SHOPEE: 'SHP', LAZADA: 'LZD' };
+export const PREFIX = { SHOPEE: 'SHP', LAZADA: 'LZD' };
 
 /** The listings that the API's seed says are live on `marketplace`, by SKU. */
 export function seededSkus(marketplace: Marketplace, products: unknown[]): Map<string, MockSku> {

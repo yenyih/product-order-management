@@ -150,7 +150,8 @@ let priced: { productId: string; near: string[] }[];
 const PRICE = '40.00';
 
 async function unitsOf(orderId: string): Promise<Unit[]> {
-  const { body } = await website('GET', `orders/${orderId}`);
+  const { status, body } = await website('GET', `orders/${orderId}`);
+  if (status !== 200) throw new Error(`Reading order ${orderId}: ${status} ${JSON.stringify(body)}`);
   return (body.items as { units: Unit[] }[]).flatMap(({ units }) => units);
 }
 

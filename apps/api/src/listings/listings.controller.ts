@@ -3,7 +3,6 @@ import { z } from 'zod';
 import { CurrentUser, RequirePermission } from '../auth/session.guard.js';
 import type { CurrentStaff } from '../auth/session.service.js';
 import { Channel, ListingStatus, ProductType, PushStatus } from '../generated/prisma/client.js';
-import { parseInput } from '../http/api-error.js';
 import { flag, id, text } from '../http/input.js';
 import { limit } from '../http/paging.js';
 import { ListingLists } from './listing-lists.service.js';
@@ -123,23 +122,27 @@ export class ListingsController {
 
   @Get()
   @RequirePermission('listings.view')
-  list(@CurrentUser() staff: CurrentStaff, @Query() query: unknown) {
-    return this.lists.list(parseInput(listQuery, query), staff.role);
+  list(
+    @CurrentUser() staff: CurrentStaff,
+    @Query({ schema: listQuery }) query: z.output<typeof listQuery>,
+  ) {
+    return this.lists.list(query, staff.role);
   }
 
   @Post()
   @RequirePermission('listings.edit')
-  create(@CurrentUser() staff: CurrentStaff, @Body() body: unknown) {
-    const input = parseInput(createInput, body);
-    return this.listings.create(input.channel, contentsOf(input), staff.id);
+  create(
+    @CurrentUser() staff: CurrentStaff,
+    @Body({ schema: createInput }) body: z.output<typeof createInput>,
+  ) {
+    return this.listings.create(body.channel, contentsOf(body), staff.id);
   }
 
   @Post('validate')
   @HttpCode(HttpStatus.OK)
   @RequirePermission('listings.edit')
-  validate(@Body() body: unknown) {
-    const input = parseInput(validateInput, body);
-    return this.listings.validate(input.channel, contentsOf(input), input.listingId);
+  validate(@Body({ schema: validateInput }) body: z.output<typeof validateInput>) {
+    return this.listings.validate(body.channel, contentsOf(body), body.listingId);
   }
 
   @Get('choices')
@@ -150,8 +153,8 @@ export class ListingsController {
 
   @Get(':id')
   @RequirePermission('listings.view')
-  detail(@CurrentUser() staff: CurrentStaff, @Param('id') listingId: string) {
-    return this.lists.detail(parseInput(id, listingId), staff.role);
+  detail(@CurrentUser() staff: CurrentStaff, @Param('id', { schema: id }) listingId: string) {
+    return this.lists.detail(listingId, staff.role);
   }
 
   @Post(':id/publish')
@@ -159,11 +162,10 @@ export class ListingsController {
   @RequirePermission('listings.edit')
   publish(
     @CurrentUser() staff: CurrentStaff,
-    @Param('id') listingId: string,
-    @Body() body: unknown,
+    @Param('id', { schema: id }) listingId: string,
+    @Body({ schema: versionInput }) body: z.output<typeof versionInput>,
   ) {
-    const input = parseInput(versionInput, body);
-    return this.listings.publish(parseInput(id, listingId), input.version, staff.id);
+    return this.listings.publish(listingId, body.version, staff.id);
   }
 
   @Post(':id/archive')
@@ -171,25 +173,27 @@ export class ListingsController {
   @RequirePermission('listings.edit')
   archive(
     @CurrentUser() staff: CurrentStaff,
-    @Param('id') listingId: string,
-    @Body() body: unknown,
+    @Param('id', { schema: id }) listingId: string,
+    @Body({ schema: versionInput }) body: z.output<typeof versionInput>,
   ) {
-    const input = parseInput(versionInput, body);
-    return this.listings.archive(parseInput(id, listingId), input.version, staff.id);
+    return this.listings.archive(listingId, body.version, staff.id);
   }
 
   @Post(':id/sync')
   @HttpCode(HttpStatus.OK)
   @RequirePermission('listings.edit')
-  sync(@CurrentUser() staff: CurrentStaff, @Param('id') listingId: string) {
-    return this.listings.sync(parseInput(id, listingId), staff.id);
+  sync(@CurrentUser() staff: CurrentStaff, @Param('id', { schema: id }) listingId: string) {
+    return this.listings.sync(listingId, staff.id);
   }
 
   @Put(':id')
   @RequirePermission('listings.edit')
-  save(@CurrentUser() staff: CurrentStaff, @Param('id') listingId: string, @Body() body: unknown) {
-    const input = parseInput(saveInput, body);
-    return this.listings.save(parseInput(id, listingId), input.version, contentsOf(input), staff.id);
+  save(
+    @CurrentUser() staff: CurrentStaff,
+    @Param('id', { schema: id }) listingId: string,
+    @Body({ schema: saveInput }) body: z.output<typeof saveInput>,
+  ) {
+    return this.listings.save(listingId, body.version, contentsOf(body), staff.id);
   }
 }
 
@@ -199,8 +203,11 @@ export class ProductsController {
 
   @Get()
   @RequirePermission('listings.view')
-  list(@CurrentUser() staff: CurrentStaff, @Query() query: unknown) {
-    return this.lists.products(parseInput(productsQuery, query), staff.role);
+  list(
+    @CurrentUser() staff: CurrentStaff,
+    @Query({ schema: productsQuery }) query: z.output<typeof productsQuery>,
+  ) {
+    return this.lists.products(query, staff.role);
   }
 }
 

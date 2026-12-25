@@ -3,7 +3,6 @@ import { z } from 'zod';
 import { RequirePermission } from '../auth/session.guard.js';
 import { PrismaService } from '../db/prisma.service.js';
 import { Prisma } from '../generated/prisma/client.js';
-import { parseInput } from '../http/api-error.js';
 import { id, text, time } from '../http/input.js';
 import { encodeCursor, limit, type Page, pageOf, timeCursor } from '../http/paging.js';
 
@@ -42,8 +41,8 @@ export class AuditController {
   /** The newest first. */
   @Get()
   @RequirePermission('audit.view')
-  async list(@Query() input: unknown): Promise<Page<AuditView>> {
-    const { entity, entityId, actorId, from, to, cursor, limit } = parseInput(query, input);
+  async list(@Query({ schema: query }) input: z.output<typeof query>): Promise<Page<AuditView>> {
+    const { entity, entityId, actorId, from, to, cursor, limit } = input;
     const conditions = [
       Prisma.sql`true`,
       ...(entity ? [Prisma.sql`a.entity = ${entity}`] : []),

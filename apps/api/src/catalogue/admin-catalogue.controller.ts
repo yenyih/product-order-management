@@ -6,7 +6,7 @@ import type { CurrentStaff } from '../auth/session.service.js';
 import { ClockModule } from '../clock.js';
 import { PrismaService } from '../db/prisma.service.js';
 import { Prisma } from '../generated/prisma/client.js';
-import { ApiError, parseInput } from '../http/api-error.js';
+import { ApiError } from '../http/api-error.js';
 import { id } from '../http/input.js';
 import { limit, type Page, pageOf } from '../http/paging.js';
 import { PricingModule } from '../pricing/pricing.service.js';
@@ -49,8 +49,10 @@ export class AdminCatalogueController {
   /** The newest first. */
   @Get('cost-changes')
   @RequirePermission('profit.view')
-  async costChanges(@Query() query: unknown): Promise<Page<CostChangeView>> {
-    const { cursor, limit } = parseInput(costChangesQuery, query);
+  async costChanges(
+    @Query({ schema: costChangesQuery }) query: z.output<typeof costChangesQuery>,
+  ): Promise<Page<CostChangeView>> {
+    const { cursor, limit } = query;
     const rows = await this.db.$queryRaw<CostChangeView[]>`
       SELECT c.id, c."detectedAt", c."oldUsd"::text, c."newUsd"::text,
         json_build_object('id', p.id, 'productCode', p."productCode",

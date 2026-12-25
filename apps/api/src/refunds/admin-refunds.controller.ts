@@ -14,7 +14,6 @@ import { CurrentUser, RequirePermission } from '../auth/session.guard.js';
 import type { CurrentStaff } from '../auth/session.service.js';
 import { ClockModule } from '../clock.js';
 import { Channel, type Refund, RefundStatus } from '../generated/prisma/client.js';
-import { parseInput } from '../http/api-error.js';
 import { amount, distinctIds, id, text } from '../http/input.js';
 import { limit, timeCursor } from '../http/paging.js';
 import { RefundChecks, RefundChecksModule } from './refund-checks.service.js';
@@ -61,14 +60,17 @@ export class AdminRefundsController {
 
   @Get()
   @RequirePermission('orders.view')
-  list(@CurrentUser() staff: CurrentStaff, @Query() query: unknown) {
-    return this.lists.list(parseInput(listQuery, query), staff.role);
+  list(
+    @CurrentUser() staff: CurrentStaff,
+    @Query({ schema: listQuery }) query: z.output<typeof listQuery>,
+  ) {
+    return this.lists.list(query, staff.role);
   }
 
   @Get(':id')
   @RequirePermission('orders.view')
-  detail(@CurrentUser() staff: CurrentStaff, @Param('id') refundId: string) {
-    return this.lists.detail(parseInput(id, refundId), staff.role);
+  detail(@CurrentUser() staff: CurrentStaff, @Param('id', { schema: id }) refundId: string) {
+    return this.lists.detail(refundId, staff.role);
   }
 
   @Post(':id/approve')
@@ -76,12 +78,12 @@ export class AdminRefundsController {
   @RequirePermission('refunds.approve')
   async approve(
     @CurrentUser() staff: CurrentStaff,
-    @Param('id') refundId: string,
-    @Body() body: unknown,
+    @Param('id', { schema: id }) refundId: string,
+    @Body({ schema: approveInput }) body: z.output<typeof approveInput>,
   ) {
-    const { lines, usageUnknown } = parseInput(approveInput, body);
+    const { lines, usageUnknown } = body;
     return summaryOf(
-      await this.refunds.approve(parseInput(id, refundId), lines, staff.id, { usageUnknown }),
+      await this.refunds.approve(refundId, lines, staff.id, { usageUnknown }),
     );
   }
 
@@ -90,19 +92,19 @@ export class AdminRefundsController {
   @RequirePermission('refunds.approve')
   async reject(
     @CurrentUser() staff: CurrentStaff,
-    @Param('id') refundId: string,
-    @Body() body: unknown,
+    @Param('id', { schema: id }) refundId: string,
+    @Body({ schema: rejectInput }) body: z.output<typeof rejectInput>,
   ) {
-    const { reason } = parseInput(rejectInput, body);
-    return summaryOf(await this.refunds.reject(parseInput(id, refundId), reason, staff.id));
+    const { reason } = body;
+    return summaryOf(await this.refunds.reject(refundId, reason, staff.id));
   }
 
   /** Waits for the provider's answer, and shows it. */
   @Post(':id/check-usage')
   @HttpCode(HttpStatus.OK)
   @RequirePermission('refunds.confirm_unit')
-  async checkUsage(@CurrentUser() staff: CurrentStaff, @Param('id') input: string) {
-    const refundId = parseInput(id, input);
+  async checkUsage(@CurrentUser() staff: CurrentStaff, @Param('id', { schema: id }) input: string) {
+    const refundId = input;
     await this.checks.checkUsage(refundId, staff.id);
     return this.lists.detail(refundId, staff.role);
   }
@@ -112,12 +114,12 @@ export class AdminRefundsController {
   @RequirePermission('refunds.record_credit')
   async buyerRefunded(
     @CurrentUser() staff: CurrentStaff,
-    @Param('id') refundId: string,
-    @Body() body: unknown,
+    @Param('id', { schema: id }) refundId: string,
+    @Body({ schema: paidInput }) body: z.output<typeof paidInput>,
   ) {
-    const { paymentReference } = parseInput(paidInput, body);
+    const { paymentReference } = body;
     return summaryOf(
-      await this.refunds.markBuyerRefunded(parseInput(id, refundId), paymentReference, staff.id),
+      await this.refunds.markBuyerRefunded(refundId, paymentReference, staff.id),
     );
   }
 
@@ -126,12 +128,12 @@ export class AdminRefundsController {
   @RequirePermission('refunds.confirm_unit')
   async confirmUnits(
     @CurrentUser() staff: CurrentStaff,
-    @Param('id') refundId: string,
-    @Body() body: unknown,
+    @Param('id', { schema: id }) refundId: string,
+    @Body({ schema: confirmInput }) body: z.output<typeof confirmInput>,
   ) {
-    const { unitIds } = parseInput(confirmInput, body);
+    const { unitIds } = body;
     return summaryOf(
-      await this.refunds.confirmUnits(parseInput(id, refundId), unitIds, staff.id),
+      await this.refunds.confirmUnits(refundId, unitIds, staff.id),
     );
   }
 }
@@ -146,11 +148,11 @@ export class AdminCreditsController {
   @RequirePermission('refunds.record_credit')
   async recordCredit(
     @CurrentUser() staff: CurrentStaff,
-    @Param('id') lineId: string,
-    @Body() body: unknown,
+    @Param('id', { schema: id }) lineId: string,
+    @Body({ schema: creditInput }) body: z.output<typeof creditInput>,
   ) {
-    const { amountUsd } = parseInput(creditInput, body);
-    return summaryOf(await this.refunds.recordCredit(parseInput(id, lineId), amountUsd, staff.id));
+    const { amountUsd } = body;
+    return summaryOf(await this.refunds.recordCredit(lineId, amountUsd, staff.id));
   }
 
   @Post('purchases/:id/credit')
@@ -158,11 +160,11 @@ export class AdminCreditsController {
   @RequirePermission('refunds.record_credit')
   recordSpareCredit(
     @CurrentUser() staff: CurrentStaff,
-    @Param('id') purchaseId: string,
-    @Body() body: unknown,
+    @Param('id', { schema: id }) purchaseId: string,
+    @Body({ schema: creditInput }) body: z.output<typeof creditInput>,
   ): Promise<void> {
-    const { amountUsd } = parseInput(creditInput, body);
-    return this.refunds.recordSpareCredit(parseInput(id, purchaseId), amountUsd, staff.id);
+    const { amountUsd } = body;
+    return this.refunds.recordSpareCredit(purchaseId, amountUsd, staff.id);
   }
 }
 

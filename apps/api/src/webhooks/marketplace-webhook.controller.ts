@@ -4,6 +4,7 @@ import type { Marketplace } from '../channels/channel-adapter.js';
 import { ChannelAdapters, ChannelsModule } from '../channels/channels.module.js';
 import { parseJson } from '../channels/wire.js';
 import { ApiError } from '../http/api-error.js';
+import { OpenTo } from '../http/open-access.js';
 import { OutboxModule } from '../outbox/outbox.module.js';
 import { InboundService } from './inbound.service.js';
 
@@ -14,6 +15,7 @@ import { InboundService } from './inbound.service.js';
  * (https://open.shopee.com/developer-guide/18).
  */
 @Controller('webhooks')
+@OpenTo('signed webhook')
 export class MarketplaceWebhookController {
   constructor(
     private readonly inbound: InboundService,

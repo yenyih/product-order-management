@@ -18,7 +18,7 @@ import { PurchaseService } from '../fulfilment/purchase.service.js';
 import { PurchasesModule } from '../fulfilment/purchases.module.js';
 import { type RetryRefusal, RetryRefusedError } from '../fulfilment/retry-rules.js';
 import { Channel, OrderStatus } from '../generated/prisma/client.js';
-import { ApiError, parseInput } from '../http/api-error.js';
+import { ApiError } from '../http/api-error.js';
 import { id, text, time } from '../http/input.js';
 import { limit, timeCursor } from '../http/paging.js';
 import { OutboxModule } from '../outbox/outbox.module.js';
@@ -81,28 +81,31 @@ export class AdminOrdersController {
 
   @Get()
   @RequirePermission('orders.view')
-  list(@Query() query: unknown) {
-    return this.lists.list(parseInput(listQuery, query));
+  list(@Query({ schema: listQuery }) query: z.output<typeof listQuery>) {
+    return this.lists.list(query);
   }
 
   @Get(':id')
   @RequirePermission('orders.view')
-  detail(@CurrentUser() staff: CurrentStaff, @Param('id') orderId: string) {
-    return this.lists.detail(parseInput(id, orderId), staff.role);
+  detail(@CurrentUser() staff: CurrentStaff, @Param('id', { schema: id }) orderId: string) {
+    return this.lists.detail(orderId, staff.role);
   }
 
   @Post('resend-deliveries')
   @HttpCode(HttpStatus.OK)
   @RequirePermission('orders.manage')
-  resendMany(@CurrentUser() staff: CurrentStaff, @Body() body: unknown) {
-    return this.actions.resendDeliveries(parseInput(resendInput, body).orderIds, staff.id);
+  resendMany(
+    @CurrentUser() staff: CurrentStaff,
+    @Body({ schema: resendInput }) body: z.output<typeof resendInput>,
+  ) {
+    return this.actions.resendDeliveries(body.orderIds, staff.id);
   }
 
   @Post(':id/buy-held-units')
   @HttpCode(HttpStatus.OK)
   @RequirePermission('orders.manage')
-  buyHeldUnits(@CurrentUser() staff: CurrentStaff, @Param('id') orderId: string) {
-    return this.actions.buyHeldUnits(parseInput(id, orderId), staff.id);
+  buyHeldUnits(@CurrentUser() staff: CurrentStaff, @Param('id', { schema: id }) orderId: string) {
+    return this.actions.buyHeldUnits(orderId, staff.id);
   }
 
   @Post(':id/close-held-units')
@@ -110,11 +113,11 @@ export class AdminOrdersController {
   @RequirePermission('orders.manage')
   closeHeldUnits(
     @CurrentUser() staff: CurrentStaff,
-    @Param('id') orderId: string,
-    @Body() body: unknown,
+    @Param('id', { schema: id }) orderId: string,
+    @Body({ schema: closeInput }) body: z.output<typeof closeInput>,
   ) {
-    const { reason, factIds } = parseInput(closeInput, body);
-    return this.actions.closeHeldUnits(parseInput(id, orderId), { reason, factIds }, staff.id);
+    const { reason, factIds } = body;
+    return this.actions.closeHeldUnits(orderId, { reason, factIds }, staff.id);
   }
 
   @Post(':id/items/:itemId/identify')
@@ -122,14 +125,14 @@ export class AdminOrdersController {
   @RequirePermission('orders.manage')
   identify(
     @CurrentUser() staff: CurrentStaff,
-    @Param('id') orderId: string,
-    @Param('itemId') itemId: string,
-    @Body() body: unknown,
+    @Param('id', { schema: id }) orderId: string,
+    @Param('itemId', { schema: id }) itemId: string,
+    @Body({ schema: identifyInput }) body: z.output<typeof identifyInput>,
   ) {
-    const { productId } = parseInput(identifyInput, body);
+    const { productId } = body;
     return this.actions.identifyItem(
-      parseInput(id, orderId),
-      parseInput(id, itemId),
+      orderId,
+      itemId,
       productId,
       staff.id,
     );
@@ -138,23 +141,26 @@ export class AdminOrdersController {
   @Post(':id/resend-delivery')
   @HttpCode(HttpStatus.OK)
   @RequirePermission('orders.manage')
-  resend(@CurrentUser() staff: CurrentStaff, @Param('id') orderId: string): Promise<void> {
-    return this.actions.resendDelivery(parseInput(id, orderId), staff.id);
+  resend(
+    @CurrentUser() staff: CurrentStaff,
+    @Param('id', { schema: id }) orderId: string,
+  ): Promise<void> {
+    return this.actions.resendDelivery(orderId, staff.id);
   }
 
   @Post(':id/mark-sent')
   @HttpCode(HttpStatus.OK)
   @RequirePermission('orders.manage')
-  markSent(@CurrentUser() staff: CurrentStaff, @Param('id') orderId: string) {
-    return this.actions.markSent(parseInput(id, orderId), staff.id);
+  markSent(@CurrentUser() staff: CurrentStaff, @Param('id', { schema: id }) orderId: string) {
+    return this.actions.markSent(orderId, staff.id);
   }
 
   /** A POST, although it only reads: each time is audited, and no address leads to the link. */
   @Post(':id/page-link')
   @HttpCode(HttpStatus.OK)
   @RequirePermission('orders.manage')
-  pageLink(@CurrentUser() staff: CurrentStaff, @Param('id') orderId: string) {
-    return this.actions.getPageLink(parseInput(id, orderId), staff.id);
+  pageLink(@CurrentUser() staff: CurrentStaff, @Param('id', { schema: id }) orderId: string) {
+    return this.actions.getPageLink(orderId, staff.id);
   }
 
   @Post(':id/buyer-email')
@@ -162,11 +168,11 @@ export class AdminOrdersController {
   @RequirePermission('orders.manage')
   changeEmail(
     @CurrentUser() staff: CurrentStaff,
-    @Param('id') orderId: string,
-    @Body() body: unknown,
+    @Param('id', { schema: id }) orderId: string,
+    @Body({ schema: emailInput }) body: z.output<typeof emailInput>,
   ) {
-    const { email } = parseInput(emailInput, body);
-    return this.actions.changeEmail(parseInput(id, orderId), email, staff.id);
+    const { email } = body;
+    return this.actions.changeEmail(orderId, email, staff.id);
   }
 
   @Post(':id/acknowledge')
@@ -174,11 +180,11 @@ export class AdminOrdersController {
   @RequirePermission('orders.manage')
   acknowledge(
     @CurrentUser() staff: CurrentStaff,
-    @Param('id') orderId: string,
-    @Body() body: unknown,
+    @Param('id', { schema: id }) orderId: string,
+    @Body({ schema: acknowledgeInput }) body: z.output<typeof acknowledgeInput>,
   ): Promise<void> {
-    const { codes } = parseInput(acknowledgeInput, body);
-    return this.actions.acknowledge(parseInput(id, orderId), codes, staff.id);
+    const { codes } = body;
+    return this.actions.acknowledge(orderId, codes, staff.id);
   }
 
   @Post(':id/retry-confirmation')
@@ -186,9 +192,9 @@ export class AdminOrdersController {
   @RequirePermission('orders.manage')
   retryConfirmation(
     @CurrentUser() staff: CurrentStaff,
-    @Param('id') orderId: string,
+    @Param('id', { schema: id }) orderId: string,
   ): Promise<void> {
-    return this.actions.retryConfirmation(parseInput(id, orderId), staff.id);
+    return this.actions.retryConfirmation(orderId, staff.id);
   }
 }
 
@@ -201,10 +207,10 @@ export class AdminUnitsController {
   @RequirePermission('purchases.retry')
   async retryPurchase(
     @CurrentUser() staff: CurrentStaff,
-    @Param('id') unitId: string,
+    @Param('id', { schema: id }) unitId: string,
   ): Promise<{ purchaseId: string }> {
     try {
-      return { purchaseId: await this.purchases.retryFailed(parseInput(id, unitId), staff.id) };
+      return { purchaseId: await this.purchases.retryFailed(unitId, staff.id) };
     } catch (error) {
       if (!(error instanceof RetryRefusedError)) throw error;
       const { code } = error;

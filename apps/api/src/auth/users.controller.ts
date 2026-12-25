@@ -1,7 +1,6 @@
 import { Body, Controller, Get, HttpCode, HttpStatus, Param, Post, Query } from '@nestjs/common';
 import { z } from 'zod';
 import { Role } from '../generated/prisma/client.js';
-import { parseInput } from '../http/api-error.js';
 import { id, text } from '../http/input.js';
 import { limit, type Page } from '../http/paging.js';
 import { staffEmail } from './auth.controller.js';
@@ -27,45 +26,54 @@ export class UsersController {
   constructor(private readonly users: UsersService) {}
 
   @Get()
-  list(@Query() query: unknown): Promise<Page<UserView>> {
-    return this.users.list(parseInput(listQuery, query));
+  list(@Query({ schema: listQuery }) query: z.output<typeof listQuery>): Promise<Page<UserView>> {
+    return this.users.list(query);
   }
 
   @Post()
-  create(@CurrentUser() staff: CurrentStaff, @Body() body: unknown): Promise<UserView> {
-    return this.users.create(staff, parseInput(createInput, body));
+  create(
+    @CurrentUser() staff: CurrentStaff,
+    @Body({ schema: createInput }) body: z.output<typeof createInput>,
+  ): Promise<UserView> {
+    return this.users.create(staff, body);
   }
 
   @Post(':id/role')
   @HttpCode(HttpStatus.OK)
   changeRole(
     @CurrentUser() staff: CurrentStaff,
-    @Param('id') userId: string,
-    @Body() body: unknown,
+    @Param('id', { schema: id }) userId: string,
+    @Body({ schema: roleInput }) body: z.output<typeof roleInput>,
   ): Promise<UserView> {
-    return this.users.changeRole(staff, parseInput(id, userId), parseInput(roleInput, body).role);
+    return this.users.changeRole(staff, userId, body.role);
   }
 
   @Post(':id/disable')
   @HttpCode(HttpStatus.OK)
-  disable(@CurrentUser() staff: CurrentStaff, @Param('id') userId: string): Promise<UserView> {
-    return this.users.disable(staff, parseInput(id, userId));
+  disable(
+    @CurrentUser() staff: CurrentStaff,
+    @Param('id', { schema: id }) userId: string,
+  ): Promise<UserView> {
+    return this.users.disable(staff, userId);
   }
 
   @Post(':id/enable')
   @HttpCode(HttpStatus.OK)
-  enable(@CurrentUser() staff: CurrentStaff, @Param('id') userId: string): Promise<UserView> {
-    return this.users.enable(staff, parseInput(id, userId));
+  enable(
+    @CurrentUser() staff: CurrentStaff,
+    @Param('id', { schema: id }) userId: string,
+  ): Promise<UserView> {
+    return this.users.enable(staff, userId);
   }
 
   @Post(':id/reset-password')
   @HttpCode(HttpStatus.OK)
   resetPassword(
     @CurrentUser() staff: CurrentStaff,
-    @Param('id') userId: string,
-    @Body() body: unknown,
+    @Param('id', { schema: id }) userId: string,
+    @Body({ schema: passwordInput }) body: z.output<typeof passwordInput>,
   ): Promise<UserView> {
-    const { password } = parseInput(passwordInput, body);
-    return this.users.resetPassword(staff, parseInput(id, userId), password);
+    const { password } = body;
+    return this.users.resetPassword(staff, userId, password);
   }
 }

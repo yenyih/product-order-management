@@ -1,6 +1,7 @@
 import { Controller, Get, HttpStatus, Logger } from '@nestjs/common';
 import { PrismaService } from './db/prisma.service.js';
 import { ApiError } from './http/api-error.js';
+import { OpenTo } from './http/open-access.js';
 import { ValkeyService } from './valkey/valkey.service.js';
 
 type Status = 'ok' | 'down';
@@ -32,6 +33,7 @@ function reason(error: unknown): string {
 }
 
 @Controller('health')
+@OpenTo('anyone')
 export class HealthController {
   private readonly logger = new Logger(HealthController.name);
 

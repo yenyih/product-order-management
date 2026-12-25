@@ -3,7 +3,6 @@ import { Controller, Get, Module, Query, Res } from '@nestjs/common';
 import { z } from 'zod';
 import { RequirePermission } from '../auth/session.guard.js';
 import { Channel } from '../generated/prisma/client.js';
-import { parseInput } from '../http/api-error.js';
 import { toCsv } from '../http/csv.js';
 import { id } from '../http/input.js';
 import {
@@ -73,8 +72,11 @@ export class ReportsController {
 
   @Get('profit')
   @RequirePermission('profit.view')
-  async profit(@Query() input: unknown, @Res({ passthrough: true }) response: ServerResponse) {
-    const { format, destination, groupBy, ...query } = parseInput(groupedQuery, input);
+  async profit(
+    @Query({ schema: groupedQuery }) input: z.output<typeof groupedQuery>,
+    @Res({ passthrough: true }) response: ServerResponse,
+  ) {
+    const { format, destination, groupBy, ...query } = input;
     const report = await this.reports.profit({ ...query, destinationId: destination }, groupBy);
     if (format === 'csv') {
       return file(response, 'profit', query, groupedCsv(PROFIT_COLUMNS, report));
@@ -84,8 +86,11 @@ export class ReportsController {
 
   @Get('refund-rate')
   @RequirePermission('profit.view')
-  async refundRate(@Query() input: unknown, @Res({ passthrough: true }) response: ServerResponse) {
-    const { format, destination, groupBy, ...query } = parseInput(groupedQuery, input);
+  async refundRate(
+    @Query({ schema: groupedQuery }) input: z.output<typeof groupedQuery>,
+    @Res({ passthrough: true }) response: ServerResponse,
+  ) {
+    const { format, destination, groupBy, ...query } = input;
     const report = await this.reports.refundRate({ ...query, destinationId: destination }, groupBy);
     if (format === 'csv') {
       return file(response, 'refund-rate', query, groupedCsv(REFUND_RATE_COLUMNS, report));
@@ -95,8 +100,11 @@ export class ReportsController {
 
   @Get('best-sellers')
   @RequirePermission('profit.view')
-  async bestSellers(@Query() input: unknown, @Res({ passthrough: true }) response: ServerResponse) {
-    const { format, destination, sort, limit, ...query } = parseInput(bestSellersQuery, input);
+  async bestSellers(
+    @Query({ schema: bestSellersQuery }) input: z.output<typeof bestSellersQuery>,
+    @Res({ passthrough: true }) response: ServerResponse,
+  ) {
+    const { format, destination, sort, limit, ...query } = input;
     const filtered = { ...query, destinationId: destination };
     const report = await this.reports.bestSellers(filtered, sort, limit);
     if (format === 'csv') {

@@ -4,7 +4,6 @@ import { money } from '@esim/domain';
 import { CurrentUser, RequirePermission } from '../auth/session.guard.js';
 import type { CurrentStaff } from '../auth/session.service.js';
 import { Channel } from '../generated/prisma/client.js';
-import { parseInput } from '../http/api-error.js';
 import { id, rate } from '../http/input.js';
 import { PricingService } from './pricing.service.js';
 
@@ -40,13 +39,16 @@ export class SettingsController {
 
   @Post('pricing/preview')
   @HttpCode(HttpStatus.OK)
-  preview(@Body() body: unknown) {
-    return this.pricing.previewSettings(ruleOf(parseInput(previewInput, body)));
+  preview(@Body({ schema: previewInput }) body: z.output<typeof previewInput>) {
+    return this.pricing.previewSettings(ruleOf(body));
   }
 
   @Put('pricing')
-  async savePricing(@CurrentUser() staff: CurrentStaff, @Body() body: unknown) {
-    const { basedOn, confirmBelowCost, ...input } = parseInput(pricingInput, body);
+  async savePricing(
+    @CurrentUser() staff: CurrentStaff,
+    @Body({ schema: pricingInput }) body: z.output<typeof pricingInput>,
+  ) {
+    const { basedOn, confirmBelowCost, ...input } = body;
     const options = { basedOn: basedOn.toLowerCase(), confirmBelowCost };
     await this.pricing.saveSettings(ruleOf(input), options, staff.id);
     return this.pricing.settings();
@@ -55,11 +57,10 @@ export class SettingsController {
   @Put('channels/:channel')
   async saveChannel(
     @CurrentUser() staff: CurrentStaff,
-    @Param('channel') channel: string,
-    @Body() body: unknown,
+    @Param('channel', { schema: z.enum(Channel) }) channel: Channel,
+    @Body({ schema: channelInput }) body: z.output<typeof channelInput>,
   ) {
-    const input = parseInput(channelInput, body);
-    await this.pricing.saveChannel(parseInput(z.enum(Channel), channel), input, staff.id);
+    await this.pricing.saveChannel(channel, body, staff.id);
     return this.pricing.settings();
   }
 }

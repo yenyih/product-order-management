@@ -2,7 +2,6 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Body, Controller, Get, HttpCode, HttpStatus, Post, Req, Res } from '@nestjs/common';
 import { z } from 'zod';
 import type { Role } from '../generated/prisma/client.js';
-import { parseInput } from '../http/api-error.js';
 import { clientAddress } from './client-address.js';
 import { type Permission, permissionsOf } from './permissions.js';
 import {
@@ -43,11 +42,11 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @AllowAnyone()
   async login(
-    @Body() body: unknown,
+    @Body({ schema: loginInput }) body: z.output<typeof loginInput>,
     @Req() request: IncomingMessage & { ip: string },
     @Res({ passthrough: true }) response: ServerResponse,
   ): Promise<StaffView> {
-    const { email, password } = parseInput(loginInput, body);
+    const { email, password } = body;
     const { token, user } = await this.sessions.login(email, password, clientAddress(request.ip));
     setSessionCookie(response, token, SESSION_SECONDS);
     return viewOf(user);

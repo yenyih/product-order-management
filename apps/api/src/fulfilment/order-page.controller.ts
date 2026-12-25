@@ -11,6 +11,7 @@ import { HttpAdapterHost } from '@nestjs/core';
 import { PrismaService } from '../db/prisma.service.js';
 import type { UnitStatus } from '../generated/prisma/client.js';
 import { ApiError } from '../http/api-error.js';
+import { OpenTo } from '../http/open-access.js';
 import { hashPageToken } from './page-links.js';
 
 /** 32 bytes as base64url. */
@@ -59,6 +60,7 @@ function privatePage(request: IncomingMessage, response: ServerResponse, next: (
 
 /** The buyer's page, for whoever has the link from the email. */
 @Controller('v1/order-page')
+@OpenTo('public link')
 export class OrderPageController {
   constructor(private readonly db: PrismaService) {}
 

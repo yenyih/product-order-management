@@ -13,5 +13,9 @@ app.useLogger(app.get(Logger));
 app.use(requestLogging());
 // After the logging, so that a body it refuses is logged too.
 limitBodies(app);
+if (process.env.NODE_ENV !== 'production') {
+  const { setUpDocs } = await import('./http/api-docs.js');
+  setUpDocs(app);
+}
 app.enableShutdownHooks();
 await app.listen(loadConfig().port);

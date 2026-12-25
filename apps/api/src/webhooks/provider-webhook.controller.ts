@@ -2,6 +2,7 @@ import { verifyProvider } from '@esim/domain/signature';
 import { Body, Controller, HttpCode, HttpStatus, Module, Post } from '@nestjs/common';
 import { webhookSecret } from '../config.js';
 import { ApiError } from '../http/api-error.js';
+import { OpenTo } from '../http/open-access.js';
 import { OutboxModule } from '../outbox/outbox.module.js';
 import { digestOf } from './digest.js';
 import { InboundService } from './inbound.service.js';
@@ -14,6 +15,7 @@ interface ProviderEvent {
 
 /** Takes the provider's events (docs/provider-api.md, section 7). */
 @Controller('webhooks/provider')
+@OpenTo('signed webhook')
 export class ProviderWebhookController {
   private readonly secret = webhookSecret();
 

@@ -243,13 +243,13 @@ export async function measuredCases({ api, worker }: Services) {
     {
       name: 'Failed imports',
       limitMs: LIMIT_MS,
-      run: () => of(api, AdminFetchesController).list({}),
+      run: () => of(api, AdminFetchesController).list({ limit }),
       sends: /"MarketplaceFetch"/,
     },
     {
       name: 'Audit log',
       limitMs: LIMIT_MS,
-      run: () => of(api, AuditController).list({}),
+      run: () => of(api, AuditController).list({ limit }),
       sends: /"AuditLog"/,
     },
     ...reportsOf(30),

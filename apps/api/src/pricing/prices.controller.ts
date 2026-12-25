@@ -15,7 +15,6 @@ import { can } from '../auth/permissions.js';
 import { CurrentUser, RequirePermission } from '../auth/session.guard.js';
 import type { CurrentStaff } from '../auth/session.service.js';
 import { Channel, PushStatus } from '../generated/prisma/client.js';
-import { parseInput } from '../http/api-error.js';
 import { amount, flag, id, text } from '../http/input.js';
 import { limit } from '../http/paging.js';
 import { PriceLists } from './price-lists.service.js';
@@ -64,14 +63,20 @@ export class PricesController {
 
   @Get()
   @RequirePermission('listings.view')
-  list(@CurrentUser() staff: CurrentStaff, @Query() query: unknown) {
-    return this.lists.list(parseInput(listQuery, query), staff.role);
+  list(
+    @CurrentUser() staff: CurrentStaff,
+    @Query({ schema: listQuery }) query: z.output<typeof listQuery>,
+  ) {
+    return this.lists.list(query, staff.role);
   }
 
   @Put()
   @RequirePermission('prices.edit')
-  setOverrides(@CurrentUser() staff: CurrentStaff, @Body() body: unknown) {
-    const { channel, changes, confirmBelowCost } = parseInput(overridesInput, body);
+  setOverrides(
+    @CurrentUser() staff: CurrentStaff,
+    @Body({ schema: overridesInput }) body: z.output<typeof overridesInput>,
+  ) {
+    const { channel, changes, confirmBelowCost } = body;
     const options = { confirmBelowCost, showCosts: can(staff.role, 'profit.view') };
     return this.pricing.setOverrides(channel, changes, options, staff.id);
   }
@@ -79,8 +84,11 @@ export class PricesController {
   @Post('push')
   @HttpCode(HttpStatus.OK)
   @RequirePermission('prices.edit')
-  push(@CurrentUser() staff: CurrentStaff, @Body() body: unknown) {
-    return this.pricing.pushAgain(parseInput(pushInput, body).listingId, staff.id);
+  push(
+    @CurrentUser() staff: CurrentStaff,
+    @Body({ schema: pushInput }) body: z.output<typeof pushInput>,
+  ) {
+    return this.pricing.pushAgain(body.listingId, staff.id);
   }
 }
 

@@ -15,7 +15,7 @@ import { CurrentUser, RequirePermission } from '../auth/session.guard.js';
 import type { CurrentStaff } from '../auth/session.service.js';
 import { PrismaService } from '../db/prisma.service.js';
 import { type MarketplaceFetch, Prisma } from '../generated/prisma/client.js';
-import { ApiError, parseInput } from '../http/api-error.js';
+import { ApiError } from '../http/api-error.js';
 import { id } from '../http/input.js';
 import { limit, type Page, pageOf } from '../http/paging.js';
 import type { Marketplace } from './channel-adapter.js';
@@ -48,8 +48,10 @@ export class AdminFetchesController {
   /** Those that were given up, the newest first. */
   @Get()
   @RequirePermission('orders.view')
-  async list(@Query() query: unknown): Promise<Page<FetchView>> {
-    const { cursor, limit } = parseInput(listQuery, query);
+  async list(
+    @Query({ schema: listQuery }) query: z.output<typeof listQuery>,
+  ): Promise<Page<FetchView>> {
+    const { cursor, limit } = query;
     // Prisma compares the status in a way that can't use the partial index on failed fetches.
     const rows = await this.db.$queryRaw<FetchView[]>`
       SELECT id, channel::text AS channel, kind::text AS kind, "externalId", "requestedAt",
@@ -63,8 +65,11 @@ export class AdminFetchesController {
   @Post(':id/retry')
   @HttpCode(HttpStatus.OK)
   @RequirePermission('orders.manage')
-  retry(@CurrentUser() staff: CurrentStaff, @Param('id') input: string): Promise<void> {
-    const fetchId = parseInput(id, input);
+  retry(
+    @CurrentUser() staff: CurrentStaff,
+    @Param('id', { schema: id }) input: string,
+  ): Promise<void> {
+    const fetchId = input;
     return this.db.runInTransaction(async (tx) => {
       await tx.$queryRaw`
         SELECT id FROM "MarketplaceFetch" WHERE id = ${fetchId}::uuid FOR UPDATE`;

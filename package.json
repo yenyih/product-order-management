@@ -7,7 +7,7 @@
     "node": ">=24.22.3 <25"
   },
   "scripts": {
-    "dev": "pnpm build && pnpm -r --parallel run dev",
+    "dev": "pnpm build && node scripts/local-env.ts pnpm -r --parallel run dev",
     "build": "pnpm -r run build",
     "lint": "eslint .",
     "check": "pnpm --filter @esim/domain build && pnpm --filter @esim/api exec prisma generate && pnpm run \"/^check:/\"",
@@ -16,11 +16,11 @@
     "check:unit": "pnpm -r exec vitest run",
     "check:int": "pnpm --filter @esim/api exec vitest run --config vitest.int.config.ts",
     "typecheck": "pnpm --filter @esim/domain build && pnpm -r run typecheck && tsc -p scripts",
-    "perf:check": "pnpm --filter @esim/domain build && pnpm --filter @esim/api exec prisma generate && node --env-file-if-exists=.env --import ./apps/api/test/helpers/swc-register.ts scripts/perf-check.ts",
+    "perf:check": "pnpm --filter @esim/domain build && pnpm --filter @esim/api exec prisma generate && node scripts/local-env.ts node --import ./apps/api/test/helpers/swc-register.ts scripts/perf-check.ts",
     "listings:print": "pnpm -s -C packages/domain build && node scripts/print-listings.ts",
-    "demo": "node --env-file-if-exists=.env scripts/demo.ts",
-    "db:migrate": "pnpm --filter @esim/api run db:migrate",
-    "db:seed": "pnpm --filter @esim/domain build && pnpm --filter @esim/api run db:seed",
+    "demo": "node scripts/local-env.ts node scripts/demo.ts",
+    "db:migrate": "node scripts/local-env.ts pnpm --filter @esim/api run db:migrate",
+    "db:seed": "pnpm --filter @esim/domain build && node scripts/local-env.ts pnpm --filter @esim/api run db:seed",
     "test:unit": "pnpm --filter @esim/domain build && pnpm -r run test:unit",
     "test:int": "pnpm --filter @esim/domain build && pnpm --filter @esim/api run test:int"
   },

@@ -6,10 +6,10 @@
     "dist"
   ],
   "scripts": {
-    "dev": "prisma generate && tsc -p tsconfig.build.json && (tsc -p tsconfig.build.json --watch --preserveWatchOutput & node --env-file-if-exists=../../.env --watch-path=dist dist/main.js | pino-pretty & node --env-file-if-exists=../../.env --watch-path=dist dist/worker.js | pino-pretty & wait)",
+    "dev": "prisma generate && tsc -p tsconfig.build.json && (tsc -p tsconfig.build.json --watch --preserveWatchOutput & node --watch-path=dist dist/main.js | pino-pretty & node --watch-path=dist dist/worker.js | pino-pretty & wait)",
     "build": "prisma generate && tsc -p tsconfig.build.json",
     "db:migrate": "prisma migrate deploy",
-    "db:seed": "pnpm build && node --env-file-if-exists=../../.env prisma/seed.ts",
+    "db:seed": "pnpm build && node prisma/seed.ts",
     "typecheck": "prisma generate && tsc -p tsconfig.json --noEmit",
     "test:unit": "prisma generate && vitest run",
     "test:int": "prisma generate && vitest run --config vitest.int.config.ts"

@@ -1,10 +1,6 @@
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 import { defineConfig } from 'prisma/config';
 
-// Prisma 7 no longer reads .env itself. Variables that are already set win.
-const envFile = join(import.meta.dirname, '../../.env');
-if (existsSync(envFile)) process.loadEnvFile(envFile);
+// Prisma 7 no longer reads .env itself. scripts/local-env.ts does, as in `pnpm db:migrate`.
 
 export default defineConfig({
   schema: 'prisma/schema.prisma',

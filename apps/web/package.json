@@ -3,9 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "NEXT_TELEMETRY_DISABLED=1 next dev -p 3001",
+    "dev": "NEXT_TELEMETRY_DISABLED=1 next dev -p ${WEB_PORT:-3001}",
     "build": "NEXT_TELEMETRY_DISABLED=1 next build",
-    "start": "NEXT_TELEMETRY_DISABLED=1 NODE_ENV=production node --env-file-if-exists=../../.env server.ts",
+    "start": "NEXT_TELEMETRY_DISABLED=1 NODE_ENV=production node ../../scripts/local-env.ts node server.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test:unit": "vitest run",
     "e2e": "pnpm --workspace-root build && playwright test"

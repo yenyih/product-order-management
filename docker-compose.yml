@@ -22,7 +22,7 @@ x-api: &api
     PROVIDER_WEBHOOK_SECRET: ${PROVIDER_WEBHOOK_SECRET:-${PROVIDER_SECRET:-local-only-provider-secret}}
     TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:-bG9jYWwtb25seS10b2tlbi1rZXktbm90LXNlY3JldCE=}
     ORDER_PAGE_SECRET: ${ORDER_PAGE_SECRET:-local-only-order-page-secret-32-chars}
-    ORDER_PAGE_URL: ${ORDER_PAGE_URL:-http://localhost:${WEB_HOST_PORT:-3001}/order}
+    ORDER_PAGE_URL: ${ORDER_PAGE_URL:-${WEB_ORIGIN:-http://localhost:${WEB_HOST_PORT:-3001}}/order}
     MAIL_URL: http://mocks:4000/mail
     MARKETPLACE_GO_LIVE_AT: ${MARKETPLACE_GO_LIVE_AT:-2026-01-01T00:00:00+08:00}
     SHOPEE_BASE_URL: http://mocks:4000/shopee

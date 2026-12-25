@@ -1,9 +1,4 @@
-import { existsSync } from 'node:fs';
 import type { NextConfig } from 'next';
-
-// For `next dev`, which can't be started with Node's --env-file. Variables that are already set win.
-const envFile = '../../.env';
-if (existsSync(envFile)) process.loadEnvFile(envFile);
 
 const headers = (source: string, values: Record<string, string>) => ({
   source,

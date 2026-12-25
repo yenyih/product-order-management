@@ -90,6 +90,41 @@ test('the profit of Shopee, and a CSV with the same total', async ({ page }) => 
   expect(Number(total.orders)).toBeGreaterThan(0);
 });
 
+test('a chart has its bars again after another grouping, and each id once', async ({ page }) => {
+  await placeOrder();
+  await placeShopeeOrder();
+  await logIn(page, 'finance');
+  await expect
+    .poll(
+      async () => {
+        const path = `/admin/reports/profit?from=${today()}&to=${today()}&groupBy=channel`;
+        const { rows } = await admin<{ rows: { orders: number }[] }>(page, path);
+        return rows.filter(({ orders }) => orders > 0).length;
+      },
+      { timeout: 30_000 },
+    )
+    .toBeGreaterThan(1);
+  await page.goto('/reports?groupBy=channel');
+  const chart = page.getByRole('figure', { name: 'Profit, as a chart' });
+  const bars = chart.locator('path');
+  await expect(chart).toContainText('Shopee');
+  await expect(bars).not.toHaveCount(0);
+
+  const grouping = page.getByLabel('A row for each');
+  await grouping.selectOption({ label: 'Destination' });
+  await expect(chart).not.toContainText('Shopee');
+  await expect(bars).not.toHaveCount(0);
+  // Read before, so it is there at once, in the same chart.
+  await grouping.selectOption({ label: 'Channel' });
+  await expect(chart).toContainText('Shopee');
+  await expect(bars).not.toHaveCount(0);
+  await expect(
+    page.getByRole('columnheader', { name: 'Profit, final and estimated (MYR)' }),
+  ).toBeVisible();
+  const ids = await chart.locator('[id]').evaluateAll((all) => all.map(({ id }) => id));
+  expect(ids).toEqual([...new Set(ids)]);
+});
+
 test('days of a report are typed, and a shortcut brings others', async ({ page }) => {
   await logIn(page, 'admin');
   await page.goto('/reports');

@@ -83,6 +83,11 @@ function AuditList() {
               ['', 'Anyone'],
               ...(users.data?.items ?? []).map(({ id, name }): [string, string] => [id, name]),
             ]}
+            hint={
+              // The API filters by a user, and gives 100 of them at most.
+              (users.data?.nextCursor ? 'Only the 100 newest users are listed. ' : '') +
+              'What the system did can’t be picked here.'
+            }
             error={users.error && 'The users could not be read. Reload the page'}
           />
         </div>

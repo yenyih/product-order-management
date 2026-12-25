@@ -39,7 +39,7 @@ function AllSettings() {
       <Loaded request={settings}>
         {({ pricing, channels }) => (
           <div className="space-y-4">
-            <PricingForm stored={pricing} onUnsaved={onUnsaved} />
+            <PricingForm stored={pricing} channels={channels} onUnsaved={onUnsaved} />
             <div className="grid gap-4 xl:grid-cols-3">
               {channels.map((channel) => (
                 <ChannelForm key={channel.channel} stored={channel} onUnsaved={onUnsaved} />

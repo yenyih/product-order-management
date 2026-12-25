@@ -213,7 +213,10 @@ const PROFIT_COLUMNS: ReportColumn<ProfitFigures>[] = [
   { head: 'Credit from provider (MYR)', cell: ({ providerCreditMyr }) => myr(providerCreditMyr) },
   { head: 'Final profit (MYR)', cell: ({ finalProfitMyr }) => myr(finalProfitMyr) },
   { head: 'Estimated profit (MYR)', cell: ({ estimatedProfitMyr }) => myr(estimatedProfitMyr) },
-  { head: 'Profit (MYR)', cell: ({ profitMyr }) => <strong>{myr(profitMyr)}</strong> },
+  {
+    head: 'Profit, final and estimated (MYR)',
+    cell: ({ profitMyr }) => <strong>{myr(profitMyr)}</strong>,
+  },
 ];
 
 function Profit({ report: { groupBy, rows, totals } }: { report: GroupedReport<ProfitFigures> }) {

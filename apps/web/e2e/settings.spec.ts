@@ -91,9 +91,28 @@ test('a rate names the listings that it would take over their limit, and can’t
   await expect(effects(page)).toContainText(title);
   await expect(effects(page)).toContainText('3GB, 12 Days would cost MYR 120.00, and 1GB, 4 Days MYR 16.85');
   await expect(save(page)).toBeDisabled();
+
+  // It is worked out again by itself once the limit is another one,
+  const shopee = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Shopee' }) });
+  const setRatio = async (ratio: string) => {
+    await shopee.getByLabel('Dearest price over cheapest').fill(ratio);
+    await shopee.getByRole('button', { name: 'Save Shopee' }).click();
+    await expect(shopee.getByRole('button', { name: 'Save Shopee' })).toBeDisabled();
+  };
+  await setRatio('8');
+  await expect(effects(page)).toContainText('Shopee:');
+  await expect(effects(page)).not.toContainText(title);
+  await expect(save(page)).toBeEnabled();
+  await setRatio('7');
+  await expect(effects(page)).toContainText(title);
+  await expect(save(page)).toBeDisabled();
+  // and on demand after a price was changed elsewhere.
+  await setOverride(null);
+  await effects(page).getByRole('button', { name: 'Check again' }).click();
+  await expect(save(page)).toBeEnabled();
+  await expect(effects(page)).not.toContainText(title);
   await rate(page).fill('4');
   await expect(effects(page)).toHaveCount(0);
-  await setOverride(null);
 });
 
 test('what falls below cost is listed, and has to be confirmed', async ({ page }) => {
@@ -126,6 +145,63 @@ test('what falls below cost is listed, and has to be confirmed', async ({ page }
   await expect(page.getByText('Enter a number such as 4.05')).toBeVisible();
   await page.getByLabel('Markup').fill('1.5');
   await setOverride(null);
+});
+
+/** Prices of 0.50 on Lazada, which are below cost, or none with null. */
+async function setCheap(page: Page, products: { productId: string }[], overrideMyr: string | null) {
+  const changes = products.map(({ productId }) => ({ productId, overrideMyr }));
+  await admin(page, '/admin/prices', { channel: 'LAZADA', changes, confirmBelowCost: true }, 'PUT');
+}
+const cheapest = async (page: Page) =>
+  (
+    await admin<{ items: { productId: string; productCode: string }[] }>(
+      page,
+      '/admin/prices?channel=LAZADA&search=Singapore&limit=2',
+    )
+  ).items;
+const confirmation = (page: Page) => effects(page).getByLabel('Save these below cost all the same');
+/** Someone else saves first, and this person goes on with their own values. */
+async function goOnAfterAColleague(page: Page, browser: Browser) {
+  await asSomeoneElse(browser, 'admin', (other) => setPricing(other, '1.6', '4'));
+  await save(page).click();
+  await page.getByRole('button', { name: 'Reload' }).click();
+  await page.getByRole('button', { name: 'Go on with mine' }).click();
+}
+
+test('a tick for below cost does not outlast a colleague’s newer setting', async ({ page, browser }) => {
+  await logIn(page, 'admin');
+  const [first] = await cheapest(page);
+  await setCheap(page, [first!], '0.50');
+  await page.goto('/settings');
+  await rate(page).fill('4.1');
+  await confirmation(page).check();
+  await expect(save(page)).toBeEnabled();
+  await goOnAfterAColleague(page, browser);
+  await expect(effects(page)).toContainText(first!.productCode);
+  await expect(confirmation(page)).not.toBeChecked();
+  await expect(save(page)).toBeDisabled();
+  await setCheap(page, [first!], null);
+});
+
+test('what was asked when saving gives way to a newer list', async ({ page, browser }) => {
+  await logIn(page, 'admin');
+  const [first, second] = await cheapest(page);
+  await page.goto('/settings');
+  await rate(page).fill('4.1');
+  await expect(save(page)).toBeEnabled();
+  // Since the preview.
+  await setCheap(page, [first!], '0.50');
+  await save(page).click();
+  await expect(effects(page)).toContainText(first!.productCode);
+  await expect(save(page)).toBeDisabled();
+  await confirmation(page).check();
+  await setCheap(page, [second!], '0.50');
+  await goOnAfterAColleague(page, browser);
+  await expect(effects(page)).toContainText(second!.productCode);
+  await expect(effects(page)).toContainText(first!.productCode);
+  await expect(confirmation(page)).not.toBeChecked();
+  await expect(save(page)).toBeDisabled();
+  await setCheap(page, [first!, second!], null);
 });
 
 test('the fee and the limits of a channel', async ({ page, browser }) => {

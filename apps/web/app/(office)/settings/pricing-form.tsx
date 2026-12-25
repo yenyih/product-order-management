@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { ActionForm } from '@/components/actions';
 import { BelowCost, lossesOf } from '@/components/below-cost';
+import { Button } from '@/components/button';
 import { ErrorNote } from '@/components/error-note';
 import { TextField } from '@/components/field';
 import { Panel } from '@/components/panel';
@@ -11,6 +12,7 @@ import { brokenLimitText, CHANNELS, fieldErrors } from '@/lib/codes';
 import type { Channel } from '@/lib/endpoints/orders';
 import type { Loss } from '@/lib/endpoints/prices';
 import {
+  type ChannelSetting,
   type Preview,
   previewPricing,
   type PricingRule,
@@ -30,17 +32,21 @@ const preview = (question: string) => previewPricing(JSON.parse(question) as Pri
 /** The markup and the rate, with what they would do before they are saved. */
 export function PricingForm({
   stored,
+  channels,
   onUnsaved,
 }: {
   stored: PricingSetting;
+  /** Their limits decide too whether a rule can be saved. */
+  channels: ChannelSetting[];
   onUnsaved: (form: string, isUnsaved: boolean) => void;
 }) {
   // What the person has seen, which is what theirs is based on.
   const [seen, setSeen] = useState(stored);
   const [entered, setEntered] = useState(() => ruleOf(stored));
-  // As the API asked for it when saving was tried, for exactly these values.
-  const [asked, setAsked] = useState<{ of: PricingRule; losses: Loss[] }>();
-  const [confirmed, setConfirmed] = useState<object>();
+  // As the API asked for it when saving was tried after this preview.
+  const [asked, setAsked] = useState<{ of: Preview; losses: Loss[] }>();
+  // The list on the screen when the box was ticked. Any other one has to be confirmed anew.
+  const [confirmed, setConfirmed] = useState<Loss[]>();
   const isUnsaved = !isSame(entered, seen);
   const isNewer = stored.id !== seen.id;
   const take = () => {
@@ -54,13 +60,17 @@ export function PricingForm({
     return () => onUnsaved('pricing', false);
   }, [onUnsaved, isUnsaved]);
 
-  // Asked again after someone else has saved, as that changes what is new.
-  const { answer, error, again } = useCheck(JSON.stringify(entered), stored.id, preview);
-  const belowCost = asked?.of === entered ? asked.losses : answer?.belowCost.prices;
+  // Asked again after a rule or a limit was saved, by whomever, as that changes the answer.
+  const basis = JSON.stringify([
+    stored.id,
+    ...channels.map(({ channel, maxVariations, maxPriceRatio }) => [channel, maxVariations, maxPriceRatio]),
+  ]);
+  const { answer, error, again } = useCheck(JSON.stringify(entered), basis, preview);
+  const belowCost = asked && asked.of === answer ? asked.losses : answer?.belowCost.prices;
   const hasToConfirm =
     answer !== undefined &&
     ((belowCost?.length ?? 0) > 0 || answer.belowCost.isEveryDefault);
-  const isConfirmed = confirmed === entered;
+  const isConfirmed = belowCost !== undefined && confirmed === belowCost;
   const wrong = fieldErrors(error);
   const change = (part: Partial<PricingRule>) => setEntered({ ...entered, ...part });
   return (
@@ -86,7 +96,7 @@ export function PricingForm({
             return 'Saved. The website has the new prices, and the marketplaces are being told.';
           } catch (problem) {
             const losses = lossesOf(problem);
-            if (losses) setAsked({ of: entered, losses });
+            if (losses && answer) setAsked({ of: answer, losses });
             throw problem;
           }
         }}
@@ -124,7 +134,11 @@ export function PricingForm({
         )}
         {isUnsaved && (
           <section aria-label="What would change" aria-live="polite" className="space-y-3">
-            <h3 className="font-semibold">What would change</h3>
+            <div className="flex flex-wrap items-center gap-3">
+              <h3 className="font-semibold">What would change</h3>
+              {/* For prices that were changed elsewhere meanwhile. An error has a button of its own. */}
+              {error === undefined && <Button onClick={again}>Check again</Button>}
+            </div>
             {answer ? (
               <Effects preview={answer} />
             ) : error === undefined ? (
@@ -150,7 +164,7 @@ export function PricingForm({
                 <BelowCost
                   losses={belowCost ?? []}
                   isConfirmed={isConfirmed}
-                  onConfirm={(isOn) => setConfirmed(isOn ? entered : undefined)}
+                  onConfirm={(isOn) => setConfirmed(isOn ? belowCost : undefined)}
                 />
               </>
             )}

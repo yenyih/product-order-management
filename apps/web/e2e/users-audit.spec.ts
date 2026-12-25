@@ -103,6 +103,19 @@ test('the audit log is filtered, and names the system', async ({ page }) => {
   await expect(row.getByRole('link')).toHaveAttribute('href', /^\/listings\//);
   await page.getByLabel('Who').selectOption({ label: 'Admin' });
   await expect(row).toHaveCount(0);
+  await expect(page.getByText('What the system did can’t be picked here.')).toBeVisible();
+  await expect(page.getByText('Only the 100 newest users')).toHaveCount(0);
+});
+
+test('the filter “Who” says when it does not have every user', async ({ page }) => {
+  await logIn(page, 'admin');
+  await page.route('**/admin/users?*', async (route) => {
+    const response = await route.fetch();
+    const users = (await response.json()) as object;
+    await route.fulfill({ response, json: { ...users, nextCursor: 'more' } });
+  });
+  await page.goto('/audit');
+  await expect(page.getByLabel('Who')).toHaveAccessibleDescription(/Only the 100 newest users/);
 });
 
 for (const role of ['operations', 'finance'] as const) {

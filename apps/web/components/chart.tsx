@@ -6,7 +6,6 @@ import {
   type ReactNode,
   useEffect,
   useId,
-  useRef,
   useState,
 } from 'react';
 import { scaleOf, sizeOf } from '@/lib/chart';
@@ -30,40 +29,42 @@ export interface Bar {
   figures: [name: string, figure: string][];
 }
 
-/** The width of what `ref` is on. 0 until it is known. */
+/** The width of what `ref` is on, also once that is another element. 0 until it is known. */
 function useWidth() {
-  const ref = useRef<HTMLDivElement>(null);
+  const [element, ref] = useState<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(0);
   useEffect(() => {
+    if (!element) return;
     const observer = new ResizeObserver(([entry]) => setWidth(Math.floor(entry!.contentRect.width)));
-    observer.observe(ref.current!);
+    observer.observe(element);
     return () => observer.disconnect();
-  }, []);
+  }, [element]);
   return [ref, width] as const;
 }
 
 const fillOf = (look: Look, stripes: string) => (look === 'solid' ? undefined : `url(#${stripes})`);
 
+/** Once for each chart: every SVG of the page can use it by its id. */
 function Stripes({ id }: { id: string }) {
   return (
-    <defs>
-      <pattern id={id} width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-        <rect width="6" height="6" className="fill-chart-soft" />
-        <rect width="2" height="6" className="fill-chart" />
-      </pattern>
-    </defs>
+    <svg width="0" height="0" aria-hidden="true" className="absolute">
+      <defs>
+        <pattern id={id} width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <rect width="6" height="6" className="fill-chart-soft" />
+          <rect width="2" height="6" className="fill-chart" />
+        </pattern>
+      </defs>
+    </svg>
   );
 }
 
-export function Legend({ series }: { series: Series[] }) {
-  const stripes = useId();
+function Legend({ series, stripes }: { series: Series[]; stripes: string }) {
   if (series.length < 2) return null;
   return (
     <ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs">
       {series.map(({ text, look }) => (
         <li key={text} className="flex items-center gap-1.5">
           <svg width="14" height="14" aria-hidden="true">
-            <Stripes id={stripes} />
             <rect width="14" height="14" rx="2" fill={fillOf(look, stripes)} className={FILL[look]} />
           </svg>
           {text}
@@ -205,7 +206,8 @@ export function ColumnChart({
   };
   return (
     <figure className="space-y-2">
-      <Legend series={series} />
+      <Stripes id={stripes} />
+      <Legend series={series} stripes={stripes} />
       <div
         ref={ref}
         role="group"
@@ -219,7 +221,6 @@ export function ColumnChart({
         onKeyDown={onKeyDown}
       >
         <svg width={width} height={HEIGHT} aria-hidden="true" className="block">
-          <Stripes id={stripes} />
           {ticks.map((tick) => (
             <g key={tick}>
               <line
@@ -315,7 +316,8 @@ export function BarChart({ title, series, bars }: { title: string; series: Serie
   const x = (value: number) => (high === low ? 0 : ((value - low) / (high - low)) * width);
   return (
     <figure className="space-y-2" aria-label={`${title}, as a chart`}>
-      <Legend series={series} />
+      <Stripes id={stripes} />
+      <Legend series={series} stripes={stripes} />
       <ul className="grid grid-cols-[1fr_auto] items-center gap-x-3 gap-y-1.5 sm:grid-cols-[minmax(6rem,14rem)_1fr_auto]">
         {bars.map((bar, index) => (
           <li key={bar.key} className="group relative contents">
@@ -323,7 +325,6 @@ export function BarChart({ title, series, bars }: { title: string; series: Serie
             <Hoverable bar={bar}>
               <div ref={index === 0 ? ref : undefined}>
                 <svg width={width} height={BAR} aria-hidden="true" className="block">
-                  <Stripes id={stripes} />
                   {width > 0 &&
                     piecesOf(bar.values, series, x).map((piece) => (
                       <path

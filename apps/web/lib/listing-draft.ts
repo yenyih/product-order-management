@@ -1,4 +1,4 @@
-import { ApiError, withQuery } from './api.ts';
+import { ApiError, isUnsure, withQuery } from './api.ts';
 import { errorText } from './codes.ts';
 import type { Contents, Listing, ListingStatus } from './endpoints/listings.ts';
 import type { Channel } from './endpoints/orders.ts';
@@ -88,7 +88,7 @@ export interface Calls {
 
 /** Whether the server may have done it all the same. */
 const isUnanswered = (problem: unknown): problem is ApiError =>
-  problem instanceof ApiError && (problem.status === 0 || problem.status >= 500);
+  problem instanceof ApiError && isUnsure(problem);
 
 /**
  * After a refusal because the version is an old one: what is stored, if it is what this person sent

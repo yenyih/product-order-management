@@ -330,9 +330,6 @@ it(
     expect((await worker.failedJobs()).filter(({ reason }) => LOCK_ERROR.test(reason))).toEqual([]);
     const webhooks = [...answers.keys()].filter((answer) => answer.startsWith('webhook'));
     expect(webhooks).toEqual(['webhook 200']);
-    const [{ deadlocks }] = await db.$queryRaw<[{ deadlocks: number }]>`
-      SELECT deadlocks::int FROM pg_stat_database WHERE datname = current_database()`;
-    console.log(`Deadlocks that PostgreSQL ended and we ran again: ${deadlocks}`);
 
     // Each order is there once, and each was sent more than once.
     const orders = await db.order.findMany({ select: { channel: true, externalOrderId: true } });
@@ -372,6 +369,13 @@ it(
     const ids = (await db.order.findMany({ select: { id: true } })).map(({ id }) => id);
     await worker.app.get(FinanceService).recompute(ids);
     expect(await financeRows()).toEqual(before);
+
+    // A deadlock is run again, and so no one sees it. But then two of ours take locks in different
+    // orders, which is a mistake.
+    const [{ deadlocks }] = await db.$queryRaw<[{ deadlocks: number }]>`
+      SELECT deadlocks::int FROM pg_stat_database WHERE datname = current_database()`;
+    console.log(`Deadlocks that PostgreSQL ended and we ran again: ${deadlocks}`);
+    expect(deadlocks).toBe(0);
 
     // What no run may be without.
     for (const certain of ['refund of delivered units', 'approval 200', 'prices 200']) {

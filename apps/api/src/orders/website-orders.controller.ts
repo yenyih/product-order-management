@@ -43,7 +43,7 @@ export class WebsiteKeyGuard implements CanActivate {
 }
 
 /** The website's own. */
-export const ORDER_ID = /^[\w-]{1,60}$/;
+const ORDER_ID = /^[\w-]{1,60}$/;
 /** What the database can hold. */
 const MAX_TOTAL_MYR = money('9999999999.99');
 
@@ -105,6 +105,12 @@ const normalise = (order: OrderRequest): NormalisedOrder => ({
 
 export const websiteOrderNotFound = () =>
   new ApiError(HttpStatus.NOT_FOUND, { code: 'ORDER_NOT_FOUND', message: 'No such order' });
+
+/** For a path. Any other text is no order of ours, so it says that, and not what is wrong with it. */
+export const websiteOrderId = z.string().refine((orderId) => {
+  if (!ORDER_ID.test(orderId)) throw websiteOrderNotFound();
+  return true;
+});
 
 interface OrderView {
   orderId: string;

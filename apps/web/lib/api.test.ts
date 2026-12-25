@@ -124,5 +124,8 @@ it('is unsure about what was sent unless the API itself has refused it', () => {
   expect(isUnsure(new ApiError(0, 'TIMEOUT', ''))).toBe(true);
   expect(isUnsure(new ApiError(502, 'NO_ANSWER', ''))).toBe(true);
   expect(isUnsure(new TypeError('no such thing'))).toBe(true);
+  expect(isUnsure(new ApiError(503, 'SERVICE_UNAVAILABLE', ''))).toBe(true);
   expect(isUnsure(new ApiError(409, 'BELOW_COST', ''))).toBe(false);
+  // Too many asked at once, and this one was turned away before it began.
+  expect(isUnsure(new ApiError(503, 'BUSY', ''))).toBe(false);
 });

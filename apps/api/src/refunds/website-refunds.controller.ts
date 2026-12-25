@@ -2,7 +2,7 @@ import { Body, Controller, HttpCode, HttpStatus, Module, Param, Post, UseGuards 
 import { z } from 'zod';
 import type { RefundStatus } from '../generated/prisma/client.js';
 import { distinctIds, text } from '../http/input.js';
-import { ORDER_ID, WebsiteKeyGuard, websiteOrderNotFound } from '../orders/website-orders.controller.js';
+import { WebsiteKeyGuard, websiteOrderId } from '../orders/website-orders.controller.js';
 import { RefundService, RefundsModule } from './refund.service.js';
 
 const requestInput = z.strictObject({
@@ -21,13 +21,11 @@ export class WebsiteRefundsController {
   @Post()
   @HttpCode(HttpStatus.OK)
   async request(
-    @Param('id') orderId: string,
+    @Param('id', { schema: websiteOrderId }) orderId: string,
     @Body({ schema: requestInput }) body: z.output<typeof requestInput>,
   ): Promise<{ id: string; status: RefundStatus; unitIds: string[] }> {
-    if (!ORDER_ID.test(orderId)) throw websiteOrderNotFound();
-    const request = body;
-    const { id, status } = await this.refunds.requestFromWebsite(orderId, request);
-    return { id, status, unitIds: request.unitIds };
+    const { id, status } = await this.refunds.requestFromWebsite(orderId, body);
+    return { id, status, unitIds: body.unitIds };
   }
 }
 

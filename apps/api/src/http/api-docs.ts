@@ -82,7 +82,7 @@ function accessText(id: string, { access, isWithKey, open }: Route): string {
 }
 
 /** Those that follow from how the route is guarded and what it takes. */
-function errorsOf({ method, isWithSchema, access, isWithKey, open }: Route, hasPathId: boolean) {
+function errorsOf({ method, isWithSchema, access, isWithKey, open }: Route, namesThing: boolean) {
   const isStaff = access !== undefined && access !== 'ANYONE';
   const isWrite = method !== 'get';
   const refusals = [
@@ -96,7 +96,7 @@ function errorsOf({ method, isWithSchema, access, isWithKey, open }: Route, hasP
       (isWithKey && '`UNAUTHORIZED`: missing or wrong API key') ||
       (open === 'signed webhook' && '`UNAUTHORIZED`: missing or wrong signature'),
     403: refusals.length > 0 && refusals.join('. '),
-    404: hasPathId && 'There is no such thing',
+    404: namesThing && 'There is no such thing',
   };
   return Object.fromEntries(
     Object.entries(texts)
@@ -140,8 +140,11 @@ export function apiDocument(app: INestApplication): OpenAPIObject {
       operation.description = accessText(id, route);
       if (route.access && route.access !== 'ANYONE') operation.security = [{ [SESSION]: [] }];
       else if (route.isWithKey) operation.security = [{ [WEBSITE_KEY]: [] }];
-      const hasPathId = (operation.parameters ?? []).some((each) => 'in' in each && each.in === 'path');
-      operation.responses = { ...operation.responses, ...errorsOf(route, hasPathId) };
+      // Of a fixed set of names, all are there, and any other is a 400.
+      const namesThing = (operation.parameters ?? []).some(
+        (each) => 'in' in each && each.in === 'path' && !(each.schema && 'enum' in each.schema),
+      );
+      operation.responses = { ...operation.responses, ...errorsOf(route, namesThing) };
     }
   }
   document.components!.schemas = {

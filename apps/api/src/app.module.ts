@@ -1,5 +1,5 @@
 import { Module } from '@nestjs/common';
-import { APP_FILTER, APP_PIPE } from '@nestjs/core';
+import { APP_FILTER, APP_INTERCEPTOR, APP_PIPE } from '@nestjs/core';
 import { AuditListModule } from './audit/audit.module.js';
 import { AuthModule } from './auth/auth.module.js';
 import { AdminCatalogueModule } from './catalogue/admin-catalogue.controller.js';
@@ -10,6 +10,7 @@ import { OrderPageModule } from './fulfilment/order-page.controller.js';
 import { HealthController } from './health.controller.js';
 import { ApiErrorFilter } from './http/api-error.js';
 import { InputPipe } from './http/input.pipe.js';
+import { PathFirstInterceptor } from './http/path-first.interceptor.js';
 import { AdminListingsModule } from './listings/listings.controller.js';
 import { ShopListingsModule } from './listings/shop-listings.controller.js';
 import { LoggingModule } from './logging/logging.module.js';
@@ -50,6 +51,7 @@ import { ProviderWebhookModule } from './webhooks/provider-webhook.controller.js
   controllers: [HealthController],
   providers: [
     { provide: APP_FILTER, useClass: ApiErrorFilter },
+    { provide: APP_INTERCEPTOR, useClass: PathFirstInterceptor },
     { provide: APP_PIPE, useClass: InputPipe },
   ],
 })

@@ -24,6 +24,7 @@ const stored = (version: number, title: string, change: Partial<Listing> = {}) =
     ...change,
   }) as Listing;
 const LOST = new ApiError(0, 'NO_CONNECTION', 'The server could not be reached.');
+const BUSY = new ApiError(503, 'BUSY', 'Too many changes at once. Try again in a moment');
 const OLD = new ApiError(409, 'VERSION_CHANGED', 'Someone else has changed this listing');
 
 /** A server with one listing, and a person with a form for it, who has seen version 1. */
@@ -245,8 +246,9 @@ describe('a new listing without an answer', () => {
     });
   });
 
-  it('keeps any other error', () => {
+  it('keeps any other error, also that too many asked at once', () => {
     expect(work.perhapsCreated(OLD, 'SHOPEE', 'A')).toBe(OLD);
+    expect(work.perhapsCreated(BUSY, 'SHOPEE', 'A')).toBe(BUSY);
   });
 });
 
@@ -258,6 +260,9 @@ describe('a draft that was saved, and then published with it', () => {
     );
     const taken = new ApiError(409, 'SOMETHING', 'In words');
     expect(work.savedOnly(taken)).toBe('Saved as a draft, but not published. In words.');
+    expect(work.savedOnly(BUSY)).toBe(
+      'Saved as a draft, but not published. Too many changes at once. Try again in a moment.',
+    );
   });
 
   it.each([0, 500])('may be published if the answer was lost: %i', (status) => {

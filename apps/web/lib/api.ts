@@ -15,9 +15,14 @@ export class ApiError extends Error {
   }
 }
 
-/** Whether what was sent may have been done all the same: nothing, or only a fault, came back. */
+/**
+ * Whether what was sent may have been done all the same: nothing, or only a fault, came back. BUSY
+ * is a 503 too, but says that the API has turned it away before it began.
+ */
 export const isUnsure = (error: unknown): boolean =>
-  !(error instanceof ApiError) || error.status === 0 || error.status >= 500;
+  !(error instanceof ApiError) ||
+  error.status === 0 ||
+  (error.status >= 500 && error.code !== 'BUSY');
 
 const UNSURE = 'If you were saving something, reload to see whether it was saved.';
 

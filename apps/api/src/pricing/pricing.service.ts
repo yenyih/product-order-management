@@ -6,8 +6,7 @@ import { Clock, ClockModule } from '../clock.js';
 import { lockListings } from '../db/bulk.js';
 import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
-import { ApiError, busy } from '../http/api-error.js';
-import { atMost } from '../http/at-most.js';
+import { ApiError } from '../http/api-error.js';
 import { check, notFound } from '../http/refusal.js';
 import { OutboxModule } from '../outbox/outbox.module.js';
 import { OutboxService } from '../outbox/outbox.service.js';
@@ -29,6 +28,7 @@ import {
   type Setting,
   withOverrides,
 } from './price-book.js';
+import { inPricingTurn } from './pricing-turn.js';
 
 export interface PriceChange {
   productId: string;
@@ -98,14 +98,6 @@ interface Loss {
   cost: Decimal;
 }
 
-/**
- * Changes of prices are made one after the other anyway. Whoever waits for that in the database has a
- * connection, and a dozen of them had all: requests about anything else then failed.
- */
-const MAX_RUNNING = 2;
-const MAX_WAITING = 20;
-const limited = atMost(MAX_RUNNING, MAX_WAITING, () => busy('changes of prices', 5));
-
 /** Changes what we ask for an eSIM, and keeps every listing within its channel's limits. */
 @Injectable()
 export class PricingService {
@@ -134,7 +126,7 @@ export class PricingService {
         ]),
     );
     const productIds = [...wanted.keys()];
-    return this.inTurn(async (tx) => {
+    return inPricingTurn(this.db, async (tx) => {
       const listingIds = await lockListedWith(tx, channel, productIds);
       const products = await tx.$queryRaw<
         { id: string; productCode: string; netPriceUsd: string; overrideMyr: string | null }[]
@@ -302,7 +294,7 @@ export class PricingService {
     { basedOn, confirmBelowCost }: { basedOn: string; confirmBelowCost: boolean },
     actorId: string,
   ): Promise<{ id: string }> {
-    return this.inTurn(async (tx) => {
+    return inPricingTurn(this.db, async (tx) => {
       const listingIds = await lockListed(tx);
       const before = await readPriceBook(tx, listingIds);
       const { setting } = before;
@@ -358,7 +350,7 @@ export class PricingService {
 
   /** What a channel charges and allows. */
   saveChannel(channel: Channel, wanted: ChannelSettings, actorId: string): Promise<void> {
-    return this.inTurn(async (tx) => {
+    return inPricingTurn(this.db, async (tx) => {
       const before = await readPriceBook(tx, await lockListed(tx, channel));
       const { maxVariations, maxPriceRatio, estimatedFeePct } =
         await tx.channelConfig.findUniqueOrThrow({ where: { channel } });
@@ -397,16 +389,6 @@ export class PricingService {
   async lockAll(tx: Tx): Promise<void> {
     await lockPricing(tx);
     await lockListed(tx);
-  }
-
-  /** For changes of prices by staff. 503 if too many wait. */
-  private inTurn<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
-    return limited(() =>
-      this.db.runInTransaction(async (tx) => {
-        await lockPricing(tx);
-        return work(tx);
-      }),
-    );
   }
 
   /**

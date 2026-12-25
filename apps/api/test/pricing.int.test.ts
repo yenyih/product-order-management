@@ -688,4 +688,51 @@ describe('locks', () => {
       await client.end();
     }
   });
+
+  it('changes of listings wait in the same line', async () => {
+    const unknown = '01a2a921-6049-7827-8015-1572f57df12b';
+    const contents = {
+      destination: unknown,
+      productType: 'DAILY_PACK',
+      title: 'Nowhere',
+      tier1Name: 'Data',
+      tier2Name: 'Days',
+      options1: [],
+      options2: [],
+      variations: [],
+    };
+    // Each finds nothing, but only once it is its turn.
+    const kinds = [
+      () => admin.post('/admin/listings', { channel: 'SHOPEE', ...contents }),
+      () => admin.put(`/admin/listings/${unknown}`, { version: 1, ...contents }),
+      () => admin.post(`/admin/listings/${unknown}/publish`, { version: 1 }),
+      () => admin.post(`/admin/listings/${unknown}/archive`, { version: 1 }),
+      () =>
+        admin.put('/admin/prices', {
+          channel: 'SHOPEE',
+          changes: [{ productId: unknown, overrideMyr: '20.00' }],
+        }),
+    ];
+    const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await client.connect();
+    try {
+      await client.query(`BEGIN; SELECT pg_advisory_xact_lock(hashtext('pricing'))`);
+      const jobs = Array.from({ length: 25 }, (_, index) => kinds[index % kinds.length]!()).map((job) =>
+        job.then((reply) => reply),
+      );
+      const refused = await Promise.race(jobs);
+      expect(refused).toMatchObject({ status: 503, body: { code: 'BUSY' } });
+      const { rows } = await client.query<{ count: number }>(
+        `SELECT count(*)::int FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+      );
+      expect(rows[0]!.count).toBeLessThanOrEqual(2);
+      await client.query('ROLLBACK');
+      const statuses = (await Promise.all(jobs)).map(({ status }) => status);
+      expect(statuses.filter((status) => status === 503)).toHaveLength(3);
+      expect(statuses.filter((status) => status === 404)).toHaveLength(22);
+    } finally {
+      await client.end();
+    }
+  });
 });

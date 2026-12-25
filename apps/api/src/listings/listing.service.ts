@@ -11,7 +11,8 @@ import { ApiError } from '../http/api-error.js';
 import { check, notFound } from '../http/refusal.js';
 import { OutboxModule } from '../outbox/outbox.module.js';
 import { OutboxService } from '../outbox/outbox.service.js';
-import { lockPricing, readLimits, readSetting } from '../pricing/price-book.js';
+import { readLimits, readSetting } from '../pricing/price-book.js';
+import { inPricingTurn } from '../pricing/pricing-turn.js';
 import {
   figuresOf,
   type ListingContents,
@@ -36,7 +37,7 @@ export interface SavedListing {
   version: number;
 }
 
-/** What staff do with listings. Everything that changes one takes `lockPricing` before its row. */
+/** What staff do with listings. Whatever changes its contents takes `lockPricing` before its row. */
 @Injectable()
 export class ListingService {
   constructor(
@@ -68,8 +69,7 @@ export class ListingService {
 
   /** A draft may be empty or break limits. Those count once it is published. */
   create(channel: Channel, contents: ListingContents, actorId: string): Promise<SavedListing> {
-    return this.db.runInTransaction(async (tx) => {
-      await lockPricing(tx);
+    return inPricingTurn(this.db, async (tx) => {
       await this.examine(tx, channel, contents, null);
       const { id, version } = await tx.listing.create({
         data: { ...columnsOf(contents), channel },
@@ -101,7 +101,7 @@ export class ListingService {
     contents: ListingContents,
     actorId: string,
   ): Promise<SavedListing> {
-    return this.db.runInTransaction(async (tx) => {
+    return inPricingTurn(this.db, async (tx) => {
       const listing = await this.lock(tx, id, version);
       check(refusalToEdit(listing));
       const { channel, status } = listing;
@@ -150,7 +150,7 @@ export class ListingService {
     version: number,
     actorId: string,
   ): Promise<SavedListing & { status: ListingStatus }> {
-    return this.db.runInTransaction(async (tx) => {
+    return inPricingTurn(this.db, async (tx) => {
       const listing = await this.lock(tx, id, version);
       check(refusalToPublish(listing));
       const isWebsite = listing.channel === 'WEBSITE';
@@ -195,7 +195,7 @@ export class ListingService {
    * have it, a job takes that off sale.
    */
   archive(id: string, version: number, actorId: string): Promise<SavedListing> {
-    return this.db.runInTransaction(async (tx) => {
+    return inPricingTurn(this.db, async (tx) => {
       const listing = await this.lock(tx, id, version);
       check(refusalToArchive(listing));
       const { channel, status, pushLeasedUntil, marketplaceStatus, externalItemId } = listing;
@@ -265,9 +265,8 @@ export class ListingService {
     return this.outbox.add(tx, [{ type: 'listing.publish_requested', entityId: id }]);
   }
 
-  /** Locks the listing for a change by staff who saw this version of it. */
+  /** Locks the listing, after `lockPricing`, for a change by staff who saw this version of it. */
   private async lock(tx: Tx, id: string, version: number): Promise<Listing> {
-    await lockPricing(tx);
     await lockListings(tx, [id]);
     const listing = await tx.listing.findUnique({ where: { id } });
     if (!listing) throw listingNotFound();

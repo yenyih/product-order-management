@@ -163,6 +163,59 @@ describe('the API docs', () => {
   });
 });
 
+it('do not promise a 404 where the address can only name what is there', () => {
+  const { parameters, responses } = find('put', '/admin/settings/channels/{channel}');
+  expect(parameters[0]!.schema.enum).toEqual(expect.arrayContaining(['SHOPEE']));
+  expect(Object.keys(responses)).toContain('400');
+  expect(Object.keys(responses)).not.toContain('404');
+});
+
+describe('what is wrong in the address', () => {
+  it('is said before what is wrong in the body, on every route', async () => {
+    const admin = await signIn(testApp.app, testApp.db, 'ADMIN');
+    const both = operations().filter(
+      ({ path, requestBody }) => path.includes('{') && requestBody && !path.startsWith('/webhooks/'),
+    );
+    expect(both.length).toBeGreaterThan(15);
+    const replies = await Promise.all(
+      both.map(async ({ method, path }) => {
+        const address = path.replace(/\{\w+\}/g, 'not.an.id');
+        const byKey = () =>
+          request(testApp.app.getHttpServer())
+            .post(address)
+            .set('x-api-key', process.env.WEBSITE_API_KEY!)
+            .send({ unknown: 1 });
+        const { status, body } = path.startsWith('/admin/')
+          ? await admin[method as 'post'](address, { unknown: 1 })
+          : await byKey();
+        const details = (body.details as { path: string; message: string }[] | undefined) ?? [];
+        return [path, status, body.code, ...details.map((each) => `${each.path}: ${each.message}`)];
+      }),
+    );
+    const isStaff = (path: unknown) => String(path).startsWith('/admin/');
+    // One line, about the id. The body would have several, with the names of its fields.
+    expect(
+      replies.filter(
+        ([path, ...said]) =>
+          isStaff(path) &&
+          !/^400,INVALID_INPUT,: Invalid (UUID|option: [^,]*)$/.test(said.join()),
+      ),
+    ).toEqual([]);
+    expect(replies.filter(([path]) => !isStaff(path))).toEqual([
+      ['/v1/orders/{id}/refunds', 404, 'ORDER_NOT_FOUND'],
+    ]);
+  });
+
+  it('is said only to whoever may use the route', async () => {
+    const url = '/admin/orders/not.an.id/close-held-units';
+    const finance = await signIn(testApp.app, testApp.db, 'FINANCE');
+    expect((await finance.post(url, {})).body.code).toBe('FORBIDDEN');
+    expect((await request(testApp.app.getHttpServer()).post(url).send({})).status).toBeGreaterThan(400);
+    const website = await request(testApp.app.getHttpServer()).post('/v1/orders/not.an.id/refunds').send({});
+    expect(website.status).toBe(401);
+  });
+});
+
 describe('where the API docs are', () => {
   /** What the real process answers. */
   async function ask(env: NodeJS.ProcessEnv) {

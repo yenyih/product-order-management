@@ -24,6 +24,9 @@ const STATEMENT_TIMEOUT_MS = 30_000;
 /**
  * A report of a year takes most of a second, and longer beside others. Ten at once had all 10
  * connections of the API, so that every other request failed. These leave seven.
+ *
+ * A report runs to its end and keeps its place even if whoever asked has left. So one person who
+ * reloads again and again can fill all places for a few seconds, and others get a 503 meanwhile.
  */
 const MAX_RUNNING = 3;
 /** Two more rounds, which is a few seconds. */

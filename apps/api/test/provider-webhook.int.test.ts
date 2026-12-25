@@ -229,6 +229,25 @@ async function handle(event: Event) {
   await push(event);
   await runJobs();
 }
+/**
+ * Delivers every event, then handles the two of a pair at once, for two pairs at a time, as a real
+ * worker runs 5 jobs at once. Which of the two is started first alternates.
+ */
+async function raceInPairs(pairs: [Event, Event][]) {
+  await Promise.all(pairs.flat().map(push));
+  const stored = await db.inboundEvent.findMany();
+  const nameOf = ({ code, data }: Event) => `${code} ${(data as Key).idempotencyKey}`;
+  const ids = new Map(stored.map(({ id, payload }) => [nameOf(payload as unknown as Event), id]));
+  const run = (event: Event) =>
+    worker.handlers.handle('inbound.received', ids.get(nameOf(event))!, UNKNOWN_ID);
+  for (let start = 0; start < pairs.length; start += 2) {
+    const two = pairs.slice(start, start + 2).map(([first, second], offset) =>
+      Promise.all(((start + offset) % 2 ? [second, first] : [first, second]).map(run)),
+    );
+    // eslint-disable-next-line no-await-in-loop -- two pairs at a time
+    await Promise.all(two);
+  }
+}
 const eventErrors = async () =>
   (await db.inboundEvent.findMany({ orderBy: { id: 'asc' } })).map(({ error }) => error);
 const inboundCount = (count: number) =>
@@ -545,11 +564,7 @@ describe('a success', () => {
   it('wins over a failure for the same purchase at the same moment', async () => {
     const { purchases: bought } = await sell(10);
     await Promise.all(bought.map(submitWithoutWebhook));
-    await Promise.all(bought.flatMap((each) => [push(issued(each)), push(failed(each))]));
-    const events = await db.inboundEvent.findMany();
-    await Promise.all(
-      events.map(({ id }) => worker.handlers.handle('inbound.received', id, UNKNOWN_ID)),
-    );
+    await raceInPairs(bought.map((each) => [issued(each), failed(each)]));
     await runJobs();
     for (const { purchase, unit, order } of await Promise.all(bought.map(({ id }) => state(id)))) {
       expect(purchase).toMatchObject({ status: 'SUCCEEDED', ...savedEsim(purchase), failureCode: null });
@@ -801,12 +816,7 @@ describe('a success for a purchase marked as failed', () => {
         return { ...order, second };
       }),
     );
-    await Promise.all(sold.flatMap(({ purchase, second }) => [push(issued(purchase)), push(issued(second))]));
-    await Promise.all(
-      (await db.inboundEvent.findMany()).map(({ id }) =>
-        worker.handlers.handle('inbound.received', id, UNKNOWN_ID),
-      ),
-    );
+    await raceInPairs(sold.map(({ purchase, second }) => [issued(purchase), issued(second)]));
     await runJobs();
     expect(delivered.sort()).toEqual(sold.map(({ unitId }) => unitId).sort());
     for (const { purchase, second } of sold) {

@@ -71,6 +71,21 @@ it('seeds past orders for every kind of refund, and the worker works out their p
     '300000000000004': '6.48 FINAL',
   });
   expect(await db.marketplaceFetch.count()).toBe(0);
+
+  const used = await db.refundLine.findMany({
+    where: { usageAtRequest: 'USED' },
+    select: { terminationResult: true, refund: { select: { order: { select: { externalOrderId: true } } } } },
+  });
+  // The provider can end an eSIM on a K7 card, and not on the ab2 cards of the other two.
+  expect(
+    Object.fromEntries(
+      used.map(({ refund, terminationResult }) => [refund.order.externalOrderId, terminationResult]),
+    ),
+  ).toEqual({
+    'SAMPLE-3': 'NOT_SUPPORTED',
+    SAMPLESHP3: 'NOT_SUPPORTED',
+    '300000000000003': 'DONE',
+  });
 });
 
 it('leaves a database that has orders alone', async () => {

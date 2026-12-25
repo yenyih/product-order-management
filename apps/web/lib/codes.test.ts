@@ -49,16 +49,18 @@ it('names a code that is new, instead of hiding it', () => {
 });
 
 describe('why a purchase failed', () => {
-  // The codes of the provider's document that can end a purchase, an order, a termination or a usage
-  // check. The others, 1004, 5032 and 5037, only come from paging through a list, or from asking for
-  // orders by nothing.
-  const ENDING = [
-    ...['1003', '2000', '2001', '2003', '2004', '0429', '5000'],
-    ...['4000', '4001', '4002', '4009', '4010', '4013', '5013', '5044'],
-    // Usage, then termination.
-    ...['4068', '5002', '5005'],
-    ...['5001', '5003', '6001'],
+  // Every code in the provider's document but 0000, which is success: `docs/provider-api.md` of the
+  // assignment, from its table of public codes and the codes named with each call, as it was in
+  // December 2026. The document is not in this repository, so add a new code here by hand.
+  const DOCUMENTED = [
+    ...['0429', '1003', '1004', '2000', '2001', '2003', '2004', '4000', '4001', '4002', '4009'],
+    ...['4010', '4013', '4068', '5000', '5001', '5002', '5003', '5005', '5013', '5032', '5037'],
+    ...['5044', '6001'],
   ];
+  // Only from paging through a list, or from asking for orders by nothing, so they need no text. The
+  // others can end a purchase, an order, a termination or a usage check.
+  const NOT_ENDING = ['1004', '5032', '5037'];
+  const ENDING = DOCUMENTED.filter((code) => !NOT_ENDING.includes(code));
 
   it.each([...ENDING, 'NOT_FOUND'])('keeps cause and advice apart for %s', (code) => {
     const { cause, advice } = codes.purchaseFailure(code);

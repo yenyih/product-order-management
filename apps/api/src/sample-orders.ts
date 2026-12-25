@@ -213,6 +213,12 @@ async function addUnits(
 const refundOf = ({ refund, price }: Listed): Decimal =>
   refund ? money(refund.buyerMyr ?? price.times(refund.units)) : money('0');
 
+/** The provider can end only an eSIM in use, and only on some cards. Its mock allows it for K7. */
+function terminationOf(productCode: string, usage: 'NOT_ACTIVATED' | 'USED'): string {
+  if (usage !== 'USED') return 'NOT_USED';
+  return productCode.includes('-K7-') ? 'DONE' : 'NOT_SUPPORTED';
+}
+
 async function addRefunds(
   tx: Tx,
   orders: Listed[],
@@ -261,7 +267,7 @@ async function addRefunds(
           providerCreditUsd: refund.creditUsd,
           creditStatus: refund.creditUsd === null ? ('PENDING' as const) : ('RECORDED' as const),
           creditRecordedById: refund.creditUsd === null ? null : admin?.id,
-          terminationResult: refund.usage === 'USED' ? 'DONE' : 'NOT_USED',
+          terminationResult: terminationOf(order.productCode, refund.usage),
         }));
     }),
   });

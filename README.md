@@ -20,7 +20,7 @@ docker compose up --build --wait
 docker compose run --rm demo
 ```
 
-The first command builds the images, runs the migrations and the seed, and returns once everything is healthy. The second walks through orders, repeats, failures, refunds, profit and prices, prints what it checks, and exits 1 on a wrong result. It can run again and again. With Node and pnpm, `pnpm demo` does the same.
+The first command builds the images, runs the migrations and the seed, and returns once everything is healthy. The second walks through orders, repeats, failures, refunds, profit and prices, prints what it checks, and exits 1 on a wrong result. At the end it counts purchases and messages once more, after all repeats were handled. It can run again and again. With Node and pnpm, `pnpm demo` does the same.
 
 Then open the back office at <http://localhost:3001>:
 
@@ -32,11 +32,18 @@ Then open the back office at <http://localhost:3001>:
 
 The seed adds the catalogue, 57 live listings, these users and 12 past orders: on each channel one without a refund, and one for each of the three refund cases.
 
-**Settings.** Every variable has a default for local use. To change one, copy `.env.example`, which explains them all, to `.env`. If a port is taken, set `API_HOST_PORT`, `WEB_HOST_PORT`, `MOCKS_HOST_PORT`, `POSTGRES_HOST_PORT` or `VALKEY_HOST_PORT` there.
+**Settings.** Every variable has a default for local use. To change one, copy `.env.example`, which explains them all, to `.env`. If a port is taken, change only that port there: `API_HOST_PORT`, `WEB_HOST_PORT`, `MOCKS_HOST_PORT`, `POSTGRES_HOST_PORT` or `VALKEY_HOST_PORT`. All addresses follow from them, also outside Docker.
 
 **Services.** `migrate` runs the migrations and the seed, then ends; running it again changes nothing. `api`, `worker`, `web` and `mocks` stay up, beside `postgres` and `valkey`. All ports are on 127.0.0.1 only. The API's own port (3000) is there for the website's endpoint, the webhooks and the demo; browsers go through the web app.
 
 **Stop:** `docker compose down`, or `docker compose down --volumes` to delete the data too.
+
+**Update:** stop what uses the database first, so that no old version runs during a migration:
+
+```bash
+docker compose stop api worker
+docker compose up --build --wait
+```
 
 **To work on the code** you need Node 24.22.3 or a later 24, and pnpm 8.15.5 (`corepack enable`):
 
@@ -332,11 +339,16 @@ The browser tests build everything and start a system of their own in Docker. On
 
 | Tests | Number | Cover |
 |---|---|---|
-| Unit | 869 | grouping within all limits, rounding, prices, profit, the signature with the provider's own example |
-| Integration | 1,757 | repeated and simultaneous orders and webhooks, time-outs, late results, all refund cases on every channel, settlements, price pushes, roles, and that 1 row and 50 rows take the same number of queries |
+| Unit | 871 | grouping within all limits, rounding, prices, profit, the signature with the provider's own example |
+| Integration | 1,770 | repeated and simultaneous orders and webhooks, time-outs, late results, all refund cases on every channel, settlements, price pushes, roles, and that 1 row and 50 rows take the same number of queries |
 | Browser | 127 | each screen and action of the back office, and the buyer's page |
 
-`pnpm perf:check` measures the SQL with 500,000 order items. It needs a PostgreSQL in `PERF_DATABASE_URL` or `DATABASE_URL`, makes a database of its own there, and deletes it afterwards. The figures below come from it, on PostgreSQL 17.10 with default settings, an i7-1065G7 and 7.6 GB of memory. Each is the highest of up to four runs, in milliseconds for the query, not for a whole request.
+`pnpm perf:check` measures the SQL with 500,000 order items. It needs the `postgres` service from above, or another PostgreSQL in `PERF_DATABASE_URL`, makes a database of its own there, and deletes it afterwards. The slowest query of daily work, a report with one day of 20,000 orders, took 92 ms. A report over a year took up to 698 ms.
+
+<details>
+<summary>Load figures</summary>
+
+The figures below come from it, on PostgreSQL 17.10 with default settings, an i7-1065G7 and 7.6 GB of memory. Each is the highest of up to five runs, in milliseconds for the query, not for a whole request.
 
 | Rows | Query | ms |
 |---|---|---|
@@ -344,15 +356,17 @@ The browser tests build everything and start a system of their own in Docker. On
 | | Order detail / buyer's page | 3 / 3 |
 | 484,000 profit rows | Reports over 30 days | 18 to 58 |
 | 484,000 profit rows | The same, with one day of 20,000 orders | 33 to 92 |
-| 484,000 profit rows | Reports over a year | 219 to 624 |
-| | A new markup for all prices | 72 to 82 |
-| 400,000 orders | Sweep of unconfirmed marketplace orders | 76 |
+| 484,000 profit rows | Reports over a year | 219 to 698 |
+| | A new markup for all prices | 72 to 88 |
+| 400,000 orders | Sweep of unconfirmed marketplace orders | 81 |
 | 185,000 due at once | Sweep of settlements | 25 |
 | 855,000 events | Sweep of lost profit events | 22 |
-| 646,000 purchases | Look for purchases to check | 57 |
+| 646,000 purchases | Look for purchases to check | 73 |
 | 631,000 deliveries | Sweep of deliveries | 51 |
 
-With ten year reports asked for at once, one was refused as busy, and order lists still took at most 45 ms.
+With ten year reports asked for at once, one was refused as busy, and order lists still took at most 62 ms.
+
+</details>
 
 ## Assumptions
 
@@ -365,22 +379,28 @@ With ten year reports asked for at once, one was refused as busy, and order list
 
 ## Limits
 
+- **A buyer who saved the QR code before the refund can still install it.** The provider can end only plans in use, and only for some cards. We hide the code, watch for a later activation, then try to end the eSIM and tell staff.
+- **Nothing was tried on a live shop.** Error codes, states and texts come from the documentation, for Lazada partly from a copy in a public SDK. Places that rest on a guess are marked `UNCONFIRMED` in the code.
+- **Publishing to a real shop isn't ready:** category, brand, pictures and logistics are placeholders.
+- If a webhook is lost for an order that succeeded late, after a newer attempt was sent, we never hear of the first. The buyer still gets one eSIM, but we may have paid for two.
+- A listing that is live on a marketplace can change only its title. For other changes, archive it first and publish a new one; the products are off sale for a short time.
+- Shopee gives no email address, so the link goes through its chat, which may block links. Staff can then send it themselves.
+- This Compose file is for one machine. In public, the web app needs HTTPS, because its cookie is `Secure`. Chrome and Firefox accept it on `http://localhost`, Safari doesn't.
+- Whoever reaches the API's port directly can make up the address by which failed logins are counted. Keep it private. Webhooks need a way in through a proxy, which should limit their number, and must not log query strings or paths under `/order/`.
+
+<details>
+<summary>Limits in detail</summary>
+
 **Provider**
 - It doesn't say how long it remembers an idempotency key. After an hour we look the order up before sending again.
-- If a webhook is lost for an order that succeeded late, after a newer attempt was sent, we never hear of the first. The buyer still gets one eSIM, but we may have paid for two.
 - A purchase must be sent within 60 seconds of being claimed. A machine that is suspended in between can break that.
 - A call that timed out may still take effect later. This is also true for prices at the marketplaces.
 
 **Delivery**
-- **A buyer who saved the QR code before the refund can still install it.** The provider can end only plans in use, and only for some cards. We hide the code, watch for a later activation, then try to end the eSIM and tell staff.
-- Shopee gives no email address, so the link goes through its chat, which may block links. Staff can then send it themselves.
 - The buyer's page was not tried on a real phone.
 
-**Marketplaces.** Nothing was tried on a live shop.
-- Error codes, states and texts come from the documentation, for Lazada partly from a copy in a public SDK. Places that rest on a guess are marked `UNCONFIRMED` in the code.
-- Category, brand, pictures and logistics are placeholders, so publishing to a real shop isn't ready.
+**Marketplaces**
 - If a marketplace takes over 10 minutes to show a new item in its search, and its answer was lost, we could create it twice.
-- A live listing can change only its title there. For other changes, archive it first and publish a new one; the products are off sale for a short time.
 - An item that the marketplace reports as existing, but never shows, has to be checked there by hand.
 
 **Marketplace money**
@@ -399,12 +419,12 @@ With ten year reports asked for at once, one was refused as busy, and order list
 - The screens were seen in Chromium only, and not with a screen reader.
 
 **Running it**
-- This Compose file is for one machine. In public, the web app needs HTTPS, because its cookie is `Secure`. Chrome and Firefox accept it on `http://localhost`, Safari doesn't.
-- Whoever reaches the API's port directly can make up the address by which failed logins are counted. Keep it private. Webhooks need a way in through a proxy, which should limit their number, and must not log query strings or paths under `/order/`.
-- Stop the API and the worker before a migration.
+- Stop the API and the worker before a migration, as under [Start](#start).
 - The limits on parallel reports and price changes are for each API process.
 - The report by destination over a very busy day has little room below 100 ms.
 - The mocks forget everything when they restart.
+
+</details>
 
 ## Next steps
 

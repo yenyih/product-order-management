@@ -47,6 +47,7 @@ x-api: &api
 services:
   postgres:
     image: postgres:17-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-esim}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-esim-local-only}
@@ -64,6 +65,7 @@ services:
 
   valkey:
     image: valkey/valkey:8-alpine
+    restart: unless-stopped
     command: valkey-server --appendonly yes --maxmemory-policy noeviction
     ports:
       - 127.0.0.1:${VALKEY_HOST_PORT:-6380}:6379

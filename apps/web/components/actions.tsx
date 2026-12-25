@@ -40,6 +40,14 @@ export function useActions(): Actions {
   return actions;
 }
 
+/** What the page before wanted to say. */
+let forNextPage = '';
+
+/** For an action that ends on another page: its ActionArea says `text`, and has the focus. */
+export function sayOnNextPage(text: string): void {
+  forNextPage = text;
+}
+
 /**
  * Around everything on a page that can change it: holds the open dialog, and says what was done.
  * When a dialog is closed the focus goes back to what had it when it was opened, or to what says
@@ -54,9 +62,14 @@ export function ActionArea({
   children: ReactNode;
 }) {
   const [dialog, setDialog] = useState<ReactNode>(null);
-  const [done, setDone] = useState('');
+  const [done, setDone] = useState(() => forNextPage);
   const opener = useRef<Element | null>(null);
   const status = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!forNextPage) return;
+    forNextPage = '';
+    status.current!.focus();
+  }, []);
   // Once the dialog is off the page, as it can't be given the focus from behind it.
   useEffect(() => {
     const from = opener.current;
@@ -127,6 +140,8 @@ interface FormProps<T> {
   onDone?: () => void;
   /** For what the form has shown and sends back. Without it, the page is just read again. */
   latest?: Latest<T>;
+  /** A second button, which does more with the same inputs. It is then the main one. */
+  also?: { submit: string; onSubmit: () => Promise<string>; isDisabled?: boolean };
 }
 
 /**
@@ -144,6 +159,7 @@ export function ActionForm<T>({
   onCancel,
   onDone,
   latest,
+  also,
 }: FormProps<T>) {
   const { reload, say, keepFocus } = useActions();
   const hasSent = useRef(false);
@@ -160,10 +176,11 @@ export function ActionForm<T>({
   useEffect(() => {
     hasSent.current = false;
   }, [survived]);
+  const isAlso = useRef(false);
   const { busy, error, run, forget } = useAction(async () => {
     hasSent.current = false;
     say('');
-    const done = await onSubmit();
+    const done = await (isAlso.current && also ? also.onSubmit() : onSubmit());
     hasSent.current = true;
     await reload();
     say(done);
@@ -189,12 +206,18 @@ export function ActionForm<T>({
     }
     return data;
   };
-  const send = async (event: FormEvent) => {
-    event.preventDefault();
+  const start = async (withAlso: boolean) => {
+    // Not while it runs: that would change which of the two it is.
+    if (busy) return;
+    isAlso.current = withAlso;
     if (await run()) onDone?.();
   };
+  const send = (event: FormEvent) => {
+    event.preventDefault();
+    void start(false);
+  };
   return (
-    <form method="post" onSubmit={(event) => void send(event)} className="space-y-4">
+    <form method="post" onSubmit={send} className="space-y-4">
       {children && (
         <FieldErrors value={fieldContext}>
           <fieldset disabled={busy} className="min-w-0 space-y-4">
@@ -212,6 +235,16 @@ export function ActionForm<T>({
         >
           {submit}
         </Button>
+        {also && (
+          <Button
+            look="primary"
+            busy={busy}
+            disabled={also.isDisabled}
+            onClick={() => void start(true)}
+          >
+            {also.submit}
+          </Button>
+        )}
         {onCancel && (
           <Button onClick={onCancel} disabled={busy}>
             Cancel

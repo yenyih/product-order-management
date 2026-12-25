@@ -28,7 +28,7 @@ export function Panel({
 export function PageHead({ title, children }: { title: string; children?: ReactNode }) {
   return (
     <header className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2">
-      <h1 className="text-xl font-semibold break-all">{title}</h1>
+      <h1 className="text-xl font-semibold wrap-anywhere">{title}</h1>
       {children}
     </header>
   );

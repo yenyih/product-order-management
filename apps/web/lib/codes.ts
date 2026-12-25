@@ -358,6 +358,22 @@ export function errorText(
         text: 'This has changed since you opened it. Reload, and look again.',
         lines: attentionIn(parts, open),
       };
+    case 'VERSION_CHANGED':
+      return {
+        text:
+          'Someone else has saved this listing since you opened it. Theirs counts, and yours can’t ' +
+          'be saved over it. What you entered is still here: copy what you need, then reload, and ' +
+          'enter it again.',
+        lines: [],
+      };
+    case 'LISTING_INVALID':
+      return {
+        text: 'The server did not take it as it is:',
+        lines: parts.flatMap((part) => {
+          const { message: why } = Object(part) as { message?: unknown };
+          return typeof why === 'string' ? [why] : [];
+        }),
+      };
     case 'INVALID_INPUT':
       return {
         text: 'Check what you entered.',

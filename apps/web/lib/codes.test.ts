@@ -185,6 +185,19 @@ describe('errorText', () => {
     },
   );
 
+  it('says who can go on after a listing was changed by someone else', () => {
+    const error = new ApiError(409, 'VERSION_CHANGED', 'Look at it again');
+    const { text, lines } = codes.errorText(error);
+    expect(text).toMatch(/^Someone else .* is still here: .* reload/);
+    expect(lines).toEqual([]);
+  });
+
+  it('lists everything that the server found wrong with a listing', () => {
+    const details = [{ code: 'EMPTY', message: 'No variations' }, { code: 'PRICE_RATIO' }, null];
+    const error = new ApiError(409, 'LISTING_INVALID', 'It cannot be published', details);
+    expect(codes.errorText(error).lines).toEqual(['No variations']);
+  });
+
   it('says what is wrong with the input', () => {
     const details = [{ path: 'lines.0.buyerRefundMyr', message: 'Use text' }, null];
     const error = new ApiError(400, 'INVALID_INPUT', 'The request is not valid', details);

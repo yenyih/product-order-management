@@ -28,7 +28,10 @@ export function ErrorNote({
   const { text, lines } = errorText(error, atFields, useContext(OpenCodes));
   const status = error instanceof ApiError ? error.status : null;
   const mayBeOld =
-    status !== null && (status === 0 || status === 404 || status === 409 || status >= 500);
+    status !== null &&
+    // Says itself what to change, in what was entered.
+    (error as ApiError).code !== 'LISTING_INVALID' &&
+    (status === 0 || status === 404 || status === 409 || status >= 500);
   const reload = async () => {
     setBusy(true);
     setHasFailed(false);

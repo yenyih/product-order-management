@@ -1,15 +1,19 @@
 name: esim
 
+# Everything, for one machine: `docker compose up --build --wait`. All ports are on 127.0.0.1 only.
+# The passwords and secrets below are defaults for local use; .env.example explains each.
+
 x-api: &api
-  image: esim-api
+  image: ${COMPOSE_PROJECT_NAME}-api
+  restart: unless-stopped
   environment:
     DATABASE_URL: postgresql://${POSTGRES_USER:-esim}:${POSTGRES_PASSWORD:-esim-local-only}@postgres:5432/${POSTGRES_DB:-esim}
     VALKEY_URL: redis://valkey:6379
     LOG_LEVEL: ${LOG_LEVEL:-info}
     PROVIDER_CREATE_QPS: ${PROVIDER_CREATE_QPS:-10}
-    WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3001}
-    TRUST_PROXY: ${TRUST_PROXY:-}
-    SEED_LOCAL_USERS: ${SEED_LOCAL_USERS:-true}
+    WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:${WEB_HOST_PORT:-3001}}
+    # The web app is the one proxy in front of the API.
+    TRUST_PROXY: ${TRUST_PROXY:-1}
     WEBSITE_API_KEY: ${WEBSITE_API_KEY:-local-only-website-key}
     MAX_UNITS_PER_ORDER: ${MAX_UNITS_PER_ORDER:-50}
     PROVIDER_BASE_URL: http://mocks:4000/openapi
@@ -18,7 +22,7 @@ x-api: &api
     PROVIDER_WEBHOOK_SECRET: ${PROVIDER_WEBHOOK_SECRET:-${PROVIDER_SECRET:-local-only-provider-secret}}
     TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:-bG9jYWwtb25seS10b2tlbi1rZXktbm90LXNlY3JldCE=}
     ORDER_PAGE_SECRET: ${ORDER_PAGE_SECRET:-local-only-order-page-secret-32-chars}
-    ORDER_PAGE_URL: ${ORDER_PAGE_URL:-http://localhost:3001/order}
+    ORDER_PAGE_URL: ${ORDER_PAGE_URL:-http://localhost:${WEB_HOST_PORT:-3001}/order}
     MAIL_URL: http://mocks:4000/mail
     MARKETPLACE_GO_LIVE_AT: ${MARKETPLACE_GO_LIVE_AT:-2026-01-01T00:00:00+08:00}
     SHOPEE_BASE_URL: http://mocks:4000/shopee
@@ -37,6 +41,8 @@ x-api: &api
       condition: service_healthy
     valkey:
       condition: service_healthy
+    migrate:
+      condition: service_completed_successfully
 
 services:
   postgres:
@@ -69,11 +75,33 @@ services:
       timeout: 3s
       retries: 10
 
+  # Migrates the database, fills an empty one, and ends. Run again, it changes nothing.
+  migrate:
+    image: ${COMPOSE_PROJECT_NAME}-migrate
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      target: migrate
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-esim}:${POSTGRES_PASSWORD:-esim-local-only}@postgres:5432/${POSTGRES_DB:-esim}
+      # Instead of the image's `production`, where the seed refuses these passwords.
+      NODE_ENV: development
+      SEED_LOCAL_USERS: ${SEED_LOCAL_USERS:-true}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-local-only-admin}
+      SEED_OPERATIONS_PASSWORD: ${SEED_OPERATIONS_PASSWORD:-local-only-operations}
+      SEED_FINANCE_PASSWORD: ${SEED_FINANCE_PASSWORD:-local-only-finance}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   api:
     <<: *api
     build:
       context: .
       dockerfile: apps/api/Dockerfile
+      target: app
+    # For the webhooks, the website's API and the demo. Browsers use the web app. Whoever reaches
+    # this port can make up the address that failed logins are counted by, so keep it on 127.0.0.1.
     ports:
       - 127.0.0.1:${API_HOST_PORT:-3000}:3000
     healthcheck:
@@ -87,6 +115,9 @@ services:
     # Runs the image built for `api`.
     pull_policy: never
     command: node dist/worker.js
+    # It ends the jobs it has begun. Most take seconds, a poll with many pages minutes. What is cut
+    # off here is taken up again by another run.
+    stop_grace_period: 5m
     healthcheck:
       # Touched after every relay run, about once a second; unhealthy once it is older than 20 s.
       test: test "$$(($$(date +%s) - $$(stat -c %Y /tmp/worker-heartbeat)))" -lt 20
@@ -94,8 +125,30 @@ services:
       timeout: 3s
       retries: 10
 
+  web:
+    image: ${COMPOSE_PROJECT_NAME}-web
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    environment:
+      API_URL: http://api:3000
+      WEB_PORT: 3001
+    ports:
+      - 127.0.0.1:${WEB_HOST_PORT:-3001}:3001
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: wget -q -O /dev/null http://127.0.0.1:3001/login
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # The provider, Shopee, Lazada and the mail service. What they hold is lost when they restart.
   mocks:
-    image: esim-mocks
+    image: ${COMPOSE_PROJECT_NAME}-mocks
+    restart: unless-stopped
     build:
       context: .
       dockerfile: apps/mocks/Dockerfile

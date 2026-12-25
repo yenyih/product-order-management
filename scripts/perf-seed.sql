@@ -311,4 +311,9 @@ FROM o JOIN (SELECT id, row_number() OVER (ORDER BY email) - 1 AS k, count(*) OV
   ON staff.k = o.n % staff.c
 WHERE n % 4 = 0 ORDER BY at, n;
 
+-- On the website, as no limit of a listing is in the way there.
+INSERT INTO "ChannelPrice" (channel, "productId", "overrideMyr", "setById")
+SELECT 'WEBSITE', id, round(cost * 4 * 0.9, 2), (SELECT id FROM "User" ORDER BY email LIMIT 1)
+FROM product WHERE k <= 100;
+
 DROP TABLE product, o, i, u, r;

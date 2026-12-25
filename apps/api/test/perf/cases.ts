@@ -225,8 +225,9 @@ export async function measuredCases({ api, worker }: Services) {
     {
       name: 'Prices: list, below cost',
       limitMs: LIMIT_MS,
-      run: () => prices.list({ channel: 'SHOPEE', belowCost: false, limit } as never, 'ADMIN'),
+      run: () => prices.list({ channel: 'WEBSITE', belowCost: true, limit } as never, 'ADMIN'),
       sends: /FROM "ProviderProduct" p/,
+      atLeast: 51,
     },
     ...(['ADMIN', 'OPERATIONS', 'FINANCE'] as const).map((role): Case => ({
       name: `Refunds that need ${role}`,

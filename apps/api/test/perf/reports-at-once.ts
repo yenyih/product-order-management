@@ -23,8 +23,12 @@ const said = (outcomes: Outcome[]) => {
   return `${good.length} answered in ${range}${errors.length > 0 ? `, ${errors.length} refused: ${[...new Set(errors)].join('; ')}` : ''}`;
 };
 
-/** What happens to the reports of a year, and to everyone else, while several are made. */
-export async function measureReportsAtOnce({ api }: Services): Promise<void> {
+/**
+ * What happens to the reports of a year, and to everyone else, while several are made. Some reports
+ * are refused. An order list must not fail: resolves to those that did, in words.
+ */
+export async function measureReportsAtOnce({ api }: Services): Promise<string[]> {
+  const failures: string[] = [];
   const reports = api.get(ReportsService, { strict: false });
   const orders = api.get(OrderLists, { strict: false });
   const year = { from: daysAgo(365), to: daysAgo(0) };
@@ -43,5 +47,12 @@ export async function measureReportsAtOnce({ api }: Services): Promise<void> {
     isOver = true;
     await asking;
     console.log(`- ${count} at once: ${said(outcomes)}. Order lists: ${said(lists)}`);
+    const errors = lists.flatMap(({ error }) => error ?? []);
+    if (errors.length > 0) {
+      failures.push(
+        `Order lists beside ${count} report(s): ${errors.length} of ${lists.length} failed: ${[...new Set(errors)].join('; ')}`,
+      );
+    }
   }
+  return failures;
 }

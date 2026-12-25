@@ -49,18 +49,21 @@ const onServer = <T>(target: URL, work: (client: pg.Client) => Promise<T>) => {
   return withClient(url, work);
 };
 
-/** Only one that this check has made. */
+/** Whether there is one. Throws if this check has not made it. */
+async function isThere(client: pg.Client): Promise<boolean> {
+  const { rows } = await client.query<{ mark: string | null }>(
+    `SELECT shobj_description(oid, 'pg_database') AS mark FROM pg_database WHERE datname = $1`,
+    [DATABASE],
+  );
+  if (rows.length > 0 && rows[0]!.mark !== MARK) {
+    throw new Error(`There is a database "${DATABASE}" that this check has not made. Remove it yourself`);
+  }
+  return rows.length > 0;
+}
+
 const drop = (target: URL) =>
   onServer(target, async (client) => {
-    const { rows } = await client.query<{ mark: string | null }>(
-      `SELECT shobj_description(oid, 'pg_database') AS mark FROM pg_database WHERE datname = $1`,
-      [DATABASE],
-    );
-    if (rows.length === 0) return;
-    if (rows[0]!.mark !== MARK) {
-      throw new Error(`There is a database "${DATABASE}" that this check has not made. Remove it yourself`);
-    }
-    await client.query(`DROP DATABASE ${DATABASE} WITH (FORCE)`);
+    if (await isThere(client)) await client.query(`DROP DATABASE ${DATABASE} WITH (FORCE)`);
   });
 
 async function load(target: URL): Promise<void> {
@@ -151,7 +154,8 @@ const wholeTables = (statement: Statement, sizes: Map<string, number>): string[]
 
 const shortened = (text: string) => text.replace(/\s+/g, ' ').trim().slice(0, 90);
 
-async function check(cases: Case[], sizes: Map<string, number>): Promise<string[]> {
+/** What is wrong, in words. */
+export async function check(cases: Case[], sizes: Map<string, number>): Promise<string[]> {
   const failures: string[] = [];
   for (const one of cases) {
     let measured: Measured[];
@@ -162,9 +166,13 @@ async function check(cases: Case[], sizes: Map<string, number>): Promise<string[
       console.log(`${one.name}: could not be measured`);
       continue;
     }
-    const slowest = measured.reduce<Measured | undefined>(
-      (a, b) => (a && Math.max(a.explainMs, a.runMs) >= Math.max(b.explainMs, b.runMs) ? a : b),
-      undefined,
+    if (measured.length === 0) {
+      failures.push(`${one.name}: sent no statement`);
+      console.log(`${one.name}: sent no statement`);
+      continue;
+    }
+    const main = measured.reduce((a, b) =>
+      Math.max(a.explainMs, a.runMs) >= Math.max(b.explainMs, b.runMs) ? a : b,
     );
     // Something that wasn't sent, or found nothing, is quick for the wrong reason.
     if (!measured.some(({ last }) => one.sends.test(last.text) && last.rows >= (one.atLeast ?? 1))) {
@@ -173,7 +181,6 @@ async function check(cases: Case[], sizes: Map<string, number>): Promise<string[
     const whole = [...new Set(measured.flatMap(({ last }) => wholeTables(last, sizes)))];
     const pages = (each: Measured) =>
       (each.last.plan['Shared Hit Blocks'] ?? 0) + (each.last.plan['Shared Read Blocks'] ?? 0);
-    const main = slowest!;
     const temp = (main.last.plan['Temp Written Blocks'] ?? 0) / 128;
     console.log(
       `| ${one.name} | ${measured.length} | ${ms(main.explainMs)} | ${ms(main.runMs)} | ${ms(main.slowestMs)} ` +
@@ -201,6 +208,10 @@ export async function perfCheck(args: string[]): Promise<boolean> {
   const unknown = args.filter((arg) => arg !== '--keep' && arg !== '--reuse');
   if (unknown.length > 0) throw new Error(`Unknown option ${unknown.join(' ')}`);
   const target = targetOf(process.env);
+  // Before anything else: what follows writes to it.
+  if (args.includes('--reuse') && !(await onServer(target, isThere))) {
+    throw new Error(`There is no database "${DATABASE}" to use again. Run it with --keep first`);
+  }
   // Its users can log in nowhere: the database goes away, or stays on this machine.
   Object.assign(process.env, { DATABASE_URL: target.href, SEED_LOCAL_USERS: 'true' });
   let services: Services | undefined;
@@ -216,7 +227,7 @@ export async function perfCheck(args: string[]): Promise<boolean> {
     const { usual, lopsided } = await measuredCases(services);
     header();
     const failures = await check(usual, sizes);
-    await measureReportsAtOnce(services);
+    failures.push(...(await measureReportsAtOnce(services)));
 
     // Settlements that all came due together, as after a long outage.
     await withClient(target, async (client) => {

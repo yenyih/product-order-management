@@ -169,6 +169,9 @@ async function withWebhooks(check: () => Promise<void>) {
 }
 const logged = (level: keyof typeof logs): string[] => logs[level].mock.calls.map(([line]: unknown[]) => String(line));
 /** Polls every source once, as the worker's timers do. True if any has more to catch up on. */
+/** `shift` also moves the clock that tells how long something took. */
+const passTime = () =>
+  vi.spyOn(worker.app.get(Clock), 'monotonic').mockImplementation(() => performance.now() + shift);
 const pollAll = async (by = worker) => {
   const poller = by.app.get(MarketplacePoller);
   return (await Promise.all(POLL_SOURCES.map((source) => poller.poll(source)))).includes(true);
@@ -1217,12 +1220,15 @@ describe.each(KITS)('$channel', (kit) => {
   it('keeps its turn while a poll reads many pages', async () => {
     await startPolling();
     const lastPolledAt = (await cursor()).lastPolledAt;
+    passTime();
     const adapter = worker.app.get(ChannelAdapters).of(channel);
     vi.spyOn(adapter, 'listOrdersSince').mockImplementationOnce(async (_from, _to, betweenPages) => {
       const turn = async (): Promise<void> => {
         if (shift >= 30 * MINUTE) return;
         shift += 9 * MINUTE;
         await betweenPages!();
+        // Its turn still lasts for a while, whatever the last page took.
+        expect((await cursor()).leasedUntil!.getTime()).toBeGreaterThan(Date.now() + shift + 9 * MINUTE);
         await turn();
       };
       await turn();
@@ -1235,8 +1241,33 @@ describe.each(KITS)('$channel', (kit) => {
     expect(logged('error')).toEqual([]);
   });
 
+  it('asks the database nothing between pages while most of its turn is left', async () => {
+    await startPolling();
+    const adapter = worker.app.get(ChannelAdapters).of(channel);
+    const pagesTake = async (pages: number, minutes: number) => {
+      passTime();
+      vi.spyOn(adapter, 'listOrdersSince').mockImplementationOnce(async (_from, _to, betweenPages) => {
+        const turn = async (page: number): Promise<void> => {
+          if (page === 0) return;
+          shift += (minutes * MINUTE) / pages;
+          await betweenPages!();
+          await turn(page - 1);
+        };
+        await turn(pages);
+        return ['MANY'];
+      });
+      return (await countQueries(() => pollAll())).count;
+    };
+    const one = await pagesTake(1, 1);
+    expect(await pagesTake(50, 4)).toBe(one);
+    // One statement each time half of it is gone.
+    expect(await pagesTake(50, 7)).toBe(one + 1);
+    expect(logged('error')).toEqual([]);
+  });
+
   it('stops a poll between pages once another worker has its turn', async () => {
     await startPolling();
+    passTime();
     const adapter = worker.app.get(ChannelAdapters).of(channel);
     const taken = new Date(Date.now() + HOUR);
     vi.spyOn(adapter, 'listOrdersSince').mockImplementationOnce(async (_from, _to, betweenPages) => {
@@ -1244,6 +1275,7 @@ describe.each(KITS)('$channel', (kit) => {
         where: { source: `${channel}:ORDER` },
         data: { leasedUntil: taken },
       });
+      shift += 6 * MINUTE;
       await betweenPages!();
       return ['LATE'];
     });

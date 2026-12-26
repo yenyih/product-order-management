@@ -14,7 +14,10 @@ const OVERLAP_MS = 15 * MINUTE_MS;
  * that fails loses all it has read.
  */
 const MAX_STEP_MS = 24 * 60 * MINUTE_MS;
-/** Renewed between pages. A run that lets it end can lose its turn, and its result is dropped. */
+/**
+ * Renewed between pages once less than half is left. That is much longer than a page can take. A run
+ * that lets it end can lose its turn, and its result is dropped.
+ */
 const LEASE_MS = 10 * MINUTE_MS;
 
 const KINDS = ['ORDER', 'REFUND'] as const;
@@ -29,6 +32,9 @@ interface Lease {
   /** Marks the lease as this run's. Changes when it is renewed. */
   until: Date;
   lastPolledAt: Date;
+  /** The database's time and this process's when the run started, to tell the time without asking. */
+  startedAt: Date;
+  startedMs: number;
 }
 
 /** Finds the orders and refunds whose push never came. Any number of workers can run it. */
@@ -47,8 +53,10 @@ export class MarketplacePoller {
   async poll(source: PollSource): Promise<boolean> {
     const name = `${source.marketplace}:${source.kind}`;
     try {
+      // Before the other, so that the lease never seems to last longer than it does.
+      const startedMs = this.clock.monotonic();
       const now = await this.clock.now(this.db);
-      const lease = await this.lease(name, now);
+      const lease = await this.lease(name, now, startedMs);
       return lease ? await this.run(source, name, lease, now) : false;
     } catch (error) {
       this.logger.error(`Polling ${name} failed: ${reasonOf(error)}`);
@@ -94,7 +102,7 @@ export class MarketplacePoller {
   }
 
   /** Null while another worker polls this source. */
-  private async lease(source: string, now: Date): Promise<Lease | null> {
+  private async lease(source: string, now: Date, startedMs: number): Promise<Lease | null> {
     // The first time ever it starts here, as there is nothing to catch up on. That doesn't keep out
     // orders from before: they are listed too once they change. FetchHandler leaves them out.
     await this.db.syncCursor.createMany({
@@ -107,12 +115,16 @@ export class MarketplacePoller {
       data: { leasedUntil: until },
       select: { lastPolledAt: true },
     });
-    return cursor ? { until, lastPolledAt: cursor.lastPolledAt } : null;
+    if (!cursor) return null;
+    return { until, lastPolledAt: cursor.lastPolledAt, startedAt: now, startedMs };
   }
 
-  /** Changes `lease`. Throws if another worker has taken over. */
+  /** Changes `lease` if less than half of it is left. Throws if another worker has taken over. */
   private async renew(source: string, lease: Lease): Promise<void> {
-    const until = new Date((await this.clock.now(this.db)).getTime() + LEASE_MS);
+    const elapsedMs = this.clock.monotonic() - lease.startedMs;
+    const now = Math.round(lease.startedAt.getTime() + elapsedMs);
+    if (lease.until.getTime() > now + LEASE_MS / 2) return;
+    const until = new Date(now + LEASE_MS);
     const { count } = await this.db.syncCursor.updateMany({
       where: { source, leasedUntil: lease.until },
       data: { leasedUntil: until },

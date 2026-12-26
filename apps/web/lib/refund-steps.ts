@@ -56,12 +56,12 @@ function textFor(
         return 'The marketplace decides about this refund. We follow what it says.';
       }
       if (step.approval === 'YES' && channel !== 'WEBSITE') {
-        return 'The order was cancelled after we bought. Look up in the marketplace what the buyer got back, enter it here, 0 if nothing, and approve.';
+        return 'This was cancelled after we bought. Look up in the marketplace what the buyer got back, enter it here, 0 if nothing, and approve.';
       }
       if (step.approval === 'YES') {
         return step.canReject
           ? 'Decide: enter what the buyer gets back and approve, or reject.'
-          : 'The order was cancelled after we bought. Enter what the buyer got back, 0 if nothing, and approve.';
+          : 'This was cancelled after we bought. Enter what the buyer got back, 0 if nothing, and approve.';
       }
       if (step.approval === 'UNKNOWN_USE') {
         return 'The provider could not say whether the eSIM was used. Check again, or decide without knowing.';

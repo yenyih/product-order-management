@@ -138,6 +138,52 @@ test('Operations confirms which eSIM Shopee refunds', async ({ page }) => {
   await expect(page.getByText('The marketplace decides about this refund')).toBeVisible();
 });
 
+/** As the seller does it in Shopee's Seller Centre. */
+const cancelOne = (orderNumber: string) =>
+  mock('_shopee/change', {
+    id: orderNumber,
+    itemExtra: { cancelled_qty: 1 },
+    // Pushes of one second about one order count as the same.
+    updatedAt: Math.floor(Date.now() / 1000) + 5,
+  });
+
+test('a failed eSIM that Shopee has cancelled is not offered to buy again', async ({ page }) => {
+  await mock('_scenario', { target: 'create', behaviour: 'fail:4013' });
+  const orderNumber = await placeShopeeOrder(2);
+  await logIn(page, 'operations');
+  await openOrder(page, orderNumber, 'Buy again: a purchase failed');
+  await expect(page.getByRole('button', { name: 'Buy again' })).toHaveCount(1);
+  await cancelOne(orderNumber);
+  await openOrder(page, orderNumber, 'The marketplace has cancelled 1 of these 2 eSIMs.');
+  await expect(page.getByTestId('order-status')).toHaveText('Delivered');
+  await expect(page.getByRole('heading', { name: 'What to do' })).toHaveCount(0);
+  await expect(page.getByText('Buy again')).toHaveCount(0);
+});
+
+test('staff say which of the bought eSIMs Shopee has cancelled, and settle it', async ({ page }) => {
+  const orderNumber = await placeShopeeOrder(2);
+  await cancelOne(orderNumber);
+  await logIn(page, 'admin');
+  await openOrder(page, orderNumber, 'Confirm which eSIM is refunded');
+  await expect(page.getByText('Buy again')).toHaveCount(0);
+  await page.getByRole('link', { name: 'Open the refund' }).first().click();
+  await expect(page.getByRole('button', { name: 'Reject' })).toHaveCount(0);
+  await page.getByRole('checkbox').first().uncheck();
+  await page.getByRole('checkbox').last().check();
+  await page.getByRole('button', { name: 'Confirm the eSIMs' }).click();
+  await expect(page.getByText('Confirmed: this refund is about eSIM 2.')).toBeVisible();
+
+  await expect(page.getByText('This was cancelled after we bought.')).toBeVisible();
+  await page.getByRole('button', { name: /^All of it/ }).click();
+  await page.getByRole('button', { name: 'Approve refund' }).click();
+  await expect(page.getByTestId('refund-status')).toHaveText('Buyer refunded');
+  await page.getByLabel('Provider credit (USD)').fill('1.00');
+  await page.getByRole('button', { name: 'Record credit' }).click();
+  await expect(page.getByTestId('refund-status')).toHaveText('Closed');
+  await openOrder(page, orderNumber, 'The marketplace has cancelled 1 of these 2 eSIMs.');
+  await expect(page.getByTestId('order-status')).toHaveText('Delivered');
+});
+
 test('while the provider contradicts itself, nothing says to buy again', async ({ page }) => {
   await mock('_scenario', { target: 'create', behaviour: 'issue_fail:4010' });
   const order = await placeOrder({ status: 'NEEDS_ATTENTION' });

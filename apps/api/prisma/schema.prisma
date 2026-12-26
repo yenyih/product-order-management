@@ -394,7 +394,11 @@ model OrderItem {
   unitPriceMyr    Decimal   @db.Decimal(12, 2)
   /// The marketplace doesn't say yet what we earn, as with a voucher. The settlement does.
   priceIsEstimate Boolean   @default(false)
+  /// As it was ordered, with what was cancelled since.
   quantity        Int
+  /// How many of them were cancelled while the others go on. Always fewer than all: a line that is
+  /// cancelled as a whole has `cancelledAt`.
+  cancelledQuantity Int     @default(0)
   /// When we learnt that this item was cancelled while the others go on.
   cancelledAt     DateTime? @db.Timestamptz(3)
   createdAt       DateTime  @default(now()) @db.Timestamptz(3)

@@ -7,7 +7,7 @@ import { PrismaService } from '../db/prisma.service.js';
 import type { Tx } from '../db/transaction.js';
 import type { AttentionFact, Prisma, Refund } from '../generated/prisma/client.js';
 import { reasonsOf } from '../orders/order-status.js';
-import { isPaid } from '../refunds/refund-rules.js';
+import { isForCancellation, isPaid } from '../refunds/refund-rules.js';
 import {
   type FinanceOrder,
   financeInputOf,
@@ -104,6 +104,7 @@ async function readOrders(
       productId: true,
       unitPriceMyr: true,
       quantity: true,
+      cancelledQuantity: true,
       cancelledAt: true,
       product: { select: { netPriceUsd: true } },
     },
@@ -128,7 +129,15 @@ async function readOrders(
   });
   const refunds = await tx.refund.findMany({
     where: { orderId },
-    select: { id: true, orderId: true, status: true, buyerRefundedAt: true, reportedAt: true },
+    select: {
+      id: true,
+      orderId: true,
+      status: true,
+      externalRefundId: true,
+      requestKey: true,
+      buyerRefundedAt: true,
+      reportedAt: true,
+    },
   });
   const lines = await tx.refundLine.findMany({
     where: { refundId: { in: refunds.map(({ id }) => id) }, active: true },
@@ -156,7 +165,7 @@ async function readOrders(
   });
 
   const feeOf = new Map(fees.map((fee) => [fee.channel, money(fee.estimatedFeePct)]));
-  const statusOf = new Map(refunds.map(({ id, status }) => [id, status]));
+  const refundOf = new Map(refunds.map((refund) => [refund.id, refund]));
   const itemsOf = groupBy(items, (item) => item.orderId);
   const unitsOf = groupBy(units, (unit) => unit.orderItemId);
   const purchasesOf = groupBy(purchases, (purchase) => purchase.unitId);
@@ -198,6 +207,7 @@ async function readOrders(
         productCostUsd: amountOf(item.product?.netPriceUsd ?? null),
         unitPriceMyr: money(item.unitPriceMyr),
         quantity: item.quantity,
+        cancelledQuantity: item.cancelledQuantity,
         isCancelled: (cancelledAt ?? item.cancelledAt) !== null,
         units: unitsOf(item.id).map((unit) => ({
           id: unit.id,
@@ -210,7 +220,8 @@ async function readOrders(
         })),
         lines: linesOf(item.id).map((line) => ({
           ...line,
-          refundStatus: statusOf.get(line.refundId)!,
+          refundStatus: refundOf.get(line.refundId)!.status,
+          isForCancellation: isForCancellation(refundOf.get(line.refundId)!),
           buyerRefundMyr: amountOf(line.buyerRefundMyr),
           providerCreditUsd: amountOf(line.providerCreditUsd),
         })),

@@ -35,6 +35,13 @@ export const itemOf = ({ items }: RefundOrder, line: LineState): ItemState =>
 export const isOurs = ({ channel }: RefundOrder, { externalRefundId }: RefundState): boolean =>
   channel === 'WEBSITE' || externalRefundId === null;
 
+/** Opened by us for what was cancelled after we had asked the provider for it. */
+export const isForCancellation = ({
+  externalRefundId,
+  requestKey,
+}: Pick<RefundState, 'externalRefundId' | 'requestKey'>): boolean =>
+  externalRefundId === null && requestKey === null;
+
 const NOT_REQUESTED = {
   code: 'REFUND_NOT_REQUESTED',
   message: 'This refund is decided already',
@@ -91,10 +98,11 @@ export function refuseApproving(
 export function refuseRejecting(order: RefundOrder, refund: RefundState): Refusal | null {
   if (refund.status !== 'REQUESTED') return NOT_REQUESTED;
   if (!isOurs(order, refund)) return PLATFORM_DECIDES;
-  if (linesOf(order, refund).some((line) => itemOf(order, line).isCancelled)) {
+  const isCancelled = linesOf(order, refund).some((line) => itemOf(order, line).isCancelled);
+  if (isCancelled || isForCancellation(refund)) {
     return {
       code: 'ORDER_CANCELLED',
-      message: 'The order is cancelled. Approve the refund, with 0.00 if the buyer gets nothing',
+      message: 'This is cancelled. Approve the refund, with 0.00 if the buyer gets nothing',
     };
   }
   return null;
@@ -178,11 +186,93 @@ export function suggestFor(units: UnitState[], quantity: number): string[] {
   );
 }
 
-/** Units of the item that no refund names yet. */
-export const freeUnits = ({ units, lines }: RefundOrder, itemId: string): UnitState[] => {
+interface PartlyCancelled {
+  quantity: number;
+  cancelledQuantity: number;
+}
+
+/**
+ * Of the cancelled units of an item that goes on: how many no refund covers, as nothing was bought
+ * for them. `own` counts the lines of refunds for cancellations, `others` those of all other refunds.
+ * The marketplace refunds what the buyer still wanted, for as long as there is any.
+ */
+export function cancelledAlone(
+  { quantity, cancelledQuantity }: PartlyCancelled,
+  { own, others }: { own: number; others: number },
+): number {
+  const beyondWanted = Math.max(others - (quantity - cancelledQuantity), 0);
+  return Math.max(cancelledQuantity - own - beyondWanted, 0);
+}
+
+/** The item's lines that count, by whether we opened them for a cancellation. */
+export function linesByOrigin({ refunds, lines }: RefundOrder, itemId: string) {
+  const own = new Set(refunds.filter(isForCancellation).map(({ id }) => id));
+  const active = lines.filter((line) => line.active && line.orderItemId === itemId);
+  return {
+    own: active.filter(({ refundId }) => own.has(refundId)),
+    others: active.filter(({ refundId }) => !own.has(refundId)),
+    unnamed: active.filter(({ unitId }) => unitId === null),
+  };
+}
+
+/** Units of a partly cancelled item that have to end without a refund, also if they have already. */
+function toEndAlone(order: RefundOrder, item: ItemState): number {
+  const { own, others } = linesByOrigin(order, item.id);
+  const units = order.units.filter(({ orderItemId }) => orderItemId === item.id);
+  // Those that were cancelled first never got their unit.
+  const missing = item.quantity - units.length;
+  return cancelledAlone(item, { own: own.length, others: others.length }) - missing;
+}
+
+/**
+ * Units of the item that no refund names yet. Those of a cancelled part that ended alone are left
+ * out, as they are counted already, unless its refunds are about more units than are left then.
+ */
+export function freeUnits(order: RefundOrder, itemId: string): UnitState[] {
+  const { units, lines, items } = order;
   const taken = new Set(lines.filter(({ active }) => active).map(({ unitId }) => unitId));
-  return units.filter((unit) => unit.orderItemId === itemId && !taken.has(unit.id));
-};
+  const free = units.filter((unit) => unit.orderItemId === itemId && !taken.has(unit.id));
+  const item = items.find(({ id }) => id === itemId)!;
+  if (item.isCancelled || item.cancelledQuantity === 0) return free;
+  const ended = free.filter(isEnded).slice(0, Math.max(toEndAlone(order, item), 0));
+  const left = free.filter((unit) => !ended.includes(unit));
+  return left.length < linesByOrigin(order, itemId).unnamed.length ? free : left;
+}
+
+/**
+ * What still has to end because a part of the item was cancelled, taken in this order: `alone` was
+ * never sent to the provider, or has failed for sure. `named` was sent, and its outcome isn't known.
+ * `unnamed` is how many more it is: all that are left were bought, so staff say which ones.
+ */
+export function cancelledPart(
+  order: RefundOrder,
+  item: ItemState,
+): { alone: UnitState[]; named: UnitState[]; unnamed: number } {
+  if (item.isCancelled || item.cancelledQuantity === 0) return { alone: [], named: [], unnamed: 0 };
+  const free = freeUnits(order, item.id);
+  const live = free.filter((unit) => !isEnded(unit));
+  const hasEnded = order.units.filter(
+    (unit) =>
+      unit.orderItemId === item.id &&
+      isEnded(unit) &&
+      !order.lines.some((line) => line.active && line.unitId === unit.id),
+  ).length;
+  // Refunds that don't name their unit are about some of these too.
+  const room = live.length - linesByOrigin(order, item.id).unnamed.length;
+  const count = Math.max(Math.min(toEndAlone(order, item) - hasEnded, room), 0);
+  const isUnsent = (unit: UnitState) =>
+    (unit.status === 'PENDING' || unit.status === 'FAILED') && !isSent(unit);
+  const unsent = live.filter(isUnsent);
+  const alone = [
+    // What failed would need staff to buy it again.
+    ...unsent.filter(({ status }) => status === 'FAILED'),
+    ...unsent.filter(({ status }) => status !== 'FAILED'),
+  ].slice(0, count);
+  const named = live
+    .filter((unit) => isSent(unit) && !issuedPurchase(unit))
+    .slice(0, count - alone.length);
+  return { alone, named, unnamed: count - alone.length - named.length };
+}
 
 export const isMoreThan = (amount: string, limit: string) => money(amount).greaterThan(money(limit));
 

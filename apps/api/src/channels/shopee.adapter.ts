@@ -302,6 +302,7 @@ export class ShopeeAdapter implements ChannelAdapter {
         unitPriceMyr: unitPriceOf(item),
         priceIsEstimate: mayDiffer || isInBundle(item),
         quantity: openQuantityOf(item) || item.model_quantity_purchased,
+        cancelledQuantity: open.length > 0 ? (item.cancelled_qty ?? 0) : 0,
       })),
       cancelledLineIds:
         open.length > 0

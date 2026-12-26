@@ -14,7 +14,7 @@ export const isFulfilled = Prisma.sql`(
     SELECT bool_and(units.complete) AND bool_or(units.delivered)
     FROM "OrderItem" i CROSS JOIN LATERAL (
       SELECT
-        count(*) >= i.quantity
+        count(*) >= i.quantity - i."cancelledQuantity"
           AND bool_and(u.status IN ('DELIVERED', 'CANCELLED', 'REFUNDED')) AS complete,
         bool_or(u.status = 'DELIVERED') AS delivered
       FROM "EsimUnit" u WHERE u."orderItemId" = i.id) units

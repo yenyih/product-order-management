@@ -40,7 +40,7 @@ function isMarketplaceToBeTold(order: Order, units: Unit[]): boolean {
     units.some(({ status }) => status === 'DELIVERED') &&
     wanted.every(
       (item) =>
-        item.units.length >= item.quantity &&
+        item.units.length >= item.quantity - item.cancelledQuantity &&
         item.units.every((unit) => unit.status === 'DELIVERED' || isEnded(unit)),
     )
   );

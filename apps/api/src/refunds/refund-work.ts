@@ -24,7 +24,17 @@ import {
   type RefundState,
   type UnitState,
 } from './refund-order.js';
-import { freeUnits, isOurs, isPaid, isStanding, itemOf, linesOf, unitOf } from './refund-rules.js';
+import {
+  cancelledPart,
+  freeUnits,
+  isForCancellation,
+  isOurs,
+  isPaid,
+  isStanding,
+  itemOf,
+  linesOf,
+  unitOf,
+} from './refund-rules.js';
 
 export interface WorkServices {
   outbox: OutboxService;
@@ -264,11 +274,14 @@ export class RefundWork {
   /**
    * Opens a refund for the units of a cancelled order or item that we had asked the provider for, or
    * adds them to the open one. Leaves out those that a refund names already. `alsoUnitIds` are units
-   * that the cancellation has ended.
+   * that the cancellation has ended. If only a part of an item was cancelled, what nothing was bought
+   * for ends here, and the refund doesn't name units of which the buyer may have any.
    */
   async coverCancelled(alsoUnitIds: string[] = []): Promise<void> {
     const { items } = this.order;
-    const uncovered = items
+    const parts = items.map((item) => ({ item, ...cancelledPart(this.order, item) }));
+    parts.forEach(({ alone }) => alone.forEach((unit) => (unit.status = 'CANCELLED')));
+    const whole = items
       .filter((item) => item.isCancelled)
       .flatMap((item) => {
         const units = freeUnits(this.order, item.id).filter(
@@ -278,21 +291,30 @@ export class RefundWork {
         const unnamed = this.unnamedLines(item.id).length;
         return units.slice(0, Math.max(units.length - unnamed, 0));
       });
+    const uncovered = [
+      ...[...whole, ...parts.flatMap(({ named }) => named)].map(({ id, orderItemId }) => ({
+        orderItemId,
+        unitId: id,
+      })),
+      ...parts.flatMap(({ item, unnamed }) =>
+        Array.from({ length: unnamed }, () => ({ orderItemId: item.id, unitId: null })),
+      ),
+    ];
     if (uncovered.length === 0) return;
-    const isOwn = ({ externalRefundId, requestKey }: RefundState) => !externalRefundId && !requestKey;
     const refund =
-      this.order.refunds.find((each) => isOwn(each) && each.status === 'REQUESTED') ??
+      this.order.refunds.find((each) => isForCancellation(each) && each.status === 'REQUESTED') ??
       (await this.addRefund({ reason: 'Cancelled after we had asked the provider for the eSIM' }));
     await this.addLines(
       refund,
-      uncovered.map(({ id, orderItemId }) => ({
-        orderItemId,
-        unitId: id,
-        buyerRefundMyr: items.find((item) => item.id === orderItemId)!.unitPriceMyr,
+      uncovered.map((line) => ({
+        ...line,
+        buyerRefundMyr: items.find((item) => item.id === line.orderItemId)!.unitPriceMyr,
       })),
     );
-    const unitIds = uncovered.map(({ id }) => id);
-    this.record(refund.id, 'open_for_cancellation', { unitIds }, null, null);
+    const unitIds = uncovered.flatMap(({ unitId }) => unitId ?? []);
+    const toConfirm = uncovered.length - unitIds.length;
+    const after = { unitIds, ...(toConfirm > 0 && { toConfirm }) };
+    this.record(refund.id, 'open_for_cancellation', after, null, null);
   }
 
   /** Active lines of an item that don't name their unit yet. */
@@ -475,7 +497,11 @@ export class RefundWork {
     if (order.units.some((unit) => !isEnded(unit) && this.isUnwanted(unit))) return true;
     return order.refunds
       .filter((refund) => refund.status === 'REQUESTED' && isOurs(order, refund))
-      .some((refund) => linesOf(order, refund).some((line) => itemOf(order, line).isCancelled));
+      .some(
+        (refund) =>
+          isForCancellation(refund) ||
+          linesOf(order, refund).some((line) => itemOf(order, line).isCancelled),
+      );
   }
 
   private isUnwanted(unit: UnitState): boolean {

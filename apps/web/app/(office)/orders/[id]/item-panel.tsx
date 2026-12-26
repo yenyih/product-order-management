@@ -31,6 +31,11 @@ export function ItemPanel({ order, item }: { order: Order; item: Item }) {
         {item.quantity} × <Money value={item.unitPriceMyr} currency="MYR" /> · SKU {item.sku}
         {item.productCode && ` · product ${item.productCode}`}
       </p>
+      {item.cancelledQuantity > 0 && item.cancelledAt === null && (
+        <p className="mt-1 font-medium">
+          The marketplace has cancelled {item.cancelledQuantity} of these {item.quantity} eSIMs.
+        </p>
+      )}
       {item.priceIsEstimate && (
         <p className="mt-1 text-muted">
           The price is an estimate: the marketplace has not said yet what the buyer paid.

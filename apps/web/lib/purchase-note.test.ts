@@ -15,10 +15,10 @@ const attempt = (attemptNo: number, state: Partial<Purchase> = {}) =>
 /** The API gives the latest attempt first. */
 const noteOf = (
   purchase: Purchase,
-  { others = [], status = 'FAILED', codes = [] }: Setting = {},
+  { others = [], status = 'FAILED', codes = [], refundId = null }: Setting = {},
 ) => {
   const purchases = [...others, purchase].sort((a, b) => b.attemptNo - a.attemptNo);
-  const unit = { status, purchases } as Unit;
+  const unit = { status, purchases, refundId } as Unit;
   const order = { attention: codes.map((code) => ({ code })) } as Order;
   return purchaseNote(order, unit, purchase);
 };
@@ -26,6 +26,7 @@ interface Setting {
   others?: Purchase[];
   status?: Unit['status'];
   codes?: string[];
+  refundId?: string | null;
 }
 
 const CAUSE = 'the provider has no eSIM card available';
@@ -55,6 +56,7 @@ describe('what a purchase says about why it failed', () => {
     ],
     ['the unit was cancelled', attempt(1), { status: 'CANCELLED' as const }],
     ['the unit was refunded', attempt(1), { status: 'REFUNDED' as const }],
+    ['a refund is about the unit, as it was cancelled', attempt(1), { refundId: 'r1' }],
     [
       'another attempt was sold after all',
       attempt(2),
@@ -91,10 +93,11 @@ describe('what a purchase says about why it failed', () => {
 
 describe('what "What to do" says about a failed purchase', () => {
   const failed = { code: 'PURCHASE_FAILED', explanation: 'Buy again, or acknowledge it.' };
-  const textWith = (...codes: string[]) => {
+  const textFor = (actions: string[], ...codes: string[]) => {
     const order = { attention: [failed, ...codes.map((code) => ({ code }))] } as Order;
-    return attentionText(order, failed as Attention);
+    return attentionText(order, { ...failed, actions } as Attention);
   };
+  const textWith = (...codes: string[]) => textFor(['retry-purchase'], ...codes);
 
   it('is to buy again, in the words of the API', () => {
     expect(textWith()).toEqual({
@@ -102,6 +105,18 @@ describe('what "What to do" says about a failed purchase', () => {
       explanation: failed.explanation,
       asksFirst: false,
     });
+  });
+
+  it('is only to settle it once the eSIM is cancelled', () => {
+    const { title, explanation, asksFirst } = textFor(['acknowledge'], 'CANCELLED_AFTER_PURCHASE');
+    expect(title).toBe('Settle it: the purchase of a cancelled eSIM failed');
+    expect(explanation).toMatch(/nothing was bought/i);
+    expect(asksFirst).toBe(false);
+  });
+
+  it('does not say to buy again to who can not see what failed', () => {
+    expect(textFor([], 'CANCELLED_AFTER_PURCHASE').title).toBe('Look at it: a purchase failed');
+    expect(textWith('CANCELLED_AFTER_PURCHASE').title).toBe('Buy again: a purchase failed');
   });
 
   it('is to ask the provider first while it contradicts itself', () => {

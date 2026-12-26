@@ -202,12 +202,16 @@ export const channelName = (channel: string) => lookUp(CHANNELS, channel);
 
 /**
  * `open`: every code that is open on the same order. While the provider contradicts itself, the eSIM
- * it has reported may be the one of a failed purchase, so nothing may say to buy again.
+ * it has reported may be the one of a failed purchase, so nothing may say to buy again. Nor if it may
+ * be a cancelled eSIM whose purchase failed.
  */
-export const attentionTitle = (code: string, open: readonly string[] = []) =>
-  code === 'PURCHASE_FAILED' && open.includes('ESIM_CONFLICT')
-    ? 'Ask the provider first: a purchase failed'
-    : lookUp(ATTENTION, code);
+export function attentionTitle(code: string, open: readonly string[] = []): string {
+  if (code === 'PURCHASE_FAILED') {
+    if (open.includes('ESIM_CONFLICT')) return 'Ask the provider first: a purchase failed';
+    if (open.includes('CANCELLED_AFTER_PURCHASE')) return 'Look at it: a purchase failed';
+  }
+  return lookUp(ATTENTION, code);
+}
 
 export const terminationText = (result: string) => lookUp(TERMINATION, result);
 export const profileText = (state: string) => lookUp(PROFILE_STATE, state);

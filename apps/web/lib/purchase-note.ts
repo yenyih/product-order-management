@@ -24,7 +24,7 @@ export function purchaseNote(order: Order, unit: Unit, purchase: Purchase): stri
 }
 
 /** What "What to do" says about one thing that needs attention, at the top of the order's page. */
-export function attentionText(order: Order, { code, explanation }: Attention) {
+export function attentionText(order: Order, { code, explanation, actions }: Attention) {
   const title = attentionTitle(code, codesOf(order));
   // "Buy again" stays, as the API allows it, but the eSIM it has reported may be this one.
   if (code === 'PURCHASE_FAILED' && hasConflict(order)) {
@@ -34,6 +34,16 @@ export function attentionText(order: Order, { code, explanation }: Attention) {
         'A purchase failed, but the provider has also reported an eSIM that may be the one for it. ' +
         'Ask the provider about that before anything more is bought.',
       asksFirst: true,
+    };
+  }
+  if (code === 'PURCHASE_FAILED' && actions.includes('retry-purchase')) {
+    return { title: attentionTitle(code), explanation, asksFirst: false };
+  }
+  if (code === 'PURCHASE_FAILED' && actions.includes('acknowledge')) {
+    return {
+      title: 'Settle it: the purchase of a cancelled eSIM failed',
+      explanation: 'Nothing was bought for it, and nothing will be. Mark this as settled.',
+      asksFirst: false,
     };
   }
   return { title, explanation, asksFirst: false };
@@ -51,6 +61,8 @@ function isSafeToAdvise(order: Order, unit: Unit, purchase: Purchase): boolean {
   return (
     latest?.id === purchase.id &&
     unit.status === 'FAILED' &&
+    // Otherwise the eSIM is cancelled or refunded.
+    unit.refundId === null &&
     unit.purchases.every(({ boughtLateAt }) => boughtLateAt === null) &&
     // The provider then reports an eSIM that may be this purchase's, though it stays failed.
     !hasConflict(order)

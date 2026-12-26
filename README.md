@@ -290,6 +290,8 @@ flowchart LR
 | Before activation | The QR code is hidden as soon as the refund is asked for. Staff see "not activated", and the full price is suggested |
 | After some days of use | Staff see the usage. The buyer's amount and the provider's credit are entered separately, and the credit can be 0 |
 | 1 of 3 | One line for one unit. The other two stay as they are |
+| Shopee cancels 1 of 3 before delivery | A unit that was never sent to the provider, or whose purchase failed, ends first and can't be bought any more. One without a known result is held and looked up, never sent again |
+| Shopee cancels 1 of 3, and all were bought | A refund opens that names no unit. Staff say which one, its QR code is hidden, and an admin settles it. Until they do, the buyer still sees those already delivered |
 
 On the website, an admin approves each refund and staff pay the buyer outside this system. On a marketplace, the platform decides and we record it. Shopee may name only the item, so staff then confirm which unit it was.
 
@@ -407,7 +409,7 @@ With ten year reports asked for at once, one was refused as busy, and order list
 - For Lazada we assume that `transaction_number` is unique, that a page with fewer than 500 rows is the last, and that `end_time` includes that day. If a cancelled item stays "Not paid" there, its order stays an estimate.
 - We don't know what Shopee answers about the money of a cancelled order.
 - The 14 days and 24 hours are our guess of how long corrections take.
-- If a refund could have been counted twice, it is flagged for staff and not corrected.
+- If a refund could have been counted twice, it is flagged for staff and not corrected. So is one that Shopee pays for a line of which it also cancelled a part: we take it to be about the other units.
 
 **Staff**
 - A website item with an unknown SKU can't be refunded before staff have identified it.

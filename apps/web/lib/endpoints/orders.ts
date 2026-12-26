@@ -168,6 +168,8 @@ export interface Item {
   unitPriceMyr: string;
   priceIsEstimate: boolean;
   quantity: number;
+  /** How many of them were cancelled while the others go on. */
+  cancelledQuantity: number;
   cancelledAt: string | null;
   finance?: Amounts | null;
   actions: OrderAction[];

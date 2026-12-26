@@ -17,6 +17,7 @@ import { useApi } from '@/lib/use-api';
 export function IdentifyDialog({ order, item }: { order: Order; item: Item }) {
   const [search, setSearch] = useState<string | null>(null);
   const [chosen, setChosen] = useState<Product | null>(null);
+  const wanted = item.quantity - item.cancelledQuantity;
   return (
     <ActionDialog
       title="Which product is this?"
@@ -31,8 +32,8 @@ export function IdentifyDialog({ order, item }: { order: Order; item: Item }) {
     >
       <p>
         The buyer ordered <strong>{item.title || 'an item without a title'}</strong> (SKU {item.sku}
-        ), {count(item.quantity, 'eSIM')} for <Money value={item.unitPriceMyr} currency="MYR" />{' '}
-        each. Once you choose, we buy {item.quantity === 1 ? 'it' : 'them'} from the provider, so
+        ), {count(wanted, 'eSIM')} for <Money value={item.unitPriceMyr} currency="MYR" />{' '}
+        each. Once you choose, we buy {wanted === 1 ? 'it' : 'them'} from the provider, so
         check the country, the data and the days.
       </p>
       <Search

@@ -10,7 +10,7 @@ import type {
 import { endedUnitFact } from '../fulfilment/purchase-attention.js';
 import { hasUnknownItem } from '../orders/held-units.js';
 import { isEnded } from '../refunds/refund-order.js';
-import { isStanding, refuseSpareCredit } from '../refunds/refund-rules.js';
+import { cancelledAlone, isStanding, refuseSpareCredit } from '../refunds/refund-rules.js';
 
 // What an order's units, purchases and refunds mean for its profit. Amounts are added up here in
 // their own currency, and turned into a profit by computeOrderFinance.
@@ -35,6 +35,8 @@ export interface FinanceItem {
   productCostUsd: Decimal | null;
   unitPriceMyr: Decimal;
   quantity: number;
+  /** How many of them were cancelled while the others go on. */
+  cancelledQuantity: number;
   /** Alone, or with its order. */
   isCancelled: boolean;
   units: FinanceUnit[];
@@ -60,6 +62,8 @@ export interface FinancePurchase {
 export interface FinanceLine {
   unitId: string | null;
   refundStatus: RefundStatus;
+  /** Of a refund that we opened for what was cancelled. */
+  isForCancellation: boolean;
   appliedAt: Date | null;
   buyerRefundMyr: Decimal | null;
   providerCreditUsd: Decimal | null;
@@ -120,8 +124,11 @@ export function unitCountsOf(item: FinanceItem) {
 }
 
 /** What was cancelled was never sold, unless a refund covers it: then the buyer had paid for it. */
-function soldUnits({ isCancelled, quantity, lines }: FinanceItem): number {
-  return isCancelled ? Math.min(lines.length, quantity) : quantity;
+function soldUnits(item: FinanceItem): number {
+  const { isCancelled, quantity, lines } = item;
+  if (isCancelled) return Math.min(lines.length, quantity);
+  const own = lines.filter((line) => line.isForCancellation).length;
+  return quantity - cancelledAlone(item, { own, others: lines.length - own });
 }
 
 const lineOf = ({ lines }: FinanceItem, unit: FinanceUnit) =>
@@ -183,7 +190,10 @@ export function unresolvedOf(order: FinanceOrder): OpenReason[] {
   const purchases = units.flatMap((unit) => unit.purchases);
   const lines = items.flatMap((item) => item.lines);
   const isMissingUnits = items.some(
-    (item) => !item.isCancelled && item.productId !== null && item.units.length < item.quantity,
+    (item) =>
+      !item.isCancelled &&
+      item.productId !== null &&
+      item.units.length < item.quantity - item.cancelledQuantity,
   );
   const open: Record<Exclude<OpenReason, `SETTLEMENT_${string}`>, boolean> = {
     UNIT_OPEN: isMissingUnits || units.some((unit) => unit.status !== 'DELIVERED' && !isEnded(unit)),

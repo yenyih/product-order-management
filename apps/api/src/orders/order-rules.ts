@@ -2,7 +2,7 @@ import type { Permission } from '../auth/permissions.js';
 import { planRetry } from '../fulfilment/retry-rules.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import type { Refusal } from '../http/refusal.js';
-import { refuseSpareCredit } from '../refunds/refund-rules.js';
+import { isForCancellation, refuseSpareCredit } from '../refunds/refund-rules.js';
 import {
   hasUnknownItem,
   hasUnnamedRefund,
@@ -30,6 +30,8 @@ export const ORDER_STATE = {
     select: {
       id: true,
       status: true,
+      externalRefundId: true,
+      requestKey: true,
       lines: {
         where: { active: true },
         select: {
@@ -102,13 +104,20 @@ export const readyUnits = (order: OrderState): string[] =>
   idsOf(unitsOf(order).filter((unit) => unit.status === 'ISSUED' && !unit.deliveryHold));
 
 /** Units that failed, but that no one wants any more. */
-export const failedAndUnwanted = ({ cancelledAt, items }: OrderState): string[] =>
-  idsOf(
-    items
-      .filter((item) => cancelledAt ?? item.cancelledAt)
-      .flatMap(({ units }) => units)
-      .filter(({ status }) => status === 'FAILED'),
+export function failedAndUnwanted({ cancelledAt, items, refunds }: OrderState): string[] {
+  // Of an item that goes on, those that a refund for its cancelled part names.
+  const cancelled = new Set(
+    refunds.filter(isForCancellation).flatMap(({ lines }) => lines.map(({ unitId }) => unitId)),
   );
+  return idsOf(
+    items.flatMap((item) =>
+      item.units.filter(
+        ({ id, status }) =>
+          status === 'FAILED' && ((cancelledAt ?? item.cancelledAt) !== null || cancelled.has(id)),
+      ),
+    ),
+  );
+}
 
 const CANCELLED = { code: 'ORDER_CANCELLED', message: 'This order is cancelled' };
 /** One that was rejected or withdrawn doesn't count. */

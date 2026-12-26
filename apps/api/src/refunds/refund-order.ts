@@ -28,7 +28,10 @@ export interface ItemState {
   title: string;
   sku: string;
   productId: string | null;
+  /** As ordered. */
   quantity: number;
+  /** How many of them the marketplace cancelled while the others go on. */
+  cancelledQuantity: number;
   /** What the buyer paid for each unit. */
   unitPriceMyr: string;
   isCancelled: boolean;
@@ -87,6 +90,7 @@ export async function readRefundOrder(tx: Tx, orderId: string): Promise<RefundOr
       sku: item.sku,
       productId: item.productId,
       quantity: item.quantity,
+      cancelledQuantity: item.cancelledQuantity,
       unitPriceMyr: toText(item.unitPriceMyr),
       isCancelled: order.cancelledAt !== null || item.cancelledAt !== null,
     })),

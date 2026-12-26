@@ -172,8 +172,9 @@ export class RefundService {
 
   /**
    * After an order or some of its items were cancelled, in the same transaction. Opens a refund for
-   * what we had asked the provider for: `unitIds`, and all units that aren't cancelled. The caller
-   * refreshes the order's status, with the codes that follow from what this returns.
+   * what we had asked the provider for: `unitIds`, and all units that aren't cancelled. Of an item
+   * of which only some units were cancelled, as many end as that: see `RefundWork.coverCancelled`.
+   * The caller refreshes the order's status, with the codes that follow from what this returns.
    */
   async openForCancellation(tx: Tx, orderId: string, unitIds: string[]): Promise<SavedRefunds> {
     const work = (await RefundWork.start(tx, this.services, orderId, null))!;

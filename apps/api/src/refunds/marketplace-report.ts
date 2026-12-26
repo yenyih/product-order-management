@@ -2,7 +2,7 @@ import { money, toText } from '@esim/domain';
 import type { NormalisedRefund } from '../channels/channel-adapter.js';
 import { type NewReason, raise } from '../orders/order-status.js';
 import type { ItemState, LineState, RefundOrder, RefundState } from './refund-order.js';
-import { freeUnits, linesOf, suggestFor, unitOf } from './refund-rules.js';
+import { freeUnits, linesByOrigin, linesOf, suggestFor, unitOf } from './refund-rules.js';
 import type { RefundWork } from './refund-work.js';
 
 /** What the report says about one item. */
@@ -104,7 +104,11 @@ export async function applyReport(
   const isNewlyPaid =
     status === 'REFUNDED' && (refund.status === 'REQUESTED' || refund.decidedById !== null || isGrowing);
   const isUnsure =
-    isNewlyPaid && wanted.some(({ item }) => ownLines(order, item).some((line) => line.appliedAt));
+    isNewlyPaid &&
+    wanted.some(({ item }) =>
+      // Of an item that goes on, it may be the cancelled units that it pays for.
+      linesByOrigin(order, item.id).own.some((line) => line.appliedAt || !item.isCancelled),
+    );
   refund.reportedAt = readAt;
   if (status === 'REFUNDED' && refund.status === 'REQUESTED') {
     const { now } = work;
@@ -171,36 +175,35 @@ const firstSeen = ({ order }: RefundWork, { externalRefundId }: NormalisedRefund
   reason: `Reported by ${order.channel === 'SHOPEE' ? 'Shopee' : 'Lazada'}`,
 });
 
-/** What an admin has settled counts first, as the marketplace may just not know of it yet. */
+/**
+ * What an admin has settled counts first, as the marketplace may just not know of it yet. If only a
+ * part of the item was cancelled, the refund is about units that the buyer still wanted first.
+ */
 function partOf(order: RefundOrder, known: RefundState | undefined, wanted: Wanted): Part {
   const { item, quantity } = wanted;
   const has = known ? linesOf(order, known).filter((line) => line.orderItemId === item.id) : [];
   const count = Math.max(quantity - has.length, 0);
-  const own = ownLines(order, item);
-  const settled = leastUsed(order, own.filter((line) => line.appliedAt !== null), count);
+  const { own, others } = linesByOrigin(order, item.id);
+  const stillWanted = item.isCancelled ? 0 : item.quantity - item.cancelledQuantity;
+  const fromOwn = Math.max(count - Math.max(stillWanted - others.length, 0), 0);
+  const settled = leastUsed(order, own.filter((line) => line.appliedAt !== null), fromOwn);
   const open = leastUsed(
     order,
     own.filter((line) => line.appliedAt === null),
-    count - settled.length,
+    fromOwn - settled.length,
   );
   return { ...wanted, settled, open, missing: count - settled.length - open.length };
 }
 
-/** The lines of an item in refunds that we opened when it was cancelled. All of them name a unit. */
-function ownLines(order: RefundOrder, item: ItemState): LineState[] {
-  const own = new Set(
-    order.refunds.filter((r) => r.externalRefundId === null && r.requestKey === null).map((r) => r.id),
-  );
-  return order.lines.filter(
-    (line) => line.active && line.orderItemId === item.id && own.has(line.refundId),
-  );
-}
-
-/** Up to `count` of the lines. All units of a cancelled item are off, so any of them would do. */
+/**
+ * Up to `count` of the lines. All units of a cancelled item are off, so any of them would do. Those
+ * that don't name one yet come first, as nobody has decided anything about them.
+ */
 function leastUsed(order: RefundOrder, lines: LineState[], count: number): LineState[] {
+  const unnamed = lines.filter(({ unitId }) => unitId === null).slice(0, count);
   const units = order.units.filter(({ id }) => lines.some(({ unitId }) => unitId === id));
-  const unitIds = suggestFor(units, count);
-  return lines.filter(({ unitId }) => unitIds.includes(unitId!));
+  const unitIds = suggestFor(units, count - unnamed.length);
+  return [...unnamed, ...lines.filter(({ unitId }) => unitId !== null && unitIds.includes(unitId))];
 }
 
 /**

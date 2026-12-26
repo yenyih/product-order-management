@@ -22,8 +22,8 @@ const ATTENTION: Record<AttentionReason, { explanation: string; settledBy: Order
   },
   CANCELLED_AFTER_PURCHASE: {
     explanation:
-      'The order or an item was cancelled after we had asked the provider for its eSIMs. They are on hold, ' +
-      'and a refund was opened for them. Settle that refund.',
+      'The order, an item or a part of one was cancelled after we had asked the provider for its eSIMs. ' +
+      'A refund was opened for them, and those it names are on hold. Settle that refund.',
     settledBy: [],
   },
   PAID_AFTER_CANCEL: {
@@ -34,7 +34,7 @@ const ATTENTION: Record<AttentionReason, { explanation: string; settledBy: Order
   },
   PURCHASE_FAILED: {
     explanation:
-      'The provider sold us no eSIM for a unit. Buy again, or acknowledge it if the item is cancelled.',
+      'The provider sold us no eSIM for a unit. Buy again, or acknowledge it if the eSIM is cancelled.',
     settledBy: ['retry-purchase', 'acknowledge'],
   },
   LATE_PURCHASE: {
@@ -92,8 +92,8 @@ const ATTENTION: Record<AttentionReason, { explanation: string; settledBy: Order
   },
   REFUND_NEEDS_UNIT: {
     explanation:
-      'The marketplace refunds some of the eSIMs of an item, but does not say which. Those not delivered ' +
-      'yet wait. Open the refund and confirm its units.',
+      'The marketplace refunds or has cancelled some of the eSIMs of an item, but does not say which. ' +
+      'Those not delivered yet wait. Open the refund and confirm its units.',
     settledBy: [],
   },
   ACTIVATED_AFTER_REFUND: {

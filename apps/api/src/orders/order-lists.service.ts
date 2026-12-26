@@ -78,6 +78,7 @@ const detailSelect = (withCosts: boolean) =>
         unitPriceMyr: true,
         priceIsEstimate: true,
         quantity: true,
+        cancelledQuantity: true,
         product: { select: { productCode: true } },
         units: {
           ...ORDER_STATE.items.select.units,
@@ -226,6 +227,7 @@ export class OrderLists {
         unitPriceMyr: toText(item.unitPriceMyr),
         priceIsEstimate: item.priceIsEstimate,
         quantity: item.quantity,
+        cancelledQuantity: item.cancelledQuantity,
         cancelledAt: item.cancelledAt,
         ...(finances && {
           finance: itemFinanceView(finances.find(({ orderItemId }) => orderItemId === item.id)),

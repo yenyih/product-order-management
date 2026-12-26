@@ -19,7 +19,7 @@ const order = ({ units = [unit()], ...state }: Record<string, unknown> = {}) =>
     cancelledAt: null,
     channelConfirmedAt: null,
     attention: [],
-    items: [{ quantity: (units as Unit[]).length, cancelledAt: null, units }],
+    items: [{ quantity: (units as Unit[]).length, cancelledQuantity: 0, cancelledAt: null, units }],
     ...state,
   }) as unknown as Order;
 
@@ -38,7 +38,7 @@ const held = () =>
     units: [unit({ status: 'PENDING', isOnHold: true, purchases: [] })],
   });
 const unpaid = () => order({ status: 'PENDING_PAYMENT', paidAt: null, finance: null, units: [] });
-const short = () => lazada({ items: [{ quantity: 2, cancelledAt: null, units: [unit()] }] });
+const short = () => lazada({ items: [{ quantity: 2, cancelledQuantity: 0, cancelledAt: null, units: [unit()] }] });
 const toSend = (code: string) =>
   order({ units: [unit({ status: 'ISSUED' })], attention: attention(code) });
 
@@ -51,6 +51,10 @@ describe('whether something is on its way', () => {
     ['a message being sent', one({ deliveries: [{ status: 'PENDING' }] })],
     ['an ending of an eSIM', one({ termination: { isOpen: true } })],
     ['telling the marketplace', lazada()],
+    [
+      'telling it about what is left of a line',
+      lazada({ items: [{ quantity: 2, cancelledQuantity: 1, cancelledAt: null, units: [unit()] }] }),
+    ],
     ['the first figures', order({ finance: null })],
     ['figures from before the delivery', order({ finance: figures('UNIT_OPEN') })],
     ['figures from before the outcome', order({ finance: figures('PURCHASE_OPEN') })],

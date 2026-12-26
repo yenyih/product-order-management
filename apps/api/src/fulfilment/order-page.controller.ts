@@ -81,6 +81,7 @@ export class OrderPageController {
   private rowsOf(tokenHash: string): Promise<Row[]> {
     return this.db.$queryRaw<Row[]>`
       SELECT i.id AS "itemId", i."titleSnapshot" AS title, i.quantity,
+             i."cancelledQuantity",
              COALESCE(o."cancelledAt", i."cancelledAt") IS NOT NULL AS "isCancelled",
              u.status::text AS status,
              u."deliveryHold" AS "isHeld", p."qrCode"
@@ -97,6 +98,7 @@ interface Row {
   itemId: string;
   title: string;
   quantity: number;
+  cancelledQuantity: number;
   isCancelled: boolean;
   /** Null, as are the two below, for an item without units. */
   status: UnitStatus | null;
@@ -105,15 +107,19 @@ interface Row {
 }
 
 function itemOf(rows: Row[]): OrderPage['items'][number] {
-  const { title, quantity, isCancelled } = rows[0]!;
+  const { title, quantity, cancelledQuantity, isCancelled } = rows[0]!;
   const units = rows.flatMap(({ status, isHeld, qrCode }) => {
     if (status === null) return [];
     const shown = buyerStatus(status, isHeld!);
     return [{ status: shown, qrCode: shown === 'ready' ? qrCode : null }];
   });
-  // Units that are still to be added, as for an unknown SKU.
-  const missing = Array.from({ length: quantity - units.length }, () => ({
-    status: isCancelled ? ('cancelled' as const) : ('preparing' as const),
+  // Units that are still to be added, as for an unknown SKU, and those cancelled before that.
+  const count = quantity - units.length;
+  const missing = Array.from({ length: count }, (_, index) => ({
+    status:
+      isCancelled || index >= count - cancelledQuantity
+        ? ('cancelled' as const)
+        : ('preparing' as const),
     qrCode: null,
   }));
   return { title, units: [...units, ...missing] };

@@ -1,0 +1,14 @@
+[
+  {"channel":"WEBSITE","id":"SAMPLE-1","daysAgo":26,"productCode":"A-0047-ES-AU-K7-MQ-D-4D/60D-1GB","quantity":1},
+  {"channel":"WEBSITE","id":"SAMPLE-2","daysAgo":24,"productCode":"A-0021-ES-AU-ab2-D-5D/60D-1GB","quantity":1,"refund":{"id":"SAMPLE-2-R","daysAgo":23,"units":1,"usage":"NOT_ACTIVATED","creditUsd":"2.94"}},
+  {"channel":"WEBSITE","id":"SAMPLE-3","daysAgo":22,"productCode":"A-0058-ES-AU-ab2-D-5D/60D-Unlimited","quantity":1,"refund":{"id":"SAMPLE-3-R","daysAgo":18,"units":1,"usage":"USED","buyerMyr":"30.00","creditUsd":"0"}},
+  {"channel":"WEBSITE","id":"SAMPLE-4","daysAgo":9,"productCode":"A-0047-ES-AU-K7-MQ-D-4D/60D-1GB","quantity":3,"refund":{"id":"SAMPLE-4-R","daysAgo":8,"units":1,"usage":"NOT_ACTIVATED","creditUsd":null}},
+  {"channel":"SHOPEE","id":"SAMPLESHP1","daysAgo":27,"productCode":"A-0136-ES-AU-ab2-D-5D/60D-1GB","quantity":1},
+  {"channel":"SHOPEE","id":"SAMPLESHP2","daysAgo":25,"productCode":"A-0047-ES-AU-K7-MQ-D-4D/60D-1GB","quantity":1,"refund":{"id":"RSAMPLESHP2","daysAgo":24,"units":1,"usage":"NOT_ACTIVATED","creditUsd":"2.88"}},
+  {"channel":"SHOPEE","id":"SAMPLESHP3","daysAgo":11,"productCode":"A-0021-ES-AU-ab2-D-5D/60D-1GB","quantity":1,"refund":{"id":"RSAMPLESHP3","daysAgo":5,"units":1,"usage":"USED","creditUsd":"0"}},
+  {"channel":"SHOPEE","id":"SAMPLESHP4","daysAgo":23,"productCode":"A-0093-ES-AU-K7-D-7D/60D-1GB","quantity":3,"refund":{"id":"RSAMPLESHP4","daysAgo":20,"units":1,"usage":"NOT_ACTIVATED","creditUsd":"5.40"}},
+  {"channel":"LAZADA","id":"300000000000001","daysAgo":28,"productCode":"A-0058-ES-AU-ab2-D-5D/60D-Unlimited","quantity":1},
+  {"channel":"LAZADA","id":"300000000000002","daysAgo":26,"productCode":"A-0093-ES-AU-K7-D-7D/60D-1GB","quantity":1,"refund":{"id":"310000000000002","daysAgo":25,"units":1,"usage":"NOT_ACTIVATED","creditUsd":"5.40"}},
+  {"channel":"LAZADA","id":"300000000000003","daysAgo":21,"productCode":"A-0047-ES-AU-K7-MQ-D-4D/60D-1GB","quantity":1,"refund":{"id":"310000000000003","daysAgo":17,"units":1,"usage":"USED","creditUsd":null}},
+  {"channel":"LAZADA","id":"300000000000004","daysAgo":24,"productCode":"A-0021-ES-AU-ab2-D-5D/60D-1GB","quantity":3,"refund":{"id":"310000000000004","daysAgo":22,"units":1,"usage":"NOT_ACTIVATED","creditUsd":"2.94"}}
+]

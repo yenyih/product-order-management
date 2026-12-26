@@ -128,7 +128,7 @@ describe('OutboxService', () => {
 describe('OutboxRelay', () => {
   it.each<[OutboxType, string]>([
     ['inbound.received', 'orders'],
-    ['order.fetch', 'orders'],
+    ['order.fetch', 'fetches'],
     ['purchase.requested', 'purchases'],
     ['purchase.check', 'lookups'],
     ['esim.issued', 'delivery'],
@@ -271,6 +271,41 @@ describe('OutboxRelay', () => {
     });
     await worker.relay.reportUnknownTypes();
     expect(error).toHaveBeenCalledExactlyOnceWith('Unknown event types: a.future, b.future');
+  });
+});
+
+describe('fetching from a marketplace', () => {
+  it('does not hold up webhooks, however long it takes', async () => {
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    let waiting = 0;
+    worker.handlers.registerHandler('order.fetch', async () => {
+      waiting += 1;
+      await answered;
+    });
+    const handled = record('inbound.received');
+    await addTyped('order.fetch', ...numbered(20));
+    worker.app.get(OutboxWorker).start();
+    try {
+      // As many as run at once.
+      await vi.waitFor(() => expect(waiting).toBe(5), 10_000);
+      await addTyped('inbound.received', 'webhook');
+      await vi.waitFor(() => expect(handled).toEqual(['webhook']), 10_000);
+      expect(waiting).toBe(5);
+    } finally {
+      answer();
+    }
+    await vi.waitFor(() => expect(waiting).toBe(20), 10_000);
+  });
+
+  it('is also done for jobs that wait in the queue where they were before', async () => {
+    const calls = record('order.fetch');
+    const before = worker.queues.all.find(({ name }) => name === 'orders')!;
+    const [now, later] = ['SHOPEE:ORDER:1', 'SHOPEE:ORDER:2'];
+    await before.add('order.fetch', { entityId: now! }, { jobId: 'old-1' });
+    await before.add('order.fetch', { entityId: later! }, { jobId: 'old-2', delay: 60_000 });
+    await worker.runAllJobs();
+    expect(calls.sort()).toEqual([now, later]);
   });
 });
 

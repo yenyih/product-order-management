@@ -1,12 +1,12 @@
 export const QUEUE_NAMES = [
   'orders',
+  'fetches',
   'purchases',
   'lookups',
   'delivery',
   'prices',
   'refunds',
   'settlements',
-  'catalogue',
 ] as const;
 export type QueueName = (typeof QUEUE_NAMES)[number];
 
@@ -24,7 +24,8 @@ export type OutboxType =
 
 export const QUEUE_OF: Record<OutboxType, QueueName> = {
   'inbound.received': 'orders',
-  'order.fetch': 'orders',
+  // On its own, so that a marketplace that doesn't answer can't hold up the provider's webhooks.
+  'order.fetch': 'fetches',
   'purchase.requested': 'purchases',
   // On its own, so that lookups don't use up the limit on purchases.
   'purchase.check': 'lookups',

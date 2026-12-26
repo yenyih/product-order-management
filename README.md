@@ -259,7 +259,8 @@ flowchart LR
 
 | Queue | Work |
 |---|---|
-| `orders` | handle webhooks, fetch marketplace orders and refunds |
+| `orders` | handle webhooks |
+| `fetches` | fetch marketplace orders and refunds. On its own, so that a slow marketplace can't hold up the provider's webhooks |
 | `purchases` | buy one eSIM, at most 10 a second over all workers |
 | `lookups` | ask the provider about a purchase without a result |
 | `delivery` | send the link, tell the marketplace |

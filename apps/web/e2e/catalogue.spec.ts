@@ -56,3 +56,22 @@ test('Finance sees the costs, and that a check has failed', async ({ page }) => 
   await expect(page.getByRole('button', { name: 'Check now' })).toHaveCount(0);
   await sql(`UPDATE "SyncCursor" SET "failedAt" = NULL WHERE source = 'PROVIDER:PRODUCTS'`);
 });
+
+test('Operations finds what Shopee still sells and the provider does not', async ({ page }) => {
+  const product = `WHERE raw->>'productName' LIKE '%Vietnam 5GB/5 Days%'`;
+  await sql(`UPDATE "ProviderProduct" SET "onSale" = false ${product}`);
+  try {
+    await logIn(page, 'operations');
+    await page.getByRole('link', { name: 'Dashboard', exact: true }).click();
+    await page.getByRole('link', { name: /product on Shopee is no longer sold by the provider/ }).click();
+    const rows = page.getByRole('row');
+    await expect(rows).toHaveCount(2);
+    await expect(rows.nth(1)).toContainText('Off sale');
+    await rows.nth(1).getByRole('link').click();
+    const warning = page.getByRole('region', { name: 'No longer sold by the provider' });
+    await expect(warning).toContainText('5GB, 5 Days');
+    await expect(warning).toContainText('Archive this listing');
+  } finally {
+    await sql(`UPDATE "ProviderProduct" SET "onSale" = true ${product}`);
+  }
+});

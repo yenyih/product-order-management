@@ -194,8 +194,15 @@ describe('a missing product', () => {
     // Staff may run it more often than once a day.
     expect((await admin.post('/admin/catalogue/sync')).status).toBe(200);
     expect((await product('1GB/4d')).onSale).toBe(true);
+    await db.auditLog.deleteMany();
     await runAt(25 * HOUR);
     expect((await product('1GB/4d')).onSale).toBe(false);
+    // Marketplaces go on selling it, so staff have to know.
+    expect(await db.auditLog.findMany()).toMatchObject([
+      { actorId: null, action: 'catalogue.sync', after: { delisted: 1, costChanged: 0 } },
+    ]);
+    await runAt(50 * HOUR);
+    expect(await db.auditLog.count()).toBe(1);
   });
 
   it('starts from the beginning once it was back', async () => {

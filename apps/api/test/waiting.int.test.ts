@@ -34,6 +34,7 @@ const waiting = async (role: Role) => {
     listingsOverLimit: number;
     listingProblems: number;
     failedImports: number;
+    productsOffSale: Record<string, number>;
     pricesNotTaken: Record<string, number>;
     pricesBelowCost: Record<string, number>;
   };
@@ -53,6 +54,7 @@ describe('GET /admin/waiting', () => {
       listingsOverLimit: 0,
       listingProblems: 0,
       failedImports: 0,
+      productsOffSale: { SHOPEE: 0, LAZADA: 0 },
       pricesNotTaken: { SHOPEE: 0, LAZADA: 0 },
       pricesBelowCost: { WEBSITE: 0, SHOPEE: 0, LAZADA: 0 },
     });
@@ -84,6 +86,21 @@ describe('GET /admin/waiting', () => {
     await db.listingVariation.update({ where: { id: variationId }, data: { pushStatus: 'FAILED' } });
     // Not of a listing that sells: that is no price that buyers wait for.
     await db.listingVariation.updateMany({ where: { listingId: draft.id }, data: { pushStatus: 'FAILED' } });
+    // The provider stops selling two products of a live listing on Shopee. One of them is also in a
+    // live listing on Lazada, the other in none there. Neither counts for a draft or an old listing.
+    const [taken, other] = ['1GB/5d', '1GB/6d'].map(prices.productId);
+    await db.providerProduct.updateMany({
+      where: { id: { in: [taken!, other!] } },
+      data: { onSale: false },
+    });
+    await db.listingVariation.updateMany({
+      where: { channel: 'LAZADA', productId: other! },
+      data: { active: false },
+    });
+    await db.providerProduct.updateMany({
+      where: { variations: { some: { listingId: draft.id } } },
+      data: { onSale: false },
+    });
     // It costs MYR 75.92.
     await overrider(staff.ADMIN, prices)({ '3GB/12d': '70.00' }, { confirmBelowCost: true });
     // After that, as a new price decides anew about it.
@@ -98,6 +115,7 @@ describe('GET /admin/waiting', () => {
       listingsOverLimit: 1,
       listingProblems: 1,
       failedImports: 1,
+      productsOffSale: { SHOPEE: 2, LAZADA: 1 },
       pricesNotTaken: { SHOPEE: 1, LAZADA: 0 },
       pricesBelowCost: { WEBSITE: 0, SHOPEE: 1, LAZADA: 0 },
     });
@@ -107,6 +125,10 @@ describe('GET /admin/waiting', () => {
       listingsOverLimit: await listed('/admin/listings', { breach: true }),
       listingProblems: await listed('/admin/listings', { marketplace: 'FAILED' }),
       failedImports: await listed('/admin/marketplace-fetches', {}),
+      productsOffSale: {
+        SHOPEE: await listed('/admin/products', { channel: 'SHOPEE', unlisted: false, onSale: false }),
+        LAZADA: await listed('/admin/products', { channel: 'LAZADA', unlisted: false, onSale: false }),
+      },
       pricesNotTaken: {
         SHOPEE: await listed('/admin/prices', { channel: 'SHOPEE', pushStatus: 'FAILED' }),
         LAZADA: await listed('/admin/prices', { channel: 'LAZADA', pushStatus: 'FAILED' }),

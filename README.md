@@ -386,6 +386,7 @@ With ten year reports asked for at once, one was refused as busy, and order list
 - **Publishing to a real shop isn't ready:** category, brand, pictures and logistics are placeholders.
 - If a webhook is lost for an order that succeeded late, after a newer attempt was sent, we never hear of the first. The buyer still gets one eSIM, but we may have paid for two.
 - A listing that is live on a marketplace can change only its title. For other changes, archive it first and publish a new one; the products are off sale for a short time.
+- **A product that the provider stops selling stays on sale at the marketplace** until its listing is archived and published again without it. The website hides it at once. The dashboard counts such products, and the listing's page names them.
 - Shopee gives no email address, so the link goes through its chat, which may block links. Staff can then send it themselves.
 - This Compose file is for one machine. In public, the web app needs HTTPS, because its cookie is `Secure`. Chrome and Firefox accept it on `http://localhost`, Safari doesn't.
 - Whoever reaches the API's port directly can make up the address by which failed logins are counted. Keep it private. Webhooks need a way in through a proxy, which should limit their number, and must not log query strings or paths under `/order/`.
@@ -432,7 +433,8 @@ With ten year reports asked for at once, one was refused as busy, and order list
 
 1. Try the adapters in the sandbox of a real shop: categories, pictures, digital delivery, refund messages.
 2. Send real email, and add monitoring, alerts and backups.
-3. Change the variations of a live listing.
-4. Let staff mark an archived item as checked by hand.
-5. Name the related listings in a listing's description.
-6. Profit by month, and a daily summary table once a year's report gets slow.
+3. Set the stock of a product to 0 at the marketplaces once the provider stops selling it.
+4. Change the variations of a live listing.
+5. Let staff mark an archived item as checked by hand.
+6. Name the related listings in a listing's description.
+7. Profit by month, and a daily summary table once a year's report gets slow.

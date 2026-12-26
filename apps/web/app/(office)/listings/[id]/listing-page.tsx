@@ -17,6 +17,7 @@ import { useCan } from '@/lib/permissions';
 import { useApi } from '@/lib/use-api';
 import { ListingBuilder } from '../listing-builder';
 import { ListingState } from '../listing-state';
+import { OffSaleProducts } from './off-sale';
 import { PriceTroubles } from './price-troubles';
 import { TitleForm } from './title-form';
 import { WholeListing } from './whole-listing';
@@ -135,6 +136,7 @@ function Standing({ listing, looking }: { listing: Listing; looking: Looking }) 
           ) : (
             <p className="text-muted">This page looks again every few seconds, for 10 minutes.</p>
           ))}
+        <OffSaleProducts listing={listing} canEdit={canEdit} />
         <PriceTroubles listing={listing} canEdit={canEdit} />
         <Facts
           facts={[

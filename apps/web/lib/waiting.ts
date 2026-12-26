@@ -15,7 +15,7 @@ export interface WaitingLine {
 export function waitingFor(waiting: Waiting): WaitingLine[] {
   const line = (number: number, one: string, many: string, href: string) =>
     number > 0 ? [{ number, text: number === 1 ? one : many, href }] : [];
-  const { pricesNotTaken, pricesBelowCost } = waiting;
+  const { productsOffSale, pricesNotTaken, pricesBelowCost } = waiting;
   return [
     ...line(
       waiting.orders,
@@ -29,6 +29,14 @@ export function waitingFor(waiting: Waiting): WaitingLine[] {
       'import from a marketplace failed',
       'imports from a marketplace failed',
       '/failed-imports',
+    ),
+    ...(Object.keys(productsOffSale) as (keyof typeof productsOffSale)[]).flatMap((channel) =>
+      line(
+        productsOffSale[channel],
+        `product on ${CHANNELS[channel]} is no longer sold by the provider`,
+        `products on ${CHANNELS[channel]} are no longer sold by the provider`,
+        `/catalogue?channel=${channel}&unlisted=false&onSale=false`,
+      ),
     ),
     ...line(
       waiting.listingProblems,

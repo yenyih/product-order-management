@@ -128,9 +128,11 @@ export class CatalogueSync {
         const effects = await this.pricing.onCostChange(tx, repriced);
         const read = { products: products.length, rejected: rejected.length };
         const found = { ...read, ...result, ...effects };
-        // The daily run is recorded only if staff have to know what it did to costs and prices.
+        // The daily run is recorded only if staff have to know what it did: to costs and prices, or
+        // that marketplaces may go on selling what we can't buy any more.
         const hasEffect =
           repriced.length > 0 ||
+          result.delisted > 0 ||
           effects.breached > 0 ||
           Object.values(effects.belowCost).some((count) => count > 0);
         if (actorId || hasEffect) {

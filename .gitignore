@@ -10,3 +10,6 @@ playwright-report/
 apps/api/src/generated/
 *.tsbuildinfo
 next-env.d.ts
+# Written by `next dev`.
+apps/web/AGENTS.md
+apps/web/CLAUDE.md

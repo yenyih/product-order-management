@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { ChannelsModule, ChannelAdapters } from '../channels/channels.module.js';
 import { MalformedPushError, type Marketplace } from '../channels/channel-adapter.js';
 import { MarketplaceFetches } from '../channels/marketplace-fetches.js';
+import { reasonOf } from '../channels/try-later.js';
 import { Clock, ClockModule, isLikelyTime } from '../clock.js';
 import { PrismaService } from '../db/prisma.service.js';
 import {
@@ -138,7 +139,9 @@ export class InboundHandler implements OnModuleInit {
           : this.readPush(event.source, event.payload);
     } catch (error) {
       if (age < GIVE_UP_AFTER_MS) throw error;
-      this.logger.error(`Inbound event ${eventId} still fails after 24 hours, and is given up`);
+      this.logger.error(
+        `Inbound event ${eventId} still fails after 24 hours, and is given up: ${reasonOf(error)}`,
+      );
       return this.finish(eventId, now, ['GAVE_UP']);
     }
 

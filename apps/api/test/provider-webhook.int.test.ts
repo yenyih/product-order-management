@@ -1200,7 +1200,9 @@ it('an event that can never be handled ends after 24 hours', async () => {
   expect(await db.inboundEvent.findMany()).toMatchObject([
     { processedAt: new Date(now), error: 'GAVE_UP' },
   ]);
-  expect(logs.error).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(id));
+  expect(logs.error).toHaveBeenCalledExactlyOnceWith(
+    expect.stringMatching(new RegExp(`${id} .*given up: broken$`)),
+  );
 });
 
 describe('reconciliation', () => {

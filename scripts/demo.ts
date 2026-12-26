@@ -446,9 +446,16 @@ async function main(): Promise<void> {
 }
 
 /** Undoes what the demo has changed for good, if it ends too early. */
-let restore: (() => Promise<unknown>) | undefined;
+let restore: (() => Promise<{ status: number }>) | undefined;
 async function tidyUp(): Promise<void> {
-  await Promise.allSettled([restore?.(), control('_scenario/clear')]);
+  const [price] = await Promise.allSettled([restore?.(), control('_scenario/clear')]);
+  // The API answers to a price that it doesn't take, which is no error here.
+  const isBack = price.status === 'fulfilled' && (price.value?.status ?? 200) === 200;
+  if (isBack) return;
+  console.error(
+    `WARNING: the price of ${CHINA} on Shopee could not be restored. Set it in Prices, or run the ` +
+      'demo again: it takes its own prices away.',
+  );
 }
 const stop = () => void tidyUp().then(() => process.exit(130));
 process.once('SIGINT', stop);

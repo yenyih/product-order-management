@@ -342,9 +342,9 @@ The browser tests build everything and start a system of their own in Docker. On
 
 | Tests | Number | Cover |
 |---|---|---|
-| Unit | 871 | grouping within all limits, rounding, prices, profit, the signature with the provider's own example |
-| Integration | 1,770 | repeated and simultaneous orders and webhooks, time-outs, late results, all refund cases on every channel, settlements, price pushes, roles, and that 1 row and 50 rows take the same number of queries |
-| Browser | 127 | each screen and action of the back office, and the buyer's page |
+| Unit | 875 | grouping within all limits, rounding, prices, profit, the signature with the provider's own example |
+| Integration | 1,812 | repeated and simultaneous orders and webhooks, time-outs, late results, all refund cases on every channel, settlements, price pushes, roles, and that 1 row and 50 rows take the same number of queries |
+| Browser | 131 | each screen and action of the back office, and the buyer's page |
 
 `pnpm perf:check` measures the SQL with 500,000 order items. It needs the `postgres` service from above, or another PostgreSQL in `PERF_DATABASE_URL`, makes a database of its own there, and deletes it afterwards. The slowest query of daily work, a report with one day of 20,000 orders, took 92 ms. A report over a year took up to 698 ms.
 
@@ -426,6 +426,7 @@ With ten year reports asked for at once, one was refused as busy, and order list
 - Stop the API and the worker before a migration, as under [Start](#start).
 - The limits on parallel reports and price changes are for each API process.
 - The report by destination over a very busy day has little room below 100 ms.
+- `pnpm audit` names `effect` and `mysql2`, both brought in by Prisma 7.10.1's command line, which only the `migrate` image has.
 - The mocks forget everything when they restart.
 
 </details>

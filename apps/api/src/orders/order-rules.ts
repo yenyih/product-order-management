@@ -253,6 +253,7 @@ export type OrderAction =
   | 'resend-delivery'
   | 'buyer-email'
   | 'page-link'
+  | 'new-page-link'
   | 'mark-sent'
   | 'retry-confirmation'
   | 'record-credit'
@@ -292,6 +293,7 @@ export function orderActions(order: OrderState): OrderAction[] {
     'resend-delivery': !refuseResending(order),
     'buyer-email': !refuseChangingEmail(order),
     'page-link': true,
+    'new-page-link': true,
     'mark-sent': !refuseMarkingSent(order),
     'retry-confirmation': !refuseConfirming(order),
     'record-credit': unitsOf(order).some((unit) =>

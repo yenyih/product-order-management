@@ -342,6 +342,8 @@ model Order {
   channelConfirmedAt DateTime?   @db.Timestamptz(3)
   /// Hash of the order page token. The token itself is never stored.
   accessTokenHash    String?     @unique
+  /// Part of that token. It rises to end the link.
+  pageLinkVersion    Int         @default(0)
   /// Codes of what staff have to look at, separated by commas.
   attentionReason    String?
   createdAt          DateTime    @default(now()) @db.Timestamptz(3)

@@ -281,7 +281,7 @@ flowchart LR
 | A confirmed failure, such as low balance | Staff start a new attempt with a new key, after a look-up of the old ones |
 | Two eSIMs after all | One is delivered, the other is kept and flagged, so that staff can claim a credit |
 
-**Delivery.** The buyer gets a link to a page, by email or by marketplace chat. The QR code itself is never sent, so it can still be hidden. It is stored with the purchase of its unit, and stays out of logs and the audit log.
+**Delivery.** The buyer gets a link to a page, by email or by marketplace chat. The QR code itself is never sent, so it can still be hidden. If the link has reached someone else, staff end it and get a new one; correcting the buyer's address does that by itself. The QR code is stored with the purchase of its unit, and stays out of logs and the audit log.
 
 ## Refunds and profit
 

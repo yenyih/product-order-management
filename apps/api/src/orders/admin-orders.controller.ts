@@ -163,6 +163,13 @@ export class AdminOrdersController {
     return this.actions.getPageLink(orderId, staff.id);
   }
 
+  @Post(':id/new-page-link')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('orders.manage')
+  newPageLink(@CurrentUser() staff: CurrentStaff, @Param('id', { schema: id }) orderId: string) {
+    return this.actions.renewPageLink(orderId, staff.id);
+  }
+
   @Post(':id/buyer-email')
   @HttpCode(HttpStatus.OK)
   @RequirePermission('orders.manage')

@@ -186,6 +186,7 @@ describe('every admin route', () => {
     ['post', 'orders/resend-deliveries', ['ADMIN', 'OPERATIONS']],
     ['post', 'orders/ID/mark-sent', ['ADMIN', 'OPERATIONS']],
     ['post', 'orders/ID/page-link', ['ADMIN', 'OPERATIONS']],
+    ['post', 'orders/ID/new-page-link', ['ADMIN', 'OPERATIONS']],
     ['post', 'orders/ID/buyer-email', ['ADMIN', 'OPERATIONS']],
     ['post', 'orders/ID/acknowledge', ['ADMIN', 'OPERATIONS']],
     ['post', 'orders/ID/retry-confirmation', ['ADMIN', 'OPERATIONS']],
@@ -784,6 +785,106 @@ describe('a link that staff send', () => {
   });
 });
 
+describe('ending the link', () => {
+  const pageAt = (url: string) => admin.get(`/v1/order-page/${url.split('/').at(-1)}`);
+  const linkOf = async (id: string) => (await act(`orders/${id}/page-link`)).body.url as string;
+  const renew = async (id: string) => {
+    const { status, body } = await act(`orders/${id}/new-page-link`);
+    expect(status).toBe(200);
+    return body.url as string;
+  };
+  const isEnded = async (url: string) => {
+    const [ended, unknown] = [await pageAt(url), await pageAt(`x/${'A'.repeat(43)}`)];
+    expect(ended.status).toBe(404);
+    // Nothing tells that there was an order.
+    expect(ended.body).toEqual(unknown.body);
+  };
+
+  it('by hand gives another one, and the old one answers as an unknown one', async () => {
+    const { id } = await issued();
+    const first = await linkOf(id);
+    expect((await pageAt(first)).status).toBe(200);
+    const second = await renew(id);
+    expect(second).not.toBe(first);
+    await isEnded(first);
+    expect((await pageAt(second)).body.items[0].units[0].qrCode).toMatch(/^LPA:/);
+    // It stays until it is ended too.
+    expect(await linkOf(id)).toBe(second);
+    const third = await renew(id);
+    await isEnded(second);
+    expect((await pageAt(third)).status).toBe(200);
+
+    const saved = await audits();
+    expect(saved.map(({ action }) => action)).toEqual([
+      'order.get_page_link',
+      'order.renew_page_link',
+      'order.get_page_link',
+      'order.renew_page_link',
+    ]);
+    for (const url of [first, second, third]) {
+      const token = url.split('/').at(-1)!;
+      expect(JSON.stringify([saved, logs.flatMap((spy) => spy.mock.calls)])).not.toContain(token);
+    }
+  });
+
+  it('comes with another address, and the message there has the new one', async () => {
+    const { id, units } = await issued();
+    const first = await linkOf(id);
+    expect((await act(`orders/${id}/buyer-email`, { email: 'right@example.com' })).body).toEqual({
+      changed: true,
+      unitsToSend: 1,
+      linkEnded: true,
+    });
+    await isEnded(first);
+    await delivery.deliver(units[0]!.id);
+    const [mail] = await mocks.mails();
+    expect(mail!.text).toContain(await linkOf(id));
+    expect(mail!.text).not.toContain(first);
+    expect((await pageAt(await linkOf(id))).status).toBe(200);
+  });
+
+  it('does not come with the address there was, nor with the first one', async () => {
+    const { id } = await issued();
+    const first = await linkOf(id);
+    await act(`orders/${id}/buyer-email`, { email: BUYER });
+    expect(await linkOf(id)).toBe(first);
+    // The link may be with the right buyer, in the marketplace's chat.
+    const { id: other } = await issued({ buyerEmail: null });
+    const chat = await linkOf(other);
+    expect((await act(`orders/${other}/buyer-email`, { email: BUYER })).body).toMatchObject({
+      linkEnded: false,
+    });
+    expect(await linkOf(other)).toBe(chat);
+  });
+
+  it('while a message is on its way sends another one', async () => {
+    const { id, units } = await issued();
+    const mailer = worker.app.get(Mailer);
+    const send = mailer.send.bind(mailer);
+    let url = '';
+    vi.spyOn(mailer, 'send').mockImplementationOnce(async (mail) => {
+      url = await renew(id);
+      await send(mail);
+    });
+    await delivery.deliver(units[0]!.id);
+    expect((await unitsOf(id))[0]!.status).toBe('ISSUED');
+    expect(await events('esim.issued')).toEqual([units[0]!.id]);
+    expect(await delivery.deliver(units[0]!.id)).toBe('SENT');
+    const [old, now] = await mocks.mails();
+    expect(old!.text).not.toContain(url);
+    expect(now!.text).toContain(url);
+  });
+
+  it('at the same moment as asking for it never brings the old one back', async () => {
+    const { id } = await issued();
+    const first = await linkOf(id);
+    await Promise.all(Array.from({ length: 12 }, (_, n) => (n % 3 ? linkOf(id) : renew(id))));
+    await isEnded(first);
+    expect((await orderOf(id)).pageLinkVersion).toBe(4);
+    expect((await pageAt(await linkOf(id))).status).toBe(200);
+  });
+});
+
 describe("the buyer's email", () => {
   const NEW = 'right@example.com';
   const change = (id: string, email = NEW) => act(`orders/${id}/buyer-email`, { email });
@@ -793,8 +894,8 @@ describe("the buyer's email", () => {
     ['DELIVERY_FAILED', BUYER],
   ])('settles %s, and delivers what is ready', async (code, buyerEmail) => {
     const { id, units } = await issued({ status: 'NEEDS_ATTENTION', attentionReason: code, buyerEmail });
-    expect((await change(id)).body).toEqual({ changed: true, unitsToSend: 1 });
-    expect((await change(id)).body).toEqual({ changed: false, unitsToSend: 0 });
+    expect((await change(id)).body).toMatchObject({ changed: true, unitsToSend: 1 });
+    expect((await change(id)).body).toMatchObject({ changed: false, unitsToSend: 0 });
     expect(await events('esim.issued')).toEqual([units[0]!.id]);
     expect(await delivery.deliver(units[0]!.id)).toBe('SENT');
     expect(await mocks.mails()).toMatchObject([{ to: NEW }]);

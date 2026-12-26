@@ -240,7 +240,7 @@ test('correcting the buyer’s email', async ({ page }) => {
   const dialog = page.getByRole('dialog');
   await dialog.getByLabel('Email').fill(`right-${order.email}`);
   await dialog.getByRole('button', { name: 'Save' }).click();
-  await said(page, 'Saved. No eSIM is waiting to be sent');
+  await said(page, 'The link from before no longer works. No eSIM is waiting to be sent');
   await expect(page.getByText(`right-${order.email}`)).toBeVisible();
   expect((await orderOf(page, order.id)).buyerEmail).toBe(`right-${order.email}`);
 });

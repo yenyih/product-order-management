@@ -44,6 +44,7 @@ export type OrderAction =
   | 'resend-delivery'
   | 'buyer-email'
   | 'page-link'
+  | 'new-page-link'
   | 'mark-sent'
   | 'retry-confirmation'
   | 'record-credit'
@@ -216,8 +217,10 @@ export const orderCalls = (id: string) => {
       ),
     resendDelivery: () => call('resend-delivery'),
     changeEmail: (email: string) =>
-      call<{ changed: boolean; unitsToSend: number }>('buyer-email', { email }),
+      call<{ changed: boolean; unitsToSend: number; linkEnded: boolean }>('buyer-email', { email }),
     pageLink: () => call<{ url: string }>('page-link'),
+    /** Ends the one before. */
+    newPageLink: () => call<{ url: string; unitsToSend: number }>('new-page-link'),
     markSent: () => call<{ unitIds: string[] }>('mark-sent'),
     retryConfirmation: () => call('retry-confirmation'),
     acknowledge: (codes: { code: AttentionCode; factIds: string[] }[]) =>

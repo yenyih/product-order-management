@@ -29,6 +29,7 @@ const ACTIONS: Record<string, string> = {
   'order.close_held_units': 'Closed held eSIMs without buying',
   'order.change_buyer_email': 'Corrected the buyer’s email',
   'order.get_page_link': 'Looked at the buyer’s link',
+  'order.renew_page_link': 'Ended the buyer’s link, and made a new one',
   'order.identify_item': 'Chose the product of an item',
   'order.mark_sent': 'Marked the link as sent',
   'order.resend_delivery': 'Sent the link to the buyer again',

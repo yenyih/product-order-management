@@ -334,17 +334,36 @@ export class OrderActions {
     });
   }
 
-  /** What isn't delivered yet goes to the new address. */
+  /**
+   * Ends the link that the buyer has, as when it went to someone else, and gives another one. What
+   * isn't delivered yet is sent with that. For the rest, staff send it.
+   */
+  renewPageLink(orderId: string, actorId: string): Promise<{ url: string; unitsToSend: number }> {
+    return this.run(orderId, actorId, async (tx, order, done) => {
+      const url = await this.links.renew(orderId);
+      // A message that is on its way has the old link.
+      const unitIds = readyUnits(order);
+      await this.outbox.add(tx, eventsFor('esim.issued', unitIds));
+      done({ action: 'order.renew_page_link', before: null, after: null });
+      return { url, unitsToSend: unitIds.length };
+    });
+  }
+
+  /**
+   * What isn't delivered yet goes to the new address. The link that went to another address ends, as
+   * a stranger may have it. Without an address before, it can only have gone out by chat.
+   */
   changeEmail(
     orderId: string,
     email: string,
     actorId: string,
-  ): Promise<{ changed: boolean; unitsToSend: number }> {
+  ): Promise<{ changed: boolean; unitsToSend: number; linkEnded: boolean }> {
     return this.run(orderId, actorId, async (tx, order, done) => {
       check(refuseChangingEmail(order));
-      if (email === (order.correctedEmail ?? order.buyerEmail)) {
-        return { changed: false, unitsToSend: 0 };
-      }
+      const before = order.correctedEmail ?? order.buyerEmail;
+      if (email === before) return { changed: false, unitsToSend: 0, linkEnded: false };
+      const linkEnded = before !== null;
+      if (linkEnded) await this.links.renew(orderId);
       const unitIds = readyUnits(order);
       await tx.order.update({
         where: { id: orderId },
@@ -356,9 +375,9 @@ export class OrderActions {
       done({
         action: 'order.change_buyer_email',
         before: null,
-        after: { changed: ['buyerEmail'], unitIds },
+        after: { changed: ['buyerEmail'], unitIds, linkEnded },
       });
-      return { changed: true, unitsToSend: unitIds.length };
+      return { changed: true, unitsToSend: unitIds.length, linkEnded };
     });
   }
 

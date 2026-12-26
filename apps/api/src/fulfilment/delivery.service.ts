@@ -47,6 +47,8 @@ interface Claim {
   unitIds: string[];
   attemptIds: string[];
   message: Message;
+  /** Of the link in it. */
+  linkVersion: number;
 }
 
 /** Why a send failed, as a code that is safe to log and to store. */
@@ -160,13 +162,14 @@ export class DeliveryService {
         select: { id: true },
       });
       const { externalOrderId, buyerExternalId } = order;
-      const link = await this.links.create(orderId);
-      const { subject, text } = readyMessage(externalOrderId, unitIds.length, link);
+      const link = await this.links.current(orderId);
+      const { subject, text } = readyMessage(externalOrderId, unitIds.length, link.url);
       const message: Message =
         medium === 'EMAIL'
           ? { medium, mail: { to: address!, subject, text } }
           : { medium, adapter: chat!, message: { externalOrderId, buyerId: buyerExternalId!, text } };
-      return { orderId, unitIds, attemptIds: attempts.map(({ id }) => id), message };
+      const attemptIds = attempts.map(({ id }) => id);
+      return { orderId, unitIds, attemptIds, message, linkVersion: link.version };
     });
   }
 
@@ -179,9 +182,10 @@ export class DeliveryService {
 
   /** Marks the attempts failed. Returns the order's new flag if no one should try again. */
   private recordFailure(
-    { orderId, unitIds, attemptIds, message }: Claim,
+    claim: Claim,
     { code, isFinal }: Failure,
   ): Promise<'NO_BUYER_EMAIL' | 'DELIVERY_FAILED' | null> {
+    const { orderId, unitIds, attemptIds, message } = claim;
     return this.db.runInTransaction(async (tx) => {
       await lockOrders(tx, [orderId]);
       const units = await lockOrderUnits(tx, orderId);
@@ -195,8 +199,8 @@ export class DeliveryService {
       const isWaiting = units.some(
         (u) => covered.has(u.id) && u.status === 'ISSUED' && !u.deliveryHold,
       );
-      // Held or cancelled meanwhile, or the address has changed: nothing to flag.
-      if (!isWaiting || (await isOldAddress(tx, orderId, message))) return null;
+      // Held or cancelled meanwhile, or the address or link has changed: nothing to flag.
+      if (!isWaiting || (await isOutdated(tx, claim))) return null;
       if (!isFinal) {
         // The first try for these units since their last message, at the address they have now.
         const [tries] = await tx.$queryRaw<[{ first: Date }]>`
@@ -219,9 +223,11 @@ export class DeliveryService {
 
   /**
    * Saves that the message was sent. A unit held or refunded meanwhile isn't marked delivered, and
-   * neither is any if the email went to an address that has changed: the new one gets its own.
+   * neither is any if the email went to an address that has changed, or if its link has ended: there
+   * is another message for that.
    */
-  private complete({ orderId, unitIds, attemptIds, message }: Claim): Promise<void> {
+  private complete(claim: Claim): Promise<void> {
+    const { orderId, unitIds, attemptIds } = claim;
     return this.db.runInTransaction(async (tx) => {
       await lockOrders(tx, [orderId]);
       const units = await lockOrderUnits(tx, orderId);
@@ -234,9 +240,8 @@ export class DeliveryService {
       const ready = units
         .filter(({ status, deliveryHold }) => status === 'ISSUED' && !deliveryHold)
         .map(({ id }) => id);
-      const isMisdirected =
-        message.medium === 'EMAIL' && (await isOldAddress(tx, orderId, message));
-      const delivered = isMisdirected ? [] : ready.filter((id) => covered.has(id));
+      const isUseless = await isOutdated(tx, claim, { isSent: true });
+      const delivered = isUseless ? [] : ready.filter((id) => covered.has(id));
       // Another worker may have given up meanwhile. Without a ready unit no one has to act on that.
       const settled: AttentionReason[] =
         delivered.length === ready.length ? ['NO_BUYER_EMAIL', 'DELIVERY_FAILED'] : [];
@@ -251,12 +256,21 @@ const NAMES = { EMAIL: 'email', CHAT: 'chat message' } as const;
 const addressOf = (order: { buyerEmail: string | null; correctedEmail: string | null }) =>
   order.correctedEmail ?? order.buyerEmail;
 
-/** Whether the order has got another address since this message was made. */
-async function isOldAddress(tx: Tx, orderId: string, message: Message): Promise<boolean> {
+/**
+ * Whether the order has got another address since this message was made, or its link was ended. A
+ * chat message that was sent has reached the buyer, whatever address came since.
+ */
+async function isOutdated(
+  tx: Tx,
+  { orderId, message, linkVersion }: Claim,
+  { isSent = false } = {},
+): Promise<boolean> {
   const order = await tx.order.findUniqueOrThrow({
     where: { id: orderId },
-    select: { buyerEmail: true, correctedEmail: true },
+    select: { buyerEmail: true, correctedEmail: true, pageLinkVersion: true },
   });
+  if (order.pageLinkVersion !== linkVersion) return true;
+  if (message.medium === 'CHAT' && isSent) return false;
   return addressOf(order) !== (message.medium === 'EMAIL' ? message.mail.to : null);
 }
 

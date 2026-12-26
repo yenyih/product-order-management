@@ -15,6 +15,7 @@ import { Clock } from '../src/clock.js';
 import type { PrismaService } from '../src/db/prisma.service.js';
 import { FinanceHandler } from '../src/finance/finance.handler.js';
 import { DeliveryService } from '../src/fulfilment/delivery.service.js';
+import { OrderPageLinks } from '../src/fulfilment/page-links.js';
 import { OrderIntakeService } from '../src/orders/order-intake.service.js';
 import { RetryLater } from '../src/outbox/handlers.js';
 import { OutboxService } from '../src/outbox/outbox.service.js';
@@ -1100,6 +1101,26 @@ describe.each(KITS)('$channel', (kit) => {
       await mocks.scenario('mail', 'fail');
       await expect(deliver(unitId)).rejects.toThrow('MAIL_HTTP_500');
       expect((await order()).attentionReason).toBeNull();
+    });
+
+    it('gets another message if its link was ended while it was sent, but not for a new address', async () => {
+      const { unitId } = await issued();
+      const adapter = worker.app.get(ChannelAdapters).of(channel);
+      const send = adapter.messageBuyer!.bind(adapter);
+      const during = (change: () => Promise<unknown>) =>
+        vi.spyOn(adapter, 'messageBuyer').mockImplementationOnce(async (message) => {
+          await change();
+          await send(message);
+        });
+      const { id: orderId } = await order();
+      during(() => testApp.app.get(OrderPageLinks).renew(orderId));
+      await deliver(unitId);
+      expect((await db.esimUnit.findFirstOrThrow()).status).toBe('ISSUED');
+      during(() => db.order.updateMany({ data: { correctedEmail: BUYER } }));
+      await deliver(unitId);
+      expect((await db.esimUnit.findFirstOrThrow()).status).toBe('DELIVERED');
+      const links = (await state()).messages.map(({ text }) => /\/order\/\S+/.exec(text)![0]);
+      expect(links[2]).not.toBe(links[1]);
     });
 
     it('is not written to twice at once, and a dead sender is taken over', async () => {

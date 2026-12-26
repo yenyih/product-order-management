@@ -712,6 +712,13 @@ describe('GET /v1/order-page/:token', () => {
     expect(count).toBe(1);
   });
 
+  it('keeps the links from before orders had a version', async () => {
+    const order = await sold();
+    // As it was made then.
+    expect((await orderOf(order.id)).pageLinkVersion).toBe(0);
+    expect((await openPage(order.id)).status).toBe(200);
+  });
+
   it('gives back the link that the email has', async () => {
     const order = await sold();
     expect(await worker.app.get(OrderPageLinks).create(order.id)).toBe(linkOf(order.id));

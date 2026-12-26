@@ -37,6 +37,7 @@ const DIALOGS = {
   'resend-delivery': ['Send again', ResendDialog],
   'buyer-email': ['Correct the email', EmailDialog],
   'page-link': ['Get the buyer’s link', LinkDialog],
+  'new-page-link': ['End the link', NewLinkDialog],
   'mark-sent': ['Mark as sent', MarkSentDialog],
   'retry-confirmation': ['Tell the marketplace again', ConfirmationDialog],
 } satisfies Partial<Record<OrderAction, [string, DialogOf]>>;
@@ -202,11 +203,14 @@ function EmailDialog({ order }: { order: Order }) {
       title="Correct the buyer’s email"
       submit="Save"
       onSubmit={async () => {
-        const { changed, unitsToSend } = await orderCalls(order.id).changeEmail(email.trim());
+        const { changed, unitsToSend, linkEnded } = await orderCalls(order.id).changeEmail(
+          email.trim(),
+        );
         if (!changed) return 'That is the address we had already. Nothing was changed.';
+        const ended = linkEnded ? ' The link from before no longer works.' : '';
         return unitsToSend > 0
-          ? `Saved. The link to ${count(unitsToSend, 'eSIM')} goes to the new address.`
-          : 'Saved. No eSIM is waiting to be sent, so nothing is sent now.';
+          ? `Saved.${ended} The link to ${count(unitsToSend, 'eSIM')} goes to the new address.`
+          : `Saved.${ended} No eSIM is waiting to be sent, so nothing is sent now.`;
       }}
     >
       <TextField
@@ -217,7 +221,7 @@ function EmailDialog({ order }: { order: Order }) {
         maxLength={254}
         value={email}
         onChange={setEmail}
-        hint="eSIMs that are ready but not delivered are sent there at once. For delivered ones, send the buyer’s link yourself."
+        hint="The link that went to another address stops working. eSIMs that are ready but not delivered are sent to the new one at once. For delivered ones, send the buyer’s link yourself."
       />
     </ActionDialog>
   );
@@ -256,16 +260,51 @@ function ConfirmationDialog({ order }: { order: Order }) {
   );
 }
 
-/** The link is only in this dialog, and gone once it is closed. */
 function LinkDialog({ order }: { order: Order }) {
+  return (
+    <LinkShown
+      title="The buyer’s link"
+      submit="Show the link"
+      getUrl={async () => (await orderCalls(order.id).pageLink()).url}
+    />
+  );
+}
+
+function NewLinkDialog({ order }: { order: Order }) {
+  return (
+    <LinkShown
+      title="End the buyer’s link?"
+      submit="End it and make a new one"
+      getUrl={async () => (await orderCalls(order.id).newPageLink()).url}
+    >
+      <p>
+        Do this if the link has reached someone else. The one from before stops working at once,
+        also for the buyer, so send them the new one. eSIMs that are not sent yet go out with it by
+        themselves. An eSIM that was installed already stays installed.
+      </p>
+    </LinkShown>
+  );
+}
+
+/** The link is only in this dialog, and gone once it is closed. */
+function LinkShown({
+  title,
+  submit,
+  getUrl,
+  children,
+}: {
+  title: string;
+  submit: string;
+  getUrl: () => Promise<string>;
+  children?: ReactNode;
+}) {
   const { close } = useActions();
   const [url, setUrl] = useState<string | null>(null);
-  const { busy, error, run } = useAction(async () => {
-    setUrl((await orderCalls(order.id).pageLink()).url);
-  });
+  const { busy, error, run } = useAction(async () => setUrl(await getUrl()));
   return (
-    <Dialog title="The buyer’s link" onClose={close}>
+    <Dialog title={title} onClose={close}>
       <div className="space-y-3">
+        {!url && children}
         <Note look="warning">
           Whoever has this link can install the eSIMs of this order. Send it to the buyer only. Each
           time someone gets it is saved in the audit log.
@@ -285,7 +324,7 @@ function LinkDialog({ order }: { order: Order }) {
         <div className="flex gap-2">
           {!url && (
             <Button look="primary" busy={busy} onClick={() => void run()}>
-              Show the link
+              {submit}
             </Button>
           )}
           <Button onClick={close}>Close</Button>

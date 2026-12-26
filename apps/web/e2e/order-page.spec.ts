@@ -129,6 +129,24 @@ for (const [what, shown] of [
   });
 }
 
+test('a link that staff have ended opens nothing, and the new one does', async ({ page, browser }) => {
+  const order = await placeOrder();
+  const link = await pageLinkOf(order);
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const staff = await context.newPage();
+  await logIn(staff, 'operations');
+  await staff.goto(`/orders/${order.id}`);
+  await staff.getByRole('button', { name: 'End the link' }).click();
+  await staff.getByRole('button', { name: 'End it and make a new one' }).click();
+  const url = await staff.getByTestId('page-link').innerText();
+  await context.close();
+
+  expect((await page.goto(link))!.status()).toBe(404);
+  await expect(page.getByRole('heading')).toHaveText('This link does not open anything');
+  expect((await page.goto(url))!.status()).toBe(200);
+  await expect(page.getByRole('img', { name: /QR code/ })).toHaveCount(1);
+});
+
 test('an unknown link says nothing about why', async ({ page }) => {
   for (const token of ['a'.repeat(43), 'short']) {
     // One after the other, in the same tab.
